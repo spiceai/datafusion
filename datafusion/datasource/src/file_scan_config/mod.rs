@@ -994,9 +994,11 @@ impl DataSource for FileScanConfig {
                 // Project the statistics based on the projection
                 let output_schema = self.projected_schema()?;
                 return if let Some(projection) = self.file_source.projection() {
-                    Ok(Arc::new(
-                        projection.project_statistics(stat.clone(), &output_schema)?,
-                    ))
+                    Ok(Arc::new(projection.project_statistics_with_input_schema(
+                        stat.clone(),
+                        self.file_source.table_schema().table_schema(),
+                        &output_schema,
+                    )?))
                 } else {
                     Ok(Arc::new(stat.clone()))
                 };
@@ -1011,9 +1013,11 @@ impl DataSource for FileScanConfig {
             let projection = self.file_source.projection();
             let output_schema = self.projected_schema()?;
             if let Some(projection) = &projection {
-                Ok(Arc::new(
-                    projection.project_statistics(statistics.clone(), &output_schema)?,
-                ))
+                Ok(Arc::new(projection.project_statistics_with_input_schema(
+                    statistics.clone(),
+                    self.file_source.table_schema().table_schema(),
+                    &output_schema,
+                )?))
             } else {
                 Ok(Arc::new(statistics))
             }
