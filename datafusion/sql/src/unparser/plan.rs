@@ -6730,6 +6730,25 @@ impl Unparser<'_> {
             .collect()
     }
 
+    /// Whether `projection` passes up the mark of a mark join in its input:
+    /// the last column of a `LeftMark`/`RightMark` join's output.
+    fn passes_a_mark_through(projection: &Projection) -> Result<bool> {
+        let mut marks = vec![];
+        projection.input.apply(|node| {
+            if let LogicalPlan::Join(join) = node
+                && matches!(join.join_type, JoinType::LeftMark | JoinType::RightMark)
+                && let Some((qualifier, field)) = join.schema.iter().last()
+            {
+                marks.push(Column::new(qualifier.cloned(), field.name()));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(projection
+            .expr
+            .iter()
+            .any(|expr| matches!(expr, Expr::Column(column) if marks.contains(column))))
+    }
+
     fn is_qualified_passthrough_projection(projection: &Projection) -> bool {
         projection
             .expr
@@ -6806,6 +6825,17 @@ impl Unparser<'_> {
             }
             _ => return Ok(None),
         };
+        // A mark join replaces its mark with `EXISTS` where the enclosing query
+        // reads it, which the nested `SELECT` below cannot reach: the mark join
+        // would be dropped and the mark this projection passes up left unbound.
+        // The caller's fallback walk loses it the same way.
+        if let LogicalPlan::Projection(projection) = plan
+            && Self::passes_a_mark_through(projection)?
+        {
+            return not_impl_err!(
+                "Unparsing a mark join whose mark is read through a projection over a join is not supported"
+            );
+        }
 
         let original_query = query.clone();
         let mut nested_select = SelectBuilder::default();
