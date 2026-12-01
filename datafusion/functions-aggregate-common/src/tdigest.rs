@@ -703,14 +703,22 @@ fn is_sorted(values: &[f64]) -> bool {
     values.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le())
 }
 
-/// A floating point type that [`sort_total_order`] sorts.
-pub trait TotalOrderFloat: Copy {
+/// A floating point type that [`sort_total_order`] sorts: `f64`, `f32` or
+/// `f16`. Sealed, as the sort relies on the key and the comparison agreeing.
+pub trait TotalOrderFloat: sealed::Sealed + Copy {
     /// Returns an integer whose unsigned order is this value's IEEE 754
     /// totalOrder among values of its type, the order of `total_cmp`.
     fn total_order_key(self) -> u64;
 
     /// Compares two values in IEEE 754 totalOrder.
     fn total_order_cmp(&self, other: &Self) -> Ordering;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for f64 {}
+    impl Sealed for f32 {}
+    impl Sealed for half::f16 {}
 }
 
 // totalOrder orders the bits as sign and magnitude, so a key flips every bit of
@@ -772,37 +780,89 @@ const RADIX_SORT_MIN_LEN: usize = 128;
 /// When the values' keys ([`TotalOrderFloat::total_order_key`]) differ in few
 /// of their bytes, as those of integers stored as floats do, this is a least
 /// significant digit radix sort over just those bytes, which takes a few linear
-/// passes instead of `log2(len)` levels of comparisons. Otherwise, and for short
-/// inputs, it is a comparison sort.
+/// passes instead of `log2(len)` levels of comparisons. Values already in
+/// order, or in reverse order, take one pass. Otherwise, as for short inputs
+/// and inputs of few distinct values, it is a comparison sort.
 pub fn sort_total_order<T: TotalOrderFloat>(values: &mut [T]) {
     let len = values.len();
-    if len >= RADIX_SORT_MIN_LEN
-        && u32::try_from(len).is_ok()
-        && let Some(varying) = radix_sort_varying_key_bits(values)
-    {
-        radix_sort(values, varying);
-    } else {
+    if len < RADIX_SORT_MIN_LEN || u32::try_from(len).is_err() {
         values.sort_unstable_by(T::total_order_cmp);
+        return;
+    }
+    match sort_plan(values) {
+        SortPlan::InOrder => {}
+        // Equal values have the same bits, so reversing a descending sequence
+        // leaves what sorting it would.
+        SortPlan::Reversed => values.reverse(),
+        SortPlan::Radix(varying) => radix_sort(values, varying),
+        SortPlan::Compare => values.sort_unstable_by(T::total_order_cmp),
     }
 }
 
-/// Returns the bits in which the keys of `values` are not all the same, or
-/// `None` once they differ in so many bytes that a radix sort would not pay.
-/// Looks at 64 values at a time, so values that differ in every byte, as
-/// fractions do, cost little more than their comparison sort.
-fn radix_sort_varying_key_bits<T: TotalOrderFloat>(values: &[T]) -> Option<u64> {
+/// How [`sort_total_order`] sorts values, from one look at their keys.
+#[derive(Debug, PartialEq, Eq)]
+enum SortPlan {
+    /// They are already in ascending order.
+    InOrder,
+    /// They are in descending order.
+    Reversed,
+    /// A radix sort over the key bytes with a bit in this mask.
+    Radix(u64),
+    /// A comparison sort.
+    Compare,
+}
+
+/// Chooses how to sort `values`, which number at least
+/// [`RADIX_SORT_MIN_LEN`], from the bytes in which their keys differ and from
+/// whether they are already in order.
+///
+/// Looks at 64 values at a time and settles on the comparison sort as soon as
+/// the values are out of order and differ in so many bytes that a radix sort
+/// cannot pay, so values that differ in every byte, as fractions do, cost
+/// little more than their comparison sort.
+fn sort_plan<T: TotalOrderFloat>(values: &[T]) -> SortPlan {
     let (mut all, mut any) = (u64::MAX, 0);
+    let (mut ascending, mut descending) = (true, true);
+    let mut previous = values[0].total_order_key();
     for chunk in values.chunks(64) {
         for value in chunk {
             let key = value.total_order_key();
             all &= key;
             any |= key;
+            ascending &= previous <= key;
+            descending &= previous >= key;
+            previous = key;
         }
-        if !radix_sort_pays(values.len(), radix_sort_passes(all ^ any)) {
-            return None;
+        if !ascending
+            && !descending
+            && !radix_sort_pays(values.len(), radix_sort_passes(all ^ any))
+        {
+            return SortPlan::Compare;
         }
     }
-    Some(all ^ any)
+    if ascending {
+        SortPlan::InOrder
+    } else if descending {
+        SortPlan::Reversed
+    } else if few_distinct_keys(values) {
+        SortPlan::Compare
+    } else {
+        SortPlan::Radix(all ^ any)
+    }
+}
+
+/// Whether `values` look to hold few distinct values: at most 12 among 16
+/// spread across them, as about 25 or fewer distinct values give. A comparison
+/// sort sets aside the values equal to a pivot, so it takes about as many
+/// levels as the logarithm of their number, and beats the radix sort there.
+fn few_distinct_keys<T: TotalOrderFloat>(values: &[T]) -> bool {
+    const SAMPLE: usize = 16;
+    let step = values.len() / SAMPLE;
+    let mut sample: [u64; SAMPLE] =
+        std::array::from_fn(|i| values[i * step].total_order_key());
+    sample.sort_unstable();
+    let distinct = 1 + sample.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    distinct <= 12
 }
 
 /// The shifts of the key bytes that [`radix_sort`] takes a pass over: those
@@ -822,12 +882,20 @@ fn radix_sort_passes(varying: u64) -> usize {
 /// less time than comparison sorting them. On the aarch64 machine this was
 /// measured on, a pass costs about as much per value as 1.75 levels of a
 /// comparison sort, plus about as much as 450 values for its histograms.
+///
+/// More than [`RADIX_SORT_MAX_PASSES`] never pay: past them the gain measured
+/// was small enough that a machine with smaller caches could lose it.
 fn radix_sort_pays(len: usize, passes: usize) -> bool {
     // In `u64`, which no `len` below `u32::MAX` overflows, even where `usize`
     // has 32 bits.
     let (len, passes) = (len as u64, passes as u64);
-    passes * (len + 448) * 7 < len * u64::from(len.ilog2()) * 4
+    passes <= RADIX_SORT_MAX_PASSES
+        && passes * (len + 448) * 7 < len * u64::from(len.ilog2()) * 4
 }
+
+/// The most passes [`radix_sort_pays`] takes: enough for integers below 2^20,
+/// whose keys differ in at most four bytes.
+const RADIX_SORT_MAX_PASSES: u64 = 4;
 
 /// Least significant digit radix sort of `values` by their keys, over the key
 /// bytes with a bit in `varying`, which must hold every bit in which two of the
@@ -1381,8 +1449,11 @@ mod tests {
 
     /// `sort_total_order`, and its radix sort over whichever bytes vary, leave
     /// `values` bit for bit as a comparison sort by `total_cmp` does. Returns
-    /// whether `sort_total_order` took the radix sort.
-    fn assert_sorts_as_total_cmp<T: TestFloat>(values: &[T], context: &str) -> bool {
+    /// how `sort_total_order` sorted them, if it chose.
+    fn assert_sorts_as_total_cmp<T: TestFloat>(
+        values: &[T],
+        context: &str,
+    ) -> Option<SortPlan> {
         let bits = |values: &[T]| values.iter().map(|v| v.bits()).collect::<Vec<_>>();
         let mut expected = values.to_vec();
         expected.sort_unstable_by(T::total_order_cmp);
@@ -1397,20 +1468,33 @@ mod tests {
         radix_sort(&mut radix_sorted, varying);
         assert_eq!(bits(&radix_sorted), expected, "radix_sort: {context}");
 
-        let radix_sorted = values.len() >= RADIX_SORT_MIN_LEN
-            && radix_sort_pays(values.len(), radix_sort_passes(varying));
-        if values.len() >= RADIX_SORT_MIN_LEN {
-            assert_eq!(
-                radix_sort_varying_key_bits(values),
-                radix_sorted.then_some(varying),
-                "radix_sort_varying_key_bits: {context}"
-            );
+        if values.len() < RADIX_SORT_MIN_LEN {
+            return None;
         }
-        radix_sorted
+        let plan = sort_plan(values);
+        let in_order = values
+            .windows(2)
+            .all(|pair| pair[0].total_order_key() <= pair[1].total_order_key());
+        let reversed = values
+            .windows(2)
+            .all(|pair| pair[0].total_order_key() >= pair[1].total_order_key());
+        let expected_plan = if in_order {
+            SortPlan::InOrder
+        } else if reversed {
+            SortPlan::Reversed
+        } else if radix_sort_pays(values.len(), radix_sort_passes(varying))
+            && !few_distinct_keys(values)
+        {
+            SortPlan::Radix(varying)
+        } else {
+            SortPlan::Compare
+        };
+        assert_eq!(plan, expected_plan, "sort_plan: {context}");
+        Some(plan)
     }
 
     fn check_sort_total_order<T: TestFloat>(type_name: &str) {
-        let mut radix_sorts = 0;
+        let (mut radix_sorts, mut in_order, mut reversed, mut compared) = (0, 0, 0, 0);
         for seed in 0..4_u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             for len in sort_lengths(&mut rng) {
@@ -1419,14 +1503,22 @@ mod tests {
                     let context = format!(
                         "{type_name}, seed {seed}, length {len}, input kind {kind}"
                     );
-                    if assert_sorts_as_total_cmp(&values, &context) {
-                        radix_sorts += 1;
+                    match assert_sorts_as_total_cmp(&values, &context) {
+                        Some(SortPlan::Radix(_)) => radix_sorts += 1,
+                        Some(SortPlan::InOrder) => in_order += 1,
+                        Some(SortPlan::Reversed) => reversed += 1,
+                        Some(SortPlan::Compare) => compared += 1,
+                        None => {}
                     }
                 }
             }
         }
-        // The cases took the radix sort as well as the comparison sort.
-        assert!(radix_sorts > 100, "{type_name}: {radix_sorts} radix sorts");
+        // The cases took every way to sort.
+        let plans = [radix_sorts, in_order, reversed, compared];
+        assert!(
+            plans.iter().all(|&count| count > 50),
+            "{type_name}: radix, in order, reversed, compared: {plans:?}"
+        );
     }
 
     #[test]
