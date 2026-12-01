@@ -23,7 +23,7 @@ use datafusion_common::{
     Column, DFSchema, Result, TableReference, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::table_function::TableFunctionApply;
-use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder};
+use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, lit};
 use sqlparser::ast::{
     Expr as SQLExpr, Join, JoinConstraint, JoinOperator, ObjectName, TableFactor,
     TableWithJoins,
@@ -368,8 +368,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .filter(|f| left_cols.contains(f))
                     .map(Column::from_name)
                     .collect();
+                // With no common column, every row pair matches. An inner join is a
+                // cross join; every other join type joins `ON true`, so an outer join keeps
+                // its preserved rows when the other side is empty, a semi join returns its
+                // side's rows when the other side has rows, and an anti join when it has none.
                 if keys.is_empty() {
-                    self.parse_cross_join(left, right)
+                    if join_type == JoinType::Inner {
+                        self.parse_cross_join(left, right)
+                    } else {
+                        LogicalPlanBuilder::from(left)
+                            .join_on(right, join_type, [lit(true)])?
+                            .build()
+                    }
                 } else {
                     LogicalPlanBuilder::from(left)
                         .join_using(right, join_type, keys)?
