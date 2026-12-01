@@ -1221,7 +1221,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 }
 
 /// Refuses `count(t.*)` when `t` is on the nullable side of an outer join: it is planned as
-/// `count(1)`, which also counts the rows that the join fills with NULLs for `t`.
+/// `count(1)`, which also counts the rows that the join fills with NULLs for `t`. Also refuses
+/// a qualifier that names no field, as `count(t.*)` does before it gets here.
 /// `count(DISTINCT t.*)` is refused by the count planners.
 fn check_count_wildcard_on_nullable_side(
     name: &str,

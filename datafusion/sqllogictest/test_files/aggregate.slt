@@ -9551,6 +9551,12 @@ SELECT count(*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.
 ----
 4
 
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT count(b.*) FROM (count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) LEFT SEMI JOIN count_wildcard_a AS c ON c.id = a.id
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT count(b.*) FROM count_wildcard_a AS c RIGHT SEMI JOIN (count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) ON c.id = a.id
+
 # Each SELECT of a UNION has its own nullable relations.
 query I rowsort
 SELECT count(*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id UNION ALL SELECT count(b.*) FROM count_wildcard_b AS b

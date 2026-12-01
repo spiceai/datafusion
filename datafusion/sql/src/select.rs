@@ -1460,9 +1460,11 @@ fn check_conflicting_windows(window_defs: &[NamedWindowDefinition]) -> Result<()
     Ok(())
 }
 
-/// The relations of a FROM plan whose rows an outer join can fill with NULLs. A relation
-/// counts only where its columns are visible: a subquery alias hides the relations inside
-/// it, and a node keeps only the relations its output still names.
+/// The relations of a plan (a SELECT's FROM plan, a query body or a pipe operator input)
+/// whose rows an outer join can fill with NULLs. It reads join types, not predicates. A
+/// relation counts only where its columns are visible: a subquery alias hides the relations
+/// inside it, and a node keeps only the relations its output still names.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 pub(crate) fn outer_join_nullable_relations(
     plan: &LogicalPlan,
 ) -> HashSet<TableReference> {
