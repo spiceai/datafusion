@@ -22,6 +22,7 @@ mod bytes;
 pub mod bytes_view;
 mod dictionary;
 mod fixed_size_binary;
+pub(crate) mod packed;
 pub mod primitive;
 pub mod row_backed;
 
