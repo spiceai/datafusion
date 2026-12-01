@@ -20,6 +20,7 @@ use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
 use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use arrow::buffer::NullBuffer;
 use arrow::compute::take;
 use arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int8Type, Int16Type,
@@ -77,7 +78,7 @@ impl ValueToGroup {
         }
         *self = Self::Dense(dense);
     }
-    #[inline]
+    #[inline(always)]
     fn get(&self, value_index: usize) -> usize {
         match self {
             Self::Dense(values) => values[value_index],
@@ -87,7 +88,7 @@ impl ValueToGroup {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn insert(&mut self, value_index: usize, group_index: usize) {
         match self {
             Self::Dense(values) => values[value_index] = group_index,
@@ -147,6 +148,94 @@ impl Default for ValueToGroup {
     }
 }
 
+/// A cache from a dictionary's value index to its group, read and written once
+/// per row.
+trait GroupCache {
+    fn get(&self, value_index: usize) -> usize;
+
+    fn set(&mut self, value_index: usize, group_index: usize);
+}
+
+impl GroupCache for Vec<usize> {
+    #[inline(always)]
+    fn get(&self, value_index: usize) -> usize {
+        self[value_index]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, value_index: usize, group_index: usize) {
+        self[value_index] = group_index;
+    }
+}
+
+impl GroupCache for HashMap<usize, usize> {
+    #[inline(always)]
+    fn get(&self, value_index: usize) -> usize {
+        HashMap::get(self, &value_index)
+            .copied()
+            .unwrap_or(UNRESOLVED)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, value_index: usize, group_index: usize) {
+        self.insert(value_index, group_index);
+    }
+}
+
+/// Sets each row's group from `cache`, or, for a value index the cache has not
+/// resolved, marks the row with [`PENDING_VALUE_BIT`] and queues the index once.
+/// A null key takes `null_group`, or stays [`PENDING`] with the null key queued
+/// once.
+#[inline(always)]
+fn assign_groups<C: GroupCache, N: ArrowNativeType>(
+    cache: &mut C,
+    raw_keys: &[N],
+    nulls: Option<&NullBuffer>,
+    null_group: Option<usize>,
+    groups: &mut [usize],
+    pending: &mut Vec<PendingValue>,
+    null_key_pending: &mut bool,
+) {
+    #[inline(always)]
+    fn group_of<C: GroupCache>(
+        cache: &mut C,
+        pending: &mut Vec<PendingValue>,
+        value_index: usize,
+    ) -> usize {
+        match cache.get(value_index) {
+            UNRESOLVED => {
+                cache.set(value_index, PENDING);
+                pending.push(PendingValue::Value(value_index));
+                PENDING_VALUE_BIT | value_index
+            }
+            PENDING => PENDING_VALUE_BIT | value_index,
+            group_index => group_index,
+        }
+    }
+    match nulls {
+        None => {
+            for (group, key) in groups.iter_mut().zip(raw_keys) {
+                *group = group_of(cache, pending, key.as_usize());
+            }
+        }
+        Some(nulls) => {
+            for ((group, key), valid) in groups.iter_mut().zip(raw_keys).zip(nulls.iter())
+            {
+                if valid {
+                    *group = group_of(cache, pending, key.as_usize());
+                } else if let Some(null_group) = null_group {
+                    *group = null_group;
+                } else if !*null_key_pending {
+                    // Queued where the first null key is, so new groups stay
+                    // numbered in the order of their first rows.
+                    *null_key_pending = true;
+                    pending.push(PendingValue::NullKey);
+                }
+            }
+        }
+    }
+}
+
 enum PendingValue {
     Value(usize),
     NullKey,
@@ -202,23 +291,6 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
         }
     }
 
-    #[inline]
-    fn group_or_queue(
-        &mut self,
-        value_index: usize,
-        pending: &mut Vec<PendingValue>,
-    ) -> usize {
-        match self.value_to_group.get(value_index) {
-            UNRESOLVED => {
-                self.value_to_group.insert(value_index, PENDING);
-                pending.push(PendingValue::Value(value_index));
-                PENDING_VALUE_BIT | value_index
-            }
-            PENDING => PENDING_VALUE_BIT | value_index,
-            group_index => group_index,
-        }
-    }
-
     fn check_key_overflow(&self) -> Result<()> {
         let non_null_count = self.values.len() - self.null_group.is_some() as usize;
         if !key_type_fits::<K>(non_null_count) {
@@ -255,24 +327,27 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
         let mut pending = vec![];
         let mut null_key_pending = false;
         let raw_keys = keys.values();
-        if keys.null_count() == 0 {
-            for (group, key) in groups.iter_mut().zip(raw_keys) {
-                *group = self.group_or_queue(key.as_usize(), &mut pending);
-            }
-        } else {
-            let nulls = keys.nulls().unwrap();
-            for (row, group) in groups.iter_mut().enumerate() {
-                if nulls.is_null(row) {
-                    if let Some(null_group) = self.null_group {
-                        *group = null_group;
-                    } else if !null_key_pending {
-                        pending.push(PendingValue::NullKey);
-                        null_key_pending = true;
-                    }
-                } else {
-                    *group = self.group_or_queue(raw_keys[row].as_usize(), &mut pending);
-                }
-            }
+        let nulls = keys.nulls().filter(|nulls| nulls.null_count() > 0);
+        // One loop per kind of cache, so the cache's kind is not matched per row.
+        match &mut self.value_to_group {
+            ValueToGroup::Dense(cache) => assign_groups(
+                cache,
+                raw_keys,
+                nulls,
+                self.null_group,
+                groups,
+                &mut pending,
+                &mut null_key_pending,
+            ),
+            ValueToGroup::Sparse(cache) => assign_groups(
+                cache,
+                raw_keys,
+                nulls,
+                self.null_group,
+                groups,
+                &mut pending,
+                &mut null_key_pending,
+            ),
         }
 
         if !pending.is_empty() {
