@@ -776,25 +776,33 @@ const RADIX_SORT_MIN_LEN: usize = 128;
 /// inputs, it is a comparison sort.
 pub fn sort_total_order<T: TotalOrderFloat>(values: &mut [T]) {
     let len = values.len();
-    if len < RADIX_SORT_MIN_LEN || u32::try_from(len).is_err() {
-        values.sort_unstable_by(T::total_order_cmp);
-        return;
-    }
-    let varying = varying_key_bits(values);
-    if radix_sort_pays(len, radix_sort_passes(varying)) {
+    if len >= RADIX_SORT_MIN_LEN
+        && u32::try_from(len).is_ok()
+        && let Some(varying) = radix_sort_varying_key_bits(values)
+    {
         radix_sort(values, varying);
     } else {
         values.sort_unstable_by(T::total_order_cmp);
     }
 }
 
-/// Returns the bits in which the keys of `values` are not all the same.
-fn varying_key_bits<T: TotalOrderFloat>(values: &[T]) -> u64 {
-    let (all, any) = values.iter().fold((u64::MAX, 0), |(all, any), value| {
-        let key = value.total_order_key();
-        (all & key, any | key)
-    });
-    all ^ any
+/// Returns the bits in which the keys of `values` are not all the same, or
+/// `None` once they differ in so many bytes that a radix sort would not pay.
+/// Looks at 64 values at a time, so values that differ in every byte, as
+/// fractions do, cost little more than their comparison sort.
+fn radix_sort_varying_key_bits<T: TotalOrderFloat>(values: &[T]) -> Option<u64> {
+    let (mut all, mut any) = (u64::MAX, 0);
+    for chunk in values.chunks(64) {
+        for value in chunk {
+            let key = value.total_order_key();
+            all &= key;
+            any |= key;
+        }
+        if !radix_sort_pays(values.len(), radix_sort_passes(all ^ any)) {
+            return None;
+        }
+    }
+    Some(all ^ any)
 }
 
 /// The shifts of the key bytes that [`radix_sort`] takes a pass over: those
@@ -815,7 +823,10 @@ fn radix_sort_passes(varying: u64) -> usize {
 /// measured on, a pass costs about as much per value as 1.75 levels of a
 /// comparison sort, plus about as much as 450 values for its histograms.
 fn radix_sort_pays(len: usize, passes: usize) -> bool {
-    passes * (len + 448) * 7 < len * len.ilog2() as usize * 4
+    // In `u64`, which no `len` below `u32::MAX` overflows, even where `usize`
+    // has 32 bits.
+    let (len, passes) = (len as u64, passes as u64);
+    passes * (len + 448) * 7 < len * u64::from(len.ilog2()) * 4
 }
 
 /// Least significant digit radix sort of `values` by their keys, over the key
@@ -1359,6 +1370,15 @@ mod tests {
         lengths
     }
 
+    /// Returns the bits in which the keys of `values` are not all the same.
+    fn varying_key_bits<T: TotalOrderFloat>(values: &[T]) -> u64 {
+        let (all, any) = values.iter().fold((u64::MAX, 0), |(all, any), value| {
+            let key = value.total_order_key();
+            (all & key, any | key)
+        });
+        all ^ any
+    }
+
     /// `sort_total_order`, and its radix sort over whichever bytes vary, leave
     /// `values` bit for bit as a comparison sort by `total_cmp` does. Returns
     /// whether `sort_total_order` took the radix sort.
@@ -1377,8 +1397,16 @@ mod tests {
         radix_sort(&mut radix_sorted, varying);
         assert_eq!(bits(&radix_sorted), expected, "radix_sort: {context}");
 
-        values.len() >= RADIX_SORT_MIN_LEN
-            && radix_sort_pays(values.len(), radix_sort_passes(varying))
+        let radix_sorted = values.len() >= RADIX_SORT_MIN_LEN
+            && radix_sort_pays(values.len(), radix_sort_passes(varying));
+        if values.len() >= RADIX_SORT_MIN_LEN {
+            assert_eq!(
+                radix_sort_varying_key_bits(values),
+                radix_sorted.then_some(varying),
+                "radix_sort_varying_key_bits: {context}"
+            );
+        }
+        radix_sorted
     }
 
     fn check_sort_total_order<T: TestFloat>(type_name: &str) {
