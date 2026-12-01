@@ -493,11 +493,473 @@ impl Accumulator for ApproxPercentileAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::DataType;
+    use std::sync::Arc;
 
+    use arrow::array::{
+        Array, ArrayRef, BooleanArray, Decimal128Array, Float16Array, Float32Array,
+        Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array,
+    };
+    use arrow::compute::{cast, filter, is_not_null};
+    use arrow::datatypes::DataType;
+    use datafusion_common::{Result, ScalarValue};
+    use datafusion_expr::{Accumulator, EmitTo, GroupsAccumulator};
+    use datafusion_functions_aggregate_common::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
     use datafusion_functions_aggregate_common::tdigest::TDigest;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
 
     use crate::approx_percentile_cont::ApproxPercentileAccumulator;
+
+    /// [`ApproxPercentileAccumulator`] updating as it did before
+    /// `sort_total_order`: each batch sorted by arrow's comparison sort in the
+    /// input's type, then converted to `f64`.
+    #[derive(Debug)]
+    struct ComparisonSortAccumulator(ApproxPercentileAccumulator);
+
+    impl Accumulator for ComparisonSortAccumulator {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            let mut values = Arc::clone(&values[0]);
+            if values.null_count() > 0 {
+                values = filter(&values, &is_not_null(&values)?)?;
+            }
+            let sorted = arrow::compute::sort(&values, None)?;
+            let sorted = ApproxPercentileAccumulator::convert_to_float(&sorted)?;
+            self.0.digest = self.0.digest.merge_sorted_f64(&sorted);
+            Ok(())
+        }
+
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            self.0.evaluate()
+        }
+
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            self.0.state()
+        }
+
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            self.0.merge_batch(states)
+        }
+
+        fn size(&self) -> usize {
+            self.0.size()
+        }
+    }
+
+    /// Every field of `digest`, as bits.
+    fn digest_bits(digest: &TDigest) -> Vec<u64> {
+        let mut bits = vec![
+            digest.max_size() as u64,
+            digest.sum().to_bits(),
+            digest.count().to_bits(),
+            digest.max().to_bits(),
+            digest.min().to_bits(),
+        ];
+        for centroid in digest.centroids() {
+            bits.extend([centroid.mean().to_bits(), centroid.weight().to_bits()]);
+        }
+        bits
+    }
+
+    fn scalar_bits(value: &ScalarValue) -> Option<u64> {
+        match value {
+            ScalarValue::Float16(v) => v.map(|v| u64::from(v.to_bits())),
+            ScalarValue::Float32(v) => v.map(|v| u64::from(v.to_bits())),
+            ScalarValue::Float64(v) => v.map(f64::to_bits),
+            other => panic!("unexpected percentile {other:?}"),
+        }
+    }
+
+    fn array_bits(array: &ArrayRef) -> Result<Vec<Option<u64>>> {
+        (0..array.len())
+            .map(|row| Ok(scalar_bits(&ScalarValue::try_from_array(array, row)?)))
+            .collect()
+    }
+
+    /// The bits of each group's digest in `state`.
+    fn state_bits(state: &[ArrayRef]) -> Result<Vec<Vec<u64>>> {
+        (0..state[0].len())
+            .map(|row| {
+                let row = state
+                    .iter()
+                    .map(|column| ScalarValue::try_from_array(column, row))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(digest_bits(&TDigest::from_scalar_state(&row)))
+            })
+            .collect()
+    }
+
+    /// The numeric types `approx_percentile_cont` takes. A float reaches the
+    /// accumulator in its own type; the signature casts any other to `Float64`.
+    fn source_types() -> Vec<DataType> {
+        vec![
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Decimal128(38, 3),
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+        ]
+    }
+
+    /// Sets the quiet bit of a signaling NaN, in a debug build only. There
+    /// `merge_sorted_f64` asserts that its input is sorted as `f64`, which a
+    /// `Float32` or `Float16` signaling NaN breaks: sorted in its own type and
+    /// then quieted by the conversion to `f64`, it can land after a NaN it now
+    /// orders before. A release build takes them, before this change and after.
+    fn quiet_in_debug(bits: u64, nan_exponent: u64, quiet_bit: u64) -> u64 {
+        let nan = bits & nan_exponent == nan_exponent && bits & (quiet_bit - 1) != 0;
+        if cfg!(debug_assertions) && nan {
+            bits | quiet_bit
+        } else {
+            bits
+        }
+    }
+
+    /// `len` values of `data_type`, about `null_percent` of them null, of one
+    /// shape, `kind`: 0, any values; 1, integers below 5,000, like durations;
+    /// 2, those with edge cases among them.
+    fn source_values(
+        data_type: &DataType,
+        kind: usize,
+        len: usize,
+        null_percent: u32,
+        rng: &mut StdRng,
+    ) -> Result<ArrayRef> {
+        const INTEGER_EDGES: [i64; 8] = [
+            i64::MIN,
+            i64::MAX,
+            (1 << 53) + 1,
+            -(1 << 53) - 1,
+            (1 << 53) + 3,
+            0,
+            -1,
+            1,
+        ];
+        const F64_EDGES: [u64; 12] = [
+            0x7FF8_0000_0000_0000,
+            0x7FF8_0000_0000_0001,
+            0x7FF0_0000_0000_0001,
+            0xFFF8_0000_0000_0000,
+            0xFFF0_0000_0000_0001,
+            0x7FF0_0000_0000_0000,
+            0xFFF0_0000_0000_0000,
+            0x0000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0x0000_0000_0000_0001,
+            0x800F_FFFF_FFFF_FFFF,
+            0x7FEF_FFFF_FFFF_FFFF,
+        ];
+        // An integer, or the bits of a float with `edge` the bits of an edge case.
+        let raw = |rng: &mut StdRng, any: fn(&mut StdRng) -> i64, edge: i64| match kind {
+            0 => any(rng),
+            1 => rng.random_range(0..5_000),
+            _ if rng.random_range(0..64) == 0 => edge,
+            _ => rng.random_range(0..5_000),
+        };
+        let mut valid = (0..len)
+            .map(|_| rng.random_range(0..100) >= null_percent)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut column = |rng: &mut StdRng, value: &mut dyn FnMut(&mut StdRng) -> i64| {
+            (0..len)
+                .map(|_| {
+                    let value = value(rng);
+                    valid.next().unwrap_or(true).then_some(value)
+                })
+                .collect::<Vec<_>>()
+        };
+        let integer_edge =
+            |rng: &mut StdRng| INTEGER_EDGES[rng.random_range(0..INTEGER_EDGES.len())];
+        let float_edge = |rng: &mut StdRng| {
+            f64::from_bits(F64_EDGES[rng.random_range(0..F64_EDGES.len())])
+        };
+        let array: ArrayRef = match data_type {
+            DataType::Int8 => Arc::new(Int8Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = integer_edge(rng);
+                    raw(rng, |rng| rng.random(), edge)
+                })
+                .into_iter()
+                .map(|v| v.map(|v| v as i8)),
+            )),
+            DataType::Int16 => Arc::new(Int16Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = integer_edge(rng);
+                    raw(rng, |rng| rng.random(), edge)
+                })
+                .into_iter()
+                .map(|v| v.map(|v| v as i16)),
+            )),
+            DataType::Int32 => Arc::new(Int32Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = integer_edge(rng);
+                    raw(rng, |rng| rng.random(), edge)
+                })
+                .into_iter()
+                .map(|v| v.map(|v| v as i32)),
+            )),
+            DataType::Int64 => Arc::new(Int64Array::from(column(rng, &mut |rng| {
+                let edge = integer_edge(rng);
+                raw(rng, |rng| rng.random(), edge)
+            }))),
+            DataType::UInt8 => Arc::new(UInt8Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = integer_edge(rng);
+                    raw(rng, |rng| rng.random(), edge)
+                })
+                .into_iter()
+                .map(|v| v.map(|v| v as u8)),
+            )),
+            DataType::UInt16 => Arc::new(UInt16Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = integer_edge(rng);
+                    raw(rng, |rng| rng.random(), edge)
+                })
+                .into_iter()
+                .map(|v| v.map(|v| v as u16)),
+            )),
+            DataType::UInt32 => Arc::new(UInt32Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = integer_edge(rng);
+                    raw(rng, |rng| rng.random(), edge)
+                })
+                .into_iter()
+                .map(|v| v.map(|v| v as u32)),
+            )),
+            DataType::UInt64 => Arc::new(UInt64Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = integer_edge(rng);
+                    raw(rng, |rng| rng.random(), edge)
+                })
+                .into_iter()
+                .map(|v| v.map(|v| v as u64)),
+            )),
+            DataType::Decimal128(precision, scale) => Arc::new(
+                Decimal128Array::from_iter(
+                    column(rng, &mut |rng| {
+                        let edge = integer_edge(rng);
+                        raw(rng, |rng| rng.random(), edge)
+                    })
+                    .into_iter()
+                    .map(|v| v.map(|v| i128::from(v) * 1_000 + 7)),
+                )
+                .with_precision_and_scale(*precision, *scale)?,
+            ),
+            DataType::Float64 => Arc::new(Float64Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = float_edge(rng).to_bits() as i64;
+                    let raw = raw(rng, |rng| rng.random(), edge);
+                    if kind == 0 || raw == edge {
+                        raw
+                    } else {
+                        (raw as f64).to_bits() as i64
+                    }
+                })
+                .into_iter()
+                .map(|v| v.map(|v| f64::from_bits(v as u64))),
+            )),
+            DataType::Float32 => Arc::new(Float32Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = (float_edge(rng) as f32).to_bits() as i64;
+                    let raw = raw(rng, |rng| rng.random::<u32>() as i64, edge);
+                    let bits = if kind == 0 || raw == edge {
+                        raw as u64
+                    } else {
+                        u64::from((raw as f32).to_bits())
+                    };
+                    quiet_in_debug(bits, 0x7F80_0000, 0x0040_0000) as i64
+                })
+                .into_iter()
+                .map(|v| v.map(|v| f32::from_bits(v as u32))),
+            )),
+            DataType::Float16 => Arc::new(Float16Array::from_iter(
+                column(rng, &mut |rng| {
+                    let edge = half::f16::from_f64(float_edge(rng)).to_bits() as i64;
+                    let raw = raw(rng, |rng| rng.random::<u16>() as i64, edge);
+                    let bits = if kind == 0 || raw == edge {
+                        raw as u64
+                    } else {
+                        u64::from(half::f16::from_f64(raw as f64).to_bits())
+                    };
+                    quiet_in_debug(bits, 0x7C00, 0x0200) as i64
+                })
+                .into_iter()
+                .map(|v| v.map(|v| half::f16::from_bits(v as u16))),
+            )),
+            other => unreachable!("not a source type: {other}"),
+        };
+        if matches!(
+            data_type,
+            DataType::Float16 | DataType::Float32 | DataType::Float64
+        ) {
+            Ok(array)
+        } else {
+            Ok(cast(&array, &DataType::Float64)?)
+        }
+    }
+
+    /// Feeds `batches` to an accumulator that sorts with `sort_total_order`
+    /// and to one that sorts as before, and requires their digests after each
+    /// batch and their percentiles to have the same bits.
+    fn check_ungrouped(
+        batches: &[ArrayRef],
+        data_type: &DataType,
+        percentile: f64,
+        context: &str,
+    ) -> Result<()> {
+        let mut radix = ApproxPercentileAccumulator::new(percentile, data_type.clone());
+        let mut comparison = ComparisonSortAccumulator(ApproxPercentileAccumulator::new(
+            percentile,
+            data_type.clone(),
+        ));
+        for (i, batch) in batches.iter().enumerate() {
+            radix.update_batch(std::slice::from_ref(batch))?;
+            comparison.update_batch(std::slice::from_ref(batch))?;
+            assert_eq!(
+                digest_bits(&radix.digest),
+                digest_bits(&comparison.0.digest),
+                "{context}: digest after batch {i}"
+            );
+        }
+        assert_eq!(
+            scalar_bits(&radix.evaluate()?),
+            scalar_bits(&comparison.evaluate()?),
+            "{context}: percentile"
+        );
+        Ok(())
+    }
+
+    /// One batch of values for each group, with the group of each row and an
+    /// optional filter.
+    type GroupedBatch = (ArrayRef, Vec<usize>, Option<BooleanArray>);
+
+    /// As [`check_ungrouped`], per group through [`GroupsAccumulatorAdapter`],
+    /// which hands each group's rows of a batch to its own accumulator: two
+    /// partial aggregations of every other batch, and a final one merging
+    /// their states, as a partitioned `GROUP BY` runs.
+    fn check_grouped(
+        batches: &[GroupedBatch],
+        groups: usize,
+        data_type: &DataType,
+        percentile: f64,
+        context: &str,
+    ) -> Result<()> {
+        let adapter = |radix: bool| {
+            let data_type = data_type.clone();
+            GroupsAccumulatorAdapter::new(move || -> Result<Box<dyn Accumulator>> {
+                let accumulator =
+                    ApproxPercentileAccumulator::new(percentile, data_type.clone());
+                Ok(if radix {
+                    Box::new(accumulator)
+                } else {
+                    Box::new(ComparisonSortAccumulator(accumulator))
+                })
+            })
+        };
+        if batches.is_empty() {
+            // No batch makes no group.
+            return Ok(());
+        }
+        let mut answers = vec![];
+        for radix in [true, false] {
+            let mut partials = [adapter(radix), adapter(radix)];
+            for (i, (values, group_indices, opt_filter)) in batches.iter().enumerate() {
+                partials[i % 2].update_batch(
+                    std::slice::from_ref(values),
+                    group_indices,
+                    opt_filter.as_ref(),
+                    groups,
+                )?;
+            }
+            let mut merged = adapter(radix);
+            let mut states = vec![];
+            for partial in &mut partials {
+                let state = partial.state(EmitTo::All)?;
+                if state.is_empty() {
+                    // A partial aggregation that took no batch has no groups.
+                    continue;
+                }
+                let group_indices = (0..state[0].len()).collect::<Vec<_>>();
+                merged.merge_batch(&state, &group_indices, groups)?;
+                states.push(state_bits(&state)?);
+            }
+            answers.push((states, array_bits(&merged.evaluate(EmitTo::All)?)?));
+        }
+        assert_eq!(answers[0], answers[1], "{context}");
+        Ok(())
+    }
+
+    /// Sorting each batch with `sort_total_order` gives the same digests and
+    /// percentiles, bit for bit, as the comparison sort did: for every type the
+    /// function takes, ungrouped and per group, with and without nulls, and
+    /// for empty inputs, inputs of only nulls and empty groups.
+    #[test]
+    fn sorting_by_sort_total_order_answers_as_the_comparison_sort_did() -> Result<()> {
+        const BATCH_LENGTHS: [usize; 9] = [0, 1, 5, 127, 128, 200, 1_000, 2_048, 8_192];
+        const PERCENTILES: [f64; 5] = [0.0, 0.01, 0.5, 0.99, 1.0];
+        for seed in 0..2_u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for source in source_types() {
+                for kind in 0..3 {
+                    for null_percent in [0, 10, 100] {
+                        let batches = (0..rng.random_range(0..5))
+                            .map(|_| {
+                                let len = BATCH_LENGTHS[rng.random_range(0..9)];
+                                source_values(&source, kind, len, null_percent, &mut rng)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let data_type = match source {
+                            DataType::Float16 | DataType::Float32 => source.clone(),
+                            _ => DataType::Float64,
+                        };
+                        let percentile = PERCENTILES[rng.random_range(0..5)];
+                        let context = format!(
+                            "seed {seed}, {source}, kind {kind}, {null_percent}% nulls, \
+                             lengths {:?}, percentile {percentile}",
+                            batches.iter().map(|b| b.len()).collect::<Vec<_>>()
+                        );
+                        check_ungrouped(&batches, &data_type, percentile, &context)?;
+                        for groups in [1, 3, 8, 64] {
+                            let grouped = batches
+                                .iter()
+                                .map(|values| {
+                                    let group_indices = (0..values.len())
+                                        .map(|_| rng.random_range(0..groups))
+                                        .collect();
+                                    let opt_filter =
+                                        (rng.random_range(0..3) == 0).then(|| {
+                                            (0..values.len())
+                                                .map(|_| match rng.random_range(0..4) {
+                                                    0 => None,
+                                                    1 => Some(false),
+                                                    _ => Some(true),
+                                                })
+                                                .collect::<BooleanArray>()
+                                        });
+                                    (Arc::clone(values), group_indices, opt_filter)
+                                })
+                                .collect::<Vec<_>>();
+                            check_grouped(
+                                &grouped,
+                                groups,
+                                &data_type,
+                                percentile,
+                                &format!("{context}, {groups} groups"),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_combine_approx_percentile_accumulator() {
