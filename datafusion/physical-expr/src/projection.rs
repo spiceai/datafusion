@@ -961,16 +961,19 @@ fn project_column_statistics_through_expr(
     // or fail within the input domain. Copying string endpoints into a numeric
     // domain, for example, does not bound the converted column. Merely casting
     // a failing endpoint to NULL also cannot establish the remaining extrema.
-    let preserves_values = source_type.is_some_and(|source_type| {
-        CastExpr::check_bigger_cast(target_type, &source_type)
-            || changes_only_dictionary_encoding(&source_type, target_type)
-            || is_within_extrema(
-                &inner_stats.min_value,
-                &inner_stats.max_value,
-                &min_value,
-                &max_value,
-            )
+    let encoding_only = source_type.as_ref().is_some_and(|source_type| {
+        changes_only_dictionary_encoding(source_type, target_type)
     });
+    let preserves_values = encoding_only
+        || source_type.is_some_and(|source_type| {
+            CastExpr::check_bigger_cast(target_type, &source_type)
+                || is_within_extrema(
+                    &inner_stats.min_value,
+                    &inner_stats.max_value,
+                    &min_value,
+                    &max_value,
+                )
+        });
     if !preserves_values {
         return ColumnStatistics::new_unknown();
     }
@@ -981,7 +984,14 @@ fn project_column_statistics_through_expr(
         null_count: inner_stats.null_count,
         distinct_count: inner_stats.distinct_count,
         sum_value: Precision::Absent,
-        byte_size: Precision::Absent,
+        // The same values in another encoding: their size is still the estimate
+        // of the column's, which a plan's size estimates need (left absent, the
+        // column would size its whole input instead).
+        byte_size: if encoding_only {
+            inner_stats.byte_size.to_inexact()
+        } else {
+            Precision::Absent
+        },
     }
 }
 
@@ -999,7 +1009,8 @@ fn column_statistics_at(
 /// encoded: it packs values into a dictionary whose values are of the same type,
 /// or unpacks such a dictionary into its values. Every row keeps its value, or
 /// its NULL, and values compare as before, so the column's bounds, NULL count
-/// and distinct count are the cast's too. Only its size in memory changes.
+/// and distinct count are the cast's too. Only its size in memory changes, so
+/// the column's size in bytes is no more than an estimate of the cast's.
 fn changes_only_dictionary_encoding(source: &DataType, target: &DataType) -> bool {
     match (source, target) {
         // A cast between dictionaries can narrow the key type, which a
@@ -2483,7 +2494,8 @@ pub(crate) mod tests {
 
     /// Packing a column into a dictionary of its own type changes no value, so
     /// the dictionary keeps the column's NULL count, distinct count and bounds,
-    /// the bounds as dictionary values, exact where the column's are.
+    /// the bounds as dictionary values, exact where the column's are, and its
+    /// size in bytes as an estimate.
     #[test]
     fn test_project_statistics_cast_into_a_dictionary_of_the_same_values() {
         let dictionary = DataType::Dictionary(
@@ -2510,7 +2522,7 @@ pub(crate) mod tests {
             min_value: Precision::Exact(as_dictionary("F")),
             max_value: Precision::Exact(as_dictionary("P")),
             sum_value: Precision::Absent,
-            byte_size: Precision::Absent,
+            byte_size: Precision::Inexact(90),
         };
         let (with_schema, without_schema) =
             cast_statistics(DataType::Utf8View, dictionary.clone(), stats.clone());
@@ -2563,7 +2575,7 @@ pub(crate) mod tests {
             min_value: Precision::Inexact(ScalarValue::from("a")),
             max_value: Precision::Inexact(ScalarValue::from("d")),
             sum_value: Precision::Absent,
-            byte_size: Precision::Absent,
+            byte_size: Precision::Inexact(40),
         };
         let (with_schema, without_schema) =
             cast_statistics(dictionary.clone(), DataType::Utf8, stats.clone());
