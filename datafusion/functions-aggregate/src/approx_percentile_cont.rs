@@ -500,7 +500,7 @@ mod tests {
         Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array,
         UInt16Array, UInt32Array, UInt64Array,
     };
-    use arrow::compute::{cast, filter, is_not_null};
+    use arrow::compute::{SortOptions, cast, filter, is_not_null, sort_to_indices, take};
     use arrow::datatypes::DataType;
     use datafusion_common::{Result, ScalarValue};
     use datafusion_expr::{Accumulator, EmitTo, GroupsAccumulator};
@@ -805,6 +805,32 @@ mod tests {
         }
     }
 
+    /// `values` as they are, or sorted ascending or descending, or sorted but
+    /// for a few values swapped late on: orders a sort may take shortcuts for.
+    fn in_some_order(values: &ArrayRef, rng: &mut StdRng) -> Result<ArrayRef> {
+        let order = rng.random_range(0..5);
+        if order > 2 || values.is_empty() {
+            return Ok(Arc::clone(values));
+        }
+        let options = SortOptions {
+            descending: order == 1,
+            nulls_first: rng.random(),
+        };
+        let mut indices = sort_to_indices(values, Some(options), None)?
+            .values()
+            .to_vec();
+        if order == 2 {
+            let len = indices.len();
+            for _ in 0..3 {
+                indices.swap(
+                    rng.random_range(len / 2..len),
+                    rng.random_range(len / 2..len),
+                );
+            }
+        }
+        Ok(take(values, &UInt32Array::from(indices), None)?)
+    }
+
     /// Feeds `batches` to an accumulator that sorts with `sort_total_order`
     /// and to one that sorts as before, and requires their digests after each
     /// batch and their percentiles to have the same bits.
@@ -912,7 +938,14 @@ mod tests {
                         let batches = (0..rng.random_range(0..5))
                             .map(|_| {
                                 let len = BATCH_LENGTHS[rng.random_range(0..9)];
-                                source_values(&source, kind, len, null_percent, &mut rng)
+                                let values = source_values(
+                                    &source,
+                                    kind,
+                                    len,
+                                    null_percent,
+                                    &mut rng,
+                                )?;
+                                in_some_order(&values, &mut rng)
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let data_type = match source {
