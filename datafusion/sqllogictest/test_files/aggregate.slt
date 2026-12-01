@@ -9577,11 +9577,16 @@ SELECT count(b.*) FROM count_wildcard_a AS a JOIN count_wildcard_b AS b ON b.aid
 3
 
 query I
+SELECT count(b.*) FROM count_wildcard_a AS a RIGHT JOIN count_wildcard_b AS b ON b.aid = a.id
+----
+3
+
+query I
 SELECT count(j.*) FROM (SELECT a.id, b.x FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) AS j
 ----
 4
 
-# A relation inside a subquery is not the relation of the same name outside it.
+# A relation that a subquery does not output is not the relation of the same name outside it.
 query I
 SELECT count(b.*) FROM (SELECT a.id FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) AS j JOIN count_wildcard_b AS b ON b.aid = j.id
 ----
