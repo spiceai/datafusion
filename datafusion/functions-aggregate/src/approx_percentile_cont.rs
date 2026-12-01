@@ -38,7 +38,9 @@ use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Coercion, Documentation, Expr, Signature,
     TypeSignature, TypeSignatureClass, Volatility,
 };
-use datafusion_functions_aggregate_common::tdigest::{DEFAULT_MAX_SIZE, TDigest};
+use datafusion_functions_aggregate_common::tdigest::{
+    DEFAULT_MAX_SIZE, TDigest, sort_total_order,
+};
 use datafusion_macros::user_doc;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
@@ -395,6 +397,38 @@ impl ApproxPercentileAccumulator {
             ),
         }
     }
+
+    /// Returns `values`, which hold no nulls, sorted in IEEE 754 totalOrder
+    /// and converted to `f64`.
+    ///
+    /// Sorts in the values' own type before converting, as converting a
+    /// signaling NaN to `f64` may quiet it and so change its place among NaNs.
+    fn sort_and_convert_to_float(values: &ArrayRef) -> Result<Vec<f64>> {
+        debug_assert!(
+            values.null_count() == 0,
+            "sort_and_convert_to_float assumes nulls have already been filtered out"
+        );
+        match values.data_type() {
+            DataType::Float64 => {
+                let mut sorted = downcast_value!(values, Float64Array).values().to_vec();
+                sort_total_order(&mut sorted);
+                Ok(sorted)
+            }
+            DataType::Float32 => {
+                let mut sorted = downcast_value!(values, Float32Array).values().to_vec();
+                sort_total_order(&mut sorted);
+                Ok(sorted.into_iter().map(|v| v as f64).collect())
+            }
+            DataType::Float16 => {
+                let mut sorted = downcast_value!(values, Float16Array).values().to_vec();
+                sort_total_order(&mut sorted);
+                Ok(sorted.into_iter().map(|v| v.to_f64()).collect())
+            }
+            e => internal_err!(
+                "APPROX_PERCENTILE_CONT is not expected to receive the type {e:?}"
+            ),
+        }
+    }
 }
 
 impl Accumulator for ApproxPercentileAccumulator {
@@ -408,8 +442,8 @@ impl Accumulator for ApproxPercentileAccumulator {
         if values.null_count() > 0 {
             values = filter(&values, &is_not_null(&values)?)?;
         }
-        let sorted_values = &arrow::compute::sort(&values, None)?;
-        let sorted_values = ApproxPercentileAccumulator::convert_to_float(sorted_values)?;
+        let sorted_values =
+            ApproxPercentileAccumulator::sort_and_convert_to_float(&values)?;
         self.digest = self.digest.merge_sorted_f64(&sorted_values);
         Ok(())
     }
