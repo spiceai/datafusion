@@ -28,6 +28,7 @@ use datafusion_common::Result;
 
 use datafusion_expr::EmitTo;
 
+mod dictionary;
 pub mod multi_group_by;
 
 mod row;
@@ -194,6 +195,12 @@ pub fn new_group_values(
             }
             DataType::BinaryView => {
                 return Ok(Box::new(GroupValuesBytesView::new(OutputType::BinaryView)));
+            }
+            DataType::Dictionary(_, _) => {
+                return single_group_by::dictionary::new_group_values(
+                    &schema.fields[0],
+                    group_ordering,
+                );
             }
             DataType::Boolean => {
                 return Ok(Box::new(GroupValuesBoolean::new()));
