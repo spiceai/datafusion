@@ -19,7 +19,7 @@ use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
-use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use arrow::array::{Array, ArrayRef, AsArray, Int64Array, new_null_array};
 use arrow::buffer::NullBuffer;
 use arrow::compute::take;
 use arrow::datatypes::{
@@ -252,11 +252,19 @@ struct GroupValuesDictionary<K: ArrowDictionaryKeyType + Send + Sync> {
     cached_values: Option<Weak<dyn Array>>,
     /// Group id for both null keys and keys that point to null values.
     null_group: Option<usize>,
+    /// Whether new groups may be numbered in any order rather than by their
+    /// first rows, which lets a batch whose keys use every value of its
+    /// dictionary intern the values as they stand instead of a copy of them.
+    any_group_order: bool,
     _phantom: PhantomData<K>,
 }
 
 impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
-    fn try_new(value_field: Field, group_ordering: &GroupOrdering) -> Result<Self> {
+    fn try_new(
+        value_field: Field,
+        group_ordering: &GroupOrdering,
+        any_group_order: bool,
+    ) -> Result<Self> {
         let schema = Arc::new(Schema::new(vec![value_field]));
         let values = new_inner_group_values(schema, group_ordering)?;
         Ok(Self {
@@ -264,6 +272,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
             value_to_group: ValueToGroup::default(),
             cached_values: None,
             null_group: None,
+            any_group_order,
             _phantom: PhantomData,
         })
     }
@@ -289,6 +298,39 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
                 self.value_to_group.reset(*value_index);
             }
         }
+    }
+
+    /// Interns every value of `values` in the order they stand, and the null
+    /// key when `null_key_pending`, recording each value's group.
+    fn intern_every_value(
+        &mut self,
+        values: &ArrayRef,
+        null_key_pending: bool,
+        pending: &[PendingValue],
+    ) -> Result<()> {
+        let mut value_groups = Vec::with_capacity(values.len());
+        if let Err(error) = self
+            .values
+            .intern(std::slice::from_ref(values), &mut value_groups)
+        {
+            self.reset_pending(pending);
+            return Err(error);
+        }
+        debug_assert_eq!(value_groups.len(), values.len());
+        for (value_index, group_index) in value_groups.into_iter().enumerate() {
+            self.value_to_group.insert(value_index, group_index);
+            if values.is_null(value_index) {
+                self.null_group = Some(group_index);
+            }
+        }
+        if null_key_pending && self.null_group.is_none() {
+            let null = new_null_array(values.data_type(), 1);
+            let mut null_groups = Vec::with_capacity(1);
+            self.values.intern(&[null], &mut null_groups)?;
+            self.null_group = null_groups.first().copied();
+        }
+        self.value_to_group.maybe_promote(values.len());
+        Ok(())
     }
 
     fn check_key_overflow(&self) -> Result<()> {
@@ -350,7 +392,22 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             ),
         }
 
-        if !pending.is_empty() {
+        let referenced_values = pending.len() - usize::from(null_key_pending);
+        if self.any_group_order
+            && referenced_values > 0
+            && referenced_values == values.len()
+        {
+            // The keys use every value: intern the values as they stand.
+            self.intern_every_value(values, null_key_pending, &pending)?;
+            for group in groups.iter_mut() {
+                if *group == PENDING {
+                    *group = self.null_group.expect("null key was resolved");
+                } else if *group & PENDING_VALUE_BIT != 0 {
+                    let value_index = *group & !PENDING_VALUE_BIT;
+                    *group = self.value_to_group.get(value_index);
+                }
+            }
+        } else if !pending.is_empty() {
             let indices: Int64Array = pending
                 .iter()
                 .map(|pending| match pending {
@@ -440,6 +497,24 @@ pub(in crate::aggregates::group_values) fn new_group_values(
     field: &Field,
     group_ordering: &GroupOrdering,
 ) -> Result<Box<dyn GroupValues>> {
+    new_dictionary_group_values(field, group_ordering, false)
+}
+
+/// Group values of the dictionary column `field` used only to give each value
+/// an id: ids of new values need not follow the values' first rows, so a batch
+/// whose keys use every value of its dictionary interns the values as they
+/// stand rather than a copy of them in first-row order.
+pub(in crate::aggregates::group_values) fn new_value_ids(
+    field: &Field,
+) -> Result<Box<dyn GroupValues>> {
+    new_dictionary_group_values(field, &GroupOrdering::None, true)
+}
+
+fn new_dictionary_group_values(
+    field: &Field,
+    group_ordering: &GroupOrdering,
+    any_group_order: bool,
+) -> Result<Box<dyn GroupValues>> {
     let DataType::Dictionary(key_type, value_type) = field.data_type() else {
         unreachable!("single dictionary group values require a dictionary field")
     };
@@ -450,6 +525,7 @@ pub(in crate::aggregates::group_values) fn new_group_values(
             Ok(Box::new(GroupValuesDictionary::<$K>::try_new(
                 value_field,
                 group_ordering,
+                any_group_order,
             )?) as Box<dyn GroupValues>)
         };
     }
@@ -548,6 +624,72 @@ mod tests {
         assert!(group_values.is_empty());
     }
 
+    /// Value ids of a batch whose keys use every value of its dictionary are
+    /// interned as the values stand, so they follow the dictionary's order
+    /// rather than the rows'; one value under two keys is still one id, and a
+    /// null key shares the null value's id. A batch using some values takes
+    /// the values it uses, in the order of their first rows.
+    #[test]
+    fn value_ids_intern_a_fully_used_dictionary_as_it_stands() {
+        let field = Field::new(
+            "group",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        );
+        let mut ids = new_value_ids(&field).unwrap();
+        let mut groups = vec![];
+        // Rows: NULL value, "b", "a", "b" under another key, NULL key.
+        let batch = i32_dict(
+            &[Some(3), Some(0), Some(1), Some(2), None],
+            &[Some("b"), Some("a"), Some("b"), None],
+        );
+        ids.intern(&[batch], &mut groups).unwrap();
+        assert_eq!(groups, vec![2, 0, 1, 0, 2]);
+
+        // Another dictionary: a null key takes the null value's id.
+        let batch = i32_dict(&[None, Some(0), Some(1)], &[Some("c"), Some("a")]);
+        ids.intern(&[batch], &mut groups).unwrap();
+        assert_eq!(groups, vec![2, 3, 1]);
+
+        // Some values unused: the used ones are taken in first-row order.
+        let batch = i32_dict(&[Some(2), Some(0)], &[Some("e"), Some("a"), Some("d")]);
+        ids.intern(&[batch], &mut groups).unwrap();
+        assert_eq!(groups, vec![4, 5]);
+
+        let emitted = ids.emit(EmitTo::All).unwrap();
+        assert_eq!(
+            str_values(&emitted[0]),
+            vec![
+                Some("b".into()),
+                Some("a".into()),
+                None,
+                Some("c".into()),
+                Some("d".into()),
+                Some("e".into())
+            ]
+        );
+
+        // A null key and no null value: the null gets an id after the values.
+        let mut ids = new_value_ids(&field).unwrap();
+        let batch = i32_dict(&[None, Some(1), Some(0)], &[Some("c"), Some("a")]);
+        ids.intern(&[batch], &mut groups).unwrap();
+        assert_eq!(groups, vec![2, 1, 0]);
+        let emitted = ids.emit(EmitTo::All).unwrap();
+        assert_eq!(
+            str_values(&emitted[0]),
+            vec![Some("c".into()), Some("a".into()), None]
+        );
+
+        // The group values of a dictionary column number groups by first rows.
+        let mut group_values = new_group_values(&field, &GroupOrdering::None).unwrap();
+        let batch = i32_dict(
+            &[Some(3), Some(0), Some(1), Some(2), None],
+            &[Some("b"), Some("a"), Some("b"), None],
+        );
+        group_values.intern(&[batch], &mut groups).unwrap();
+        assert_eq!(groups, vec![0, 1, 2, 1, 0]);
+    }
+
     #[test]
     fn null_does_not_consume_dictionary_key_capacity() {
         let field = Field::new(
@@ -612,6 +754,7 @@ mod tests {
         let mut group_values = GroupValuesDictionary::<Int32Type>::try_new(
             value_field,
             &GroupOrdering::None,
+            false,
         )
         .unwrap();
         let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
@@ -643,6 +786,7 @@ mod tests {
         let mut group_values = GroupValuesDictionary::<Int32Type>::try_new(
             value_field,
             &GroupOrdering::None,
+            false,
         )
         .unwrap();
         let values: ArrayRef = Arc::new(StringArray::from_iter_values(

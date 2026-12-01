@@ -45,9 +45,8 @@ use datafusion_execution::memory_pool::proxy::{HashTableAllocExt, VecAllocExt};
 use datafusion_expr::EmitTo;
 use hashbrown::hash_table::HashTable;
 
-use crate::aggregates::group_values::single_group_by::dictionary::new_group_values as new_dictionary_group_values;
+use crate::aggregates::group_values::single_group_by::dictionary::new_value_ids;
 use crate::aggregates::group_values::{GroupValues, HashValue};
-use crate::aggregates::order::GroupOrdering;
 
 /// The fewest bits a dictionary column's value ids get in the packed key. Ids
 /// count the distinct values a column has among the current groups, so 32 bits
@@ -397,7 +396,7 @@ impl<K: PackedKey> GroupValuesPacked<K> {
                 Ok(match layout {
                     FieldLayout::Dictionary { shift, bits } => KeyColumn::Dictionary {
                         field: field.as_ref().clone(),
-                        ids: new_dictionary_group_values(field, &GroupOrdering::None)?,
+                        ids: new_value_ids(field)?,
                         shift,
                         bits,
                     },
@@ -533,7 +532,7 @@ impl<K: PackedKey> GroupValuesPacked<K> {
         self.group_keys.clear();
         for column in &mut self.columns {
             if let KeyColumn::Dictionary { field, ids, .. } = column {
-                *ids = new_dictionary_group_values(field, &GroupOrdering::None)?;
+                *ids = new_value_ids(field)?;
             }
         }
         Ok(())
@@ -859,8 +858,8 @@ impl<K: PackedKey> GroupValues for GroupValuesPacked<K> {
             if let KeyColumn::Dictionary { field, ids, .. } = column {
                 // Start afresh rather than through `clear_shrink`, so no state of
                 // the old ids can outlive them.
-                *ids = new_dictionary_group_values(field, &GroupOrdering::None)
-                    .expect("field previously validated in try_new");
+                *ids =
+                    new_value_ids(field).expect("field previously validated in try_new");
             }
         }
     }
