@@ -766,9 +766,11 @@ impl TotalOrderFloat for half::f16 {
     }
 }
 
-/// Below this many values a comparison sort is faster than a radix sort of
-/// even one pass, whose histograms cost about as much as hundreds of values.
-const RADIX_SORT_MIN_LEN: usize = 128;
+/// Below this many values even two radix sort passes cost more than a
+/// comparison sort (see [`radix_sort_pays`]), and keys that differ in a single
+/// byte are rare, so shorter inputs skip the look at their keys and take the
+/// comparison sort.
+const RADIX_SORT_MIN_LEN: usize = 384;
 
 /// Sorts `values` ascending in IEEE 754 totalOrder, the order of `total_cmp`:
 /// negative NaNs, negative infinity, negative numbers, `-0.0`, `+0.0`, positive
@@ -813,39 +815,55 @@ enum SortPlan {
 }
 
 /// Chooses how to sort `values`, which number at least
-/// [`RADIX_SORT_MIN_LEN`], from the bytes in which their keys differ and from
-/// whether they are already in order.
+/// [`RADIX_SORT_MIN_LEN`], from the bytes in which their keys differ, whether
+/// they are already in order, and whether they hold few distinct values.
 ///
-/// Looks at 64 values at a time and settles on the comparison sort as soon as
-/// the values are out of order and differ in so many bytes that a radix sort
-/// cannot pay, so values that differ in every byte, as fractions do, cost
-/// little more than their comparison sort.
+/// Looks at 64 values at a time. Once the values are out of order it checks
+/// for few distinct values, once, and settles on the comparison sort as soon as
+/// they differ in so many bytes that a radix sort cannot pay, so values that
+/// differ in every byte, as fractions do, cost little more than their
+/// comparison sort.
 fn sort_plan<T: TotalOrderFloat>(values: &[T]) -> SortPlan {
+    let fold_keys = |(all, any): (u64, u64), values: &[T]| {
+        values.iter().fold((all, any), |(all, any), value| {
+            let key = value.total_order_key();
+            (all & key, any | key)
+        })
+    };
     let (mut all, mut any) = (u64::MAX, 0);
     let (mut ascending, mut descending) = (true, true);
     let mut previous = values[0].total_order_key();
-    for chunk in values.chunks(64) {
-        for value in chunk {
-            let key = value.total_order_key();
-            all &= key;
-            any |= key;
-            ascending &= previous <= key;
-            descending &= previous >= key;
-            previous = key;
-        }
-        if !ascending
-            && !descending
-            && !radix_sort_pays(values.len(), radix_sort_passes(all ^ any))
-        {
-            return SortPlan::Compare;
+    for (i, chunk) in values.chunks(64).enumerate() {
+        if ascending || descending {
+            for value in chunk {
+                let key = value.total_order_key();
+                ascending &= previous <= key;
+                descending &= previous >= key;
+                previous = key;
+            }
+            if ascending || descending {
+                // Values in order need no varying bytes.
+                continue;
+            }
+            // Out of order here: take in every key so far, and check once for
+            // few distinct values.
+            (all, any) = fold_keys((all, any), &values[..i * 64 + chunk.len()]);
+            if !radix_sort_pays(values.len(), radix_sort_passes(all ^ any))
+                || few_distinct_keys(values)
+            {
+                return SortPlan::Compare;
+            }
+        } else {
+            (all, any) = fold_keys((all, any), chunk);
+            if !radix_sort_pays(values.len(), radix_sort_passes(all ^ any)) {
+                return SortPlan::Compare;
+            }
         }
     }
     if ascending {
         SortPlan::InOrder
     } else if descending {
         SortPlan::Reversed
-    } else if few_distinct_keys(values) {
-        SortPlan::Compare
     } else {
         SortPlan::Radix(all ^ any)
     }
@@ -1416,9 +1434,22 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect();
-        match rng.random_range(0..4) {
+        match rng.random_range(0..5) {
             0 => values.sort_unstable_by(T::total_order_cmp),
             1 => values.sort_unstable_by(|a, b| b.total_order_cmp(a)),
+            // In order but for a few values late on, so the order breaks after
+            // keys whose bytes a radix sort still has to see.
+            2 => {
+                values.sort_unstable_by(T::total_order_cmp);
+                let len = values.len();
+                for _ in 0..3 {
+                    if len > 1 {
+                        let i = rng.random_range(len / 2..len);
+                        let j = rng.random_range(len / 2..len);
+                        values.swap(i, j);
+                    }
+                }
+            }
             _ => {}
         }
         values
