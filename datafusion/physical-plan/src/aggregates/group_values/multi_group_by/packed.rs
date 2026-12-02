@@ -752,6 +752,27 @@ fn compact_dictionary_keyed<T: ArrowDictionaryKeyType>(
     Ok(Arc::new(DictionaryArray::<T>::try_new(keys, values)?))
 }
 
+/// Adds `key` as a new group and returns the group's index.
+///
+/// `intern` looks up every row but reaches this only once per new group, so it
+/// is kept out of line: inlined, the insert and its table growth make the
+/// per-row lookup loop larger and slower for every aggregation whose rows
+/// mostly find an existing group.
+#[cold]
+#[inline(never)]
+fn insert_group<K: PackedKey>(
+    map: &mut HashTable<(K, usize)>,
+    map_size: &mut usize,
+    group_keys: &mut Vec<K>,
+    random_state: &RandomState,
+    key: K,
+) -> usize {
+    let group = group_keys.len();
+    map.insert_accounted((key, group), |(k, _)| k.hash(random_state), map_size);
+    group_keys.push(key);
+    group
+}
+
 impl<K: PackedKey> GroupValues for GroupValuesPacked<K> {
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
         self.pack_keys(cols)?;
@@ -762,16 +783,13 @@ impl<K: PackedKey> GroupValues for GroupValuesPacked<K> {
             let hash = key.hash(random_state);
             let group = match self.map.find(hash, |&(k, _)| k == key) {
                 Some(&(_, group)) => group,
-                None => {
-                    let group = self.group_keys.len();
-                    self.map.insert_accounted(
-                        (key, group),
-                        |(k, _)| k.hash(random_state),
-                        &mut self.map_size,
-                    );
-                    self.group_keys.push(key);
-                    group
-                }
+                None => insert_group(
+                    &mut self.map,
+                    &mut self.map_size,
+                    &mut self.group_keys,
+                    random_state,
+                    key,
+                ),
             };
             groups.push(group);
         }
