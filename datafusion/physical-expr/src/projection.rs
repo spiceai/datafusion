@@ -795,6 +795,7 @@ impl ProjectionExprs {
                 project_column_statistics_through_expr(
                     expr.as_ref(),
                     &stats.column_statistics,
+                    &stats.num_rows,
                     input_schema,
                 )
             };
@@ -899,6 +900,7 @@ fn modulo_result_distinct_count(expr: &dyn PhysicalExpr) -> Option<usize> {
 fn project_column_statistics_through_expr(
     expr: &dyn PhysicalExpr,
     column_stats: &[ColumnStatistics],
+    num_rows: &Precision<usize>,
     input_schema: Option<&Schema>,
 ) -> ColumnStatistics {
     if let Some(col) = expr.downcast_ref::<Column>() {
@@ -918,6 +920,7 @@ fn project_column_statistics_through_expr(
     let inner_stats = project_column_statistics_through_expr(
         cast_expr.expr.as_ref(),
         column_stats,
+        num_rows,
         input_schema,
     );
     let target_type = cast_expr.cast_type();
@@ -978,7 +981,7 @@ fn project_column_statistics_through_expr(
         return ColumnStatistics::new_unknown();
     }
 
-    ColumnStatistics {
+    let statistics = ColumnStatistics {
         min_value,
         max_value,
         null_count: inner_stats.null_count,
@@ -992,7 +995,62 @@ fn project_column_statistics_through_expr(
         } else {
             Precision::Absent
         },
+    };
+    // A cast that packs values into a dictionary fails on a batch with more
+    // distinct values than its keys index (`Dictionary(Int8, _)` indexes 128).
+    // Exact statistics let the optimizer answer a query from them without
+    // running the cast (`COUNT` from the NULL count, for one), which would turn
+    // that failure into an answer, so they stay exact only where the keys
+    // index every value the batch can hold.
+    match target_type {
+        DataType::Dictionary(key_type, values)
+            if !dictionary_keys_index_every_value(
+                key_type,
+                values,
+                num_rows,
+                &statistics.distinct_count,
+            ) =>
+        {
+            statistics.to_inexact()
+        }
+        _ => statistics,
     }
+}
+
+/// Whether a cast that packs a column into a dictionary with `key_type` keys
+/// and `values` values cannot run out of keys. A dictionary indexes as many
+/// distinct values as its key type has non-negative values, and the cast fails
+/// on a batch with more. That cannot happen when:
+/// - the keys are 64 bits wide: no batch holds 2^63 values;
+/// - the keys are 32 bits wide and the values `Utf8` or `Binary`: every
+///   distinct value but the empty one takes at least one of the array's at
+///   most `i32::MAX` bytes, so a batch holds at most 2^31 distinct values, as
+///   many as `Int32` keys index;
+/// - the column's exact row count or exact distinct count is within the keys'
+///   range, since no batch holds more distinct values than the column.
+fn dictionary_keys_index_every_value(
+    key_type: &DataType,
+    values: &DataType,
+    num_rows: &Precision<usize>,
+    distinct_count: &Precision<usize>,
+) -> bool {
+    let indexed: u64 = match key_type {
+        DataType::Int8 => 1 << 7,
+        DataType::UInt8 => 1 << 8,
+        DataType::Int16 => 1 << 15,
+        DataType::UInt16 => 1 << 16,
+        DataType::Int32 => 1 << 31,
+        DataType::UInt32 => 1 << 32,
+        DataType::Int64 | DataType::UInt64 => return true,
+        _ => return false,
+    };
+    if indexed >= 1 << 31 && matches!(values, DataType::Utf8 | DataType::Binary) {
+        return true;
+    }
+    [num_rows, distinct_count].into_iter().any(|count| {
+        matches!(count, Precision::Exact(count)
+            if u64::try_from(*count).is_ok_and(|count| count <= indexed))
+    })
 }
 
 fn column_statistics_at(
@@ -1009,8 +1067,10 @@ fn column_statistics_at(
 /// encoded: it packs values into a dictionary whose values are of the same type,
 /// or unpacks such a dictionary into its values. Every row keeps its value, or
 /// its NULL, and values compare as before, so the column's bounds, NULL count
-/// and distinct count are the cast's too. Only its size in memory changes, so
-/// the column's size in bytes is no more than an estimate of the cast's.
+/// and distinct count are the cast's too (exact only where packing cannot run
+/// out of keys: [`dictionary_keys_index_every_value`]). Only its size in memory
+/// changes, so the column's size in bytes is no more than an estimate of the
+/// cast's.
 fn changes_only_dictionary_encoding(source: &DataType, target: &DataType) -> bool {
     match (source, target) {
         // A cast between dictionaries can narrow the key type, which a
@@ -2463,9 +2523,19 @@ pub(crate) mod tests {
         to: DataType,
         stats: ColumnStatistics,
     ) -> (ColumnStatistics, ColumnStatistics) {
+        cast_statistics_over_rows(from, to, Precision::Exact(10), stats)
+    }
+
+    /// [`cast_statistics`] over an input of `num_rows` rows.
+    fn cast_statistics_over_rows(
+        from: DataType,
+        to: DataType,
+        num_rows: Precision<usize>,
+        stats: ColumnStatistics,
+    ) -> (ColumnStatistics, ColumnStatistics) {
         let input_schema = Schema::new(vec![Field::new("a", from, true)]);
         let input = Statistics {
-            num_rows: Precision::Exact(10),
+            num_rows,
             total_byte_size: Precision::Absent,
             column_statistics: vec![stats],
         };
@@ -2635,6 +2705,161 @@ pub(crate) mod tests {
                 "CAST from {from} to {to}"
             );
         }
+    }
+
+    /// Packing values into a dictionary fails on a batch with more distinct
+    /// values than the keys index, so the cast's statistics stay exact only
+    /// where the keys provably index every value, and are estimates elsewhere:
+    /// the optimizer must not answer a `COUNT` from them without running a cast
+    /// that fails. Unpacking a dictionary cannot fail.
+    #[test]
+    fn test_project_statistics_cast_into_a_dictionary_whose_keys_may_overflow() {
+        let dictionary = |key: DataType, values: DataType| {
+            DataType::Dictionary(Box::new(key), Box::new(values))
+        };
+        let stats = |distinct_count| ColumnStatistics {
+            null_count: Precision::Exact(0),
+            distinct_count,
+            ..ColumnStatistics::new_unknown()
+        };
+        let packed = |key: DataType,
+                      values: DataType,
+                      num_rows: Precision<usize>,
+                      distinct_count: Precision<usize>| {
+            let (with_schema, _) = cast_statistics_over_rows(
+                values.clone(),
+                dictionary(key, values),
+                num_rows,
+                stats(distinct_count),
+            );
+            (with_schema.null_count, with_schema.distinct_count)
+        };
+        let exact = Precision::Exact(0);
+        let estimated = Precision::Inexact(0);
+        for (key, values, num_rows, distinct_count, null_count) in [
+            // `Int8` keys index 128 values, which 129 rows can exceed.
+            (
+                DataType::Int8,
+                DataType::Utf8,
+                Precision::Exact(129),
+                Precision::Absent,
+                estimated,
+            ),
+            (
+                DataType::Int8,
+                DataType::Utf8,
+                Precision::Exact(128),
+                Precision::Absent,
+                exact,
+            ),
+            // An estimated row count proves nothing.
+            (
+                DataType::Int8,
+                DataType::Utf8,
+                Precision::Inexact(10),
+                Precision::Absent,
+                estimated,
+            ),
+            // An exact distinct count within the keys' range does.
+            (
+                DataType::UInt8,
+                DataType::Utf8,
+                Precision::Exact(1000),
+                Precision::Exact(256),
+                exact,
+            ),
+            (
+                DataType::UInt8,
+                DataType::Utf8,
+                Precision::Exact(1000),
+                Precision::Exact(257),
+                estimated,
+            ),
+            (
+                DataType::Int16,
+                DataType::Int64,
+                Precision::Exact(40_000),
+                Precision::Absent,
+                estimated,
+            ),
+            (
+                DataType::UInt16,
+                DataType::Int64,
+                Precision::Exact(40_000),
+                Precision::Absent,
+                exact,
+            ),
+            // 32-bit keys index every value of a `Utf8` or `Binary` array,
+            // whatever the row count...
+            (
+                DataType::Int32,
+                DataType::Utf8,
+                Precision::Absent,
+                Precision::Absent,
+                exact,
+            ),
+            (
+                DataType::UInt32,
+                DataType::Binary,
+                Precision::Inexact(10),
+                Precision::Absent,
+                exact,
+            ),
+            // ...but not of every array.
+            (
+                DataType::UInt32,
+                DataType::Utf8View,
+                Precision::Inexact(10),
+                Precision::Absent,
+                estimated,
+            ),
+            (
+                DataType::Int32,
+                DataType::LargeUtf8,
+                Precision::Absent,
+                Precision::Absent,
+                estimated,
+            ),
+            // 64-bit keys index every value a batch can hold.
+            (
+                DataType::Int64,
+                DataType::LargeUtf8,
+                Precision::Absent,
+                Precision::Absent,
+                exact,
+            ),
+            (
+                DataType::UInt64,
+                DataType::Utf8View,
+                Precision::Absent,
+                Precision::Absent,
+                exact,
+            ),
+        ] {
+            let case = format!(
+                "CAST from {values} to {}, {num_rows:?} rows, {distinct_count:?} distinct",
+                dictionary(key.clone(), values.clone())
+            );
+            let expected_distinct_count = if null_count == estimated {
+                distinct_count.to_inexact()
+            } else {
+                distinct_count
+            };
+            assert_eq!(
+                packed(key, values, num_rows, distinct_count),
+                (null_count, expected_distinct_count),
+                "{case}"
+            );
+        }
+
+        let (unpacked, _) = cast_statistics_over_rows(
+            dictionary(DataType::Int8, DataType::Utf8),
+            DataType::Utf8,
+            Precision::Absent,
+            stats(Precision::Exact(3)),
+        );
+        assert_eq!(unpacked.null_count, Precision::Exact(0));
+        assert_eq!(unpacked.distinct_count, Precision::Exact(3));
     }
 
     #[test]
