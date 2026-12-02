@@ -1141,6 +1141,37 @@ fn natural_right_join() {
 }
 
 #[test]
+fn natural_join_without_common_columns() {
+    // An inner NATURAL join with no common column is a cross join; an outer one joins
+    // ON true, so it keeps its preserved rows when the other side is empty.
+    let plan = logical_plan("SELECT a.id FROM person a NATURAL JOIN lineitem b").unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: a.id
+      Cross Join:
+        SubqueryAlias: a
+          TableScan: person
+        SubqueryAlias: b
+          TableScan: lineitem
+    "
+    );
+    let plan =
+        logical_plan("SELECT a.id FROM person a NATURAL LEFT JOIN lineitem b").unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: a.id
+      Left Join:  Filter: Boolean(true)
+        SubqueryAlias: a
+          TableScan: person
+        SubqueryAlias: b
+          TableScan: lineitem
+    "
+    );
+}
+
+#[test]
 fn select_with_having() {
     let sql = "SELECT id, age
                    FROM person
