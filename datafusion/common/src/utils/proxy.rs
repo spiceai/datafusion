@@ -155,6 +155,10 @@ where
 {
     type T = T;
 
+    // Group-by hash tables call this once per new group. Without the hint,
+    // whether it inlines into them depends on how the calling crate happens
+    // to be split into codegen units.
+    #[inline]
     fn insert_accounted(
         &mut self,
         x: Self::T,
