@@ -32,7 +32,9 @@ use crate::utils::{
 use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, not_impl_err, plan_err};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, Result, TableReference, not_impl_err, plan_err,
+};
 use datafusion_common::{NullHandling, RecursionUnnestOption, UnnestOptions};
 use datafusion_expr::ExprSchemable;
 use datafusion_expr::builder::get_struct_unnested_columns;
@@ -42,11 +44,12 @@ use datafusion_expr::expr_rewriter::{
     normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
 };
 use datafusion_expr::select_expr::SelectExpr;
+use datafusion_expr::table_function::TableFunctionApply;
 use datafusion_expr::utils::{
     expr_as_column_expr, expr_to_columns, find_aggregate_exprs, find_window_exprs,
 };
 use datafusion_expr::{
-    Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
+    Aggregate, Expr, Filter, GroupingSet, JoinType, LogicalPlan, LogicalPlanBuilder,
     LogicalPlanBuilderOptions, Partitioning, SortExpr,
 };
 
@@ -120,6 +123,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         // Process `from` clause
         let plan = self.plan_from_tables(select.from, planner_context)?;
+        planner_context
+            .set_outer_join_nullable_relations(outer_join_nullable_relations(&plan));
         let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
 
         // Process `where` clause
@@ -1453,6 +1458,72 @@ fn check_conflicting_windows(window_defs: &[NamedWindowDefinition]) -> Result<()
         }
     }
     Ok(())
+}
+
+/// The relations of a plan (a SELECT's FROM plan, a query body or a pipe operator input)
+/// whose rows an outer join can fill with NULLs. It reads join types, not predicates. A
+/// relation counts only where its columns are visible: a subquery alias hides the relations
+/// inside it, and a node keeps only the relations its output still names.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+pub(crate) fn outer_join_nullable_relations(
+    plan: &LogicalPlan,
+) -> HashSet<TableReference> {
+    fn qualifiers(schema: &DFSchema) -> impl Iterator<Item = TableReference> + '_ {
+        schema.iter().filter_map(|(q, _)| q.cloned())
+    }
+    match plan {
+        LogicalPlan::Join(join) => {
+            enum Side {
+                Kept,
+                Nullable,
+                Dropped,
+            }
+            let (left, right) = match join.join_type {
+                JoinType::Inner => (Side::Kept, Side::Kept),
+                JoinType::Left => (Side::Kept, Side::Nullable),
+                JoinType::Right => (Side::Nullable, Side::Kept),
+                JoinType::Full => (Side::Nullable, Side::Nullable),
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+                    (Side::Kept, Side::Dropped)
+                }
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                    (Side::Dropped, Side::Kept)
+                }
+            };
+            let mut relations = HashSet::new();
+            for (side, input) in [(left, &join.left), (right, &join.right)] {
+                match side {
+                    Side::Kept => relations.extend(outer_join_nullable_relations(input)),
+                    Side::Nullable => relations.extend(qualifiers(input.schema())),
+                    Side::Dropped => {}
+                }
+            }
+            relations
+        }
+        LogicalPlan::SubqueryAlias(_) => HashSet::new(),
+        _ => {
+            let mut relations: HashSet<TableReference> = plan
+                .inputs()
+                .into_iter()
+                .flat_map(outer_join_nullable_relations)
+                .collect();
+            if let Some(apply) = TableFunctionApply::from_plan(plan)
+                && apply.preserve_unmatched
+            {
+                let input_fields = apply.input.schema().fields().len();
+                relations.extend(
+                    apply
+                        .schema
+                        .iter()
+                        .skip(input_fields)
+                        .filter_map(|(q, _)| q.cloned()),
+                );
+            }
+            let visible: HashSet<TableReference> = qualifiers(plan.schema()).collect();
+            relations.retain(|relation| visible.contains(relation));
+            relations
+        }
+    }
 }
 
 /// Returns true if the expression recursively contains an `Expr::Unnest` expression

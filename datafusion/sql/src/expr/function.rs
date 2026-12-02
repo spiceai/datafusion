@@ -659,6 +659,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .transpose()?
                     .map(Box::new);
 
+                check_count_wildcard_on_nullable_side(
+                    fun.name(),
+                    &resolved_args,
+                    function_args.distinct,
+                    schema,
+                    planner_context,
+                )?;
+
                 let mut window_expr = RawWindowExpr {
                     func_def: fun,
                     args: resolved_args,
@@ -830,6 +838,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 } else {
                     args
                 };
+
+                check_count_wildcard_on_nullable_side(
+                    fm.name(),
+                    &resolved_args,
+                    distinct,
+                    schema,
+                    planner_context,
+                )?;
 
                 let mut aggregate_expr = RawAggregateExpr {
                     func: fm,
@@ -1202,6 +1218,52 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         }
     }
+}
+
+/// Refuses `count(t.*)` when `t` is on the nullable side of an outer join: it is planned as
+/// `count(1)`, which also counts the rows that the join fills with NULLs for `t`. Also refuses
+/// a qualifier that names no field, as `count(t.*)` does before it gets here.
+/// `count(DISTINCT t.*)` is refused by the count planners.
+fn check_count_wildcard_on_nullable_side(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    schema: &DFSchema,
+    planner_context: &PlannerContext,
+) -> Result<()> {
+    // TODO: remove the next line after `Expr::Wildcard` is removed
+    #[expect(deprecated)]
+    let [
+        Expr::Wildcard {
+            qualifier: Some(qualifier),
+            ..
+        },
+    ] = args
+    else {
+        return Ok(());
+    };
+    if name != "count" || distinct {
+        return Ok(());
+    }
+    // `count((t.*))` reaches here without the qualifier check of `count(t.*)`
+    let fields = schema.fields_indices_with_qualified(qualifier);
+    if fields.is_empty() {
+        return plan_err!("Invalid qualifier {qualifier}");
+    }
+    let nullable = planner_context.outer_join_nullable_relations();
+    let on_nullable_side = fields.into_iter().any(|i| {
+        schema
+            .qualified_field(i)
+            .0
+            .is_some_and(|q| nullable.contains(q))
+    });
+    if on_nullable_side {
+        let relation = qualifier.to_quoted_string();
+        return plan_err!(
+            "count({relation}.*) is not supported when {relation} is on the nullable side of an outer join: it would also count the rows that the join fills with NULLs for {relation}. Count a column of {relation} that is never NULL in {relation}: count({relation}.<column>)"
+        );
+    }
+    Ok(())
 }
 
 /// After normalization with [normalize_ident], check whether all params are unique

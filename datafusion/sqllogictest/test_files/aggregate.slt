@@ -9487,3 +9487,156 @@ query III
 SELECT count(*), count(t.*), count(DISTINCT t.a) FROM (VALUES (1, 'a'), (1, 'a'), (NULL, NULL)) AS t(a, b)
 ----
 3 3 1
+
+statement ok
+CREATE TABLE count_wildcard_a(id INT) AS VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE count_wildcard_b(aid INT, x INT) AS VALUES (1, 10), (1, 10), (2, NULL);
+
+# count(t.*) is planned as count(1), so on the nullable side of an outer join it would
+# also count the rows that the join fills with NULLs for t.
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side of an outer join: it would also count the rows that the join fills with NULLs for b\. Count a column of b that is never NULL in b: count\(b\.<column>\)
+SELECT a.id, count(b.*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id GROUP BY a.id
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT a.id, count(b.*) OVER (PARTITION BY a.id) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id
+
+statement error DataFusion error: Error during planning: count\(count_wildcard_b\.\*\) is not supported when count_wildcard_b is on the nullable side
+SELECT count(count_wildcard_b.*) FROM count_wildcard_a LEFT JOIN count_wildcard_b ON count_wildcard_b.aid = count_wildcard_a.id
+
+statement error DataFusion error: Error during planning: count\(a\.\*\) is not supported when a is on the nullable side
+SELECT count(a.*) FROM count_wildcard_a AS a RIGHT JOIN count_wildcard_b AS b ON b.aid = a.id
+
+statement error DataFusion error: Error during planning: count\(a\.\*\) is not supported when a is on the nullable side
+SELECT count(a.*) FROM count_wildcard_a AS a FULL JOIN count_wildcard_b AS b ON b.aid = a.id
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT count(b.*) FROM count_wildcard_a AS a FULL JOIN count_wildcard_b AS b ON b.aid = a.id
+
+statement error DataFusion error: Error during planning: count\(c\.\*\) is not supported when c is on the nullable side
+SELECT count(c.*) FROM count_wildcard_a AS a LEFT JOIN (count_wildcard_b AS b JOIN count_wildcard_a AS c ON c.id = b.aid) ON b.aid = a.id
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT count(b.*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id JOIN count_wildcard_a AS c ON c.id = a.id
+
+statement error DataFusion error: Error during planning: count\(s\.\*\) is not supported when s is on the nullable side
+SELECT a.id, count(s.*) FROM count_wildcard_a AS a LEFT JOIN LATERAL generate_series(1, a.id - 1) AS s ON true GROUP BY a.id
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT a.id, [count(b.*)] FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id GROUP BY a.id
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT a.id FROM count_wildcard_a AS a |> LEFT JOIN count_wildcard_b AS b ON b.aid = a.id |> AGGREGATE count(b.*) GROUP BY a.id
+
+statement error DataFusion error: Error during planning: count\("B"\.\*\) is not supported when "B" is on the nullable side of an outer join: it would also count the rows that the join fills with NULLs for "B"\. Count a column of "B" that is never NULL in "B": count\("B"\.<column>\)
+SELECT count("B".*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS "B" ON "B".aid = a.id
+
+# count((t.*)) parses in the PostgreSQL dialect and gets the same qualifier check as count(t.*).
+statement ok
+set datafusion.sql_parser.dialect = 'PostgreSQL';
+
+statement error DataFusion error: Error during planning: Invalid qualifier count_wildcard_b
+SELECT a.id, count((count_wildcard_b.*)) FROM count_wildcard_a AS a LEFT JOIN public.count_wildcard_b ON public.count_wildcard_b.aid = a.id GROUP BY a.id
+
+statement ok
+set datafusion.sql_parser.dialect = 'Generic';
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+(SELECT a.id, b.aid, count(*) AS cnt FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id GROUP BY a.id, b.aid) ORDER BY count(b.*), a.id
+
+# The ORDER BY of a parenthesized query reads that query's relations, not the enclosing ones.
+query I
+SELECT count(*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id WHERE EXISTS ((SELECT b.aid, count(*) AS cnt FROM count_wildcard_b AS b GROUP BY b.aid) ORDER BY count(b.*))
+----
+4
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT count(b.*) FROM (count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) LEFT SEMI JOIN count_wildcard_a AS c ON c.id = a.id
+
+statement error DataFusion error: Error during planning: count\(b\.\*\) is not supported when b is on the nullable side
+SELECT count(b.*) FROM count_wildcard_a AS c RIGHT SEMI JOIN (count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) ON c.id = a.id
+
+# Each SELECT of a UNION has its own nullable relations.
+query I rowsort
+SELECT count(*) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id UNION ALL SELECT count(b.*) FROM count_wildcard_b AS b
+----
+3
+4
+
+# The preserved side of an outer join, an inner join, and a subquery over an outer
+# join count every row.
+query III
+SELECT count(a.*), count(*), count(b.aid) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id
+----
+4 4 3
+
+query I
+SELECT count(b.*) FROM count_wildcard_a AS a JOIN count_wildcard_b AS b ON b.aid = a.id
+----
+3
+
+query I
+SELECT count(b.*) FROM count_wildcard_a AS a RIGHT JOIN count_wildcard_b AS b ON b.aid = a.id
+----
+3
+
+query I
+SELECT count(j.*) FROM (SELECT a.id, b.x FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) AS j
+----
+4
+
+# A relation that a subquery does not output is not the relation of the same name outside it.
+query I
+SELECT count(b.*) FROM (SELECT a.id FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) AS j JOIN count_wildcard_b AS b ON b.aid = j.id
+----
+5
+
+query I
+SELECT count(b.*) FROM (SELECT a.id FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) JOIN count_wildcard_b AS b ON b.aid = a.id
+----
+5
+
+# A subquery alias names the subquery's rows, even when a relation inside has the same name.
+query I
+SELECT count(b.*) FROM (SELECT a.id, b.x FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) AS b
+----
+4
+
+# The side that a semi or anti join drops is not in its output.
+query I
+SELECT count(b.*) FROM (SELECT a.id FROM count_wildcard_a AS a EXCEPT SELECT b.aid FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id) JOIN count_wildcard_b AS b ON b.aid = a.id
+----
+0
+
+# A LATERAL table function that keeps no unmatched row, and the kept side of one that
+# does, count every row.
+query I
+SELECT count(s.*) FROM count_wildcard_a AS a CROSS JOIN LATERAL generate_series(1, CAST(a.id AS BIGINT)) AS s
+----
+6
+
+query I
+SELECT count(a.*) FROM count_wildcard_a AS a LEFT JOIN LATERAL generate_series(1, a.id - 1) AS s ON true
+----
+4
+
+# A pipe alias names the whole result, whose rows are not filled with NULLs.
+query I
+SELECT a.id, b.x FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id |> AS b |> AGGREGATE count(b.*)
+----
+4
+
+# The suggested form counts the matching rows.
+query II
+SELECT a.id, count(b.aid) FROM count_wildcard_a AS a LEFT JOIN count_wildcard_b AS b ON b.aid = a.id GROUP BY a.id ORDER BY a.id
+----
+1 2
+2 1
+3 0
+
+statement ok
+DROP TABLE count_wildcard_a;
+
+statement ok
+DROP TABLE count_wildcard_b;

@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::select::outer_join_nullable_relations;
 
 use datafusion_common::{Constraints, DFSchema, Result, not_impl_err};
 use datafusion_expr::expr::{Sort, WildcardOptions};
@@ -83,6 +84,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let plan = crate::stack::maybe_grow(|| {
                     self.set_expr_to_plan(other, planner_context)
                 })?;
+                planner_context.set_outer_join_nullable_relations(
+                    outer_join_nullable_relations(&plan),
+                );
                 let oby_exprs = to_order_by_exprs(order_by)?;
                 let order_by_rex = self.order_by_to_sort_expr(
                     oby_exprs,
@@ -119,6 +123,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         pipe_operator: PipeOperator,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        planner_context
+            .set_outer_join_nullable_relations(outer_join_nullable_relations(&plan));
         match pipe_operator {
             PipeOperator::Where { expr } => {
                 self.plan_selection(Some(expr), plan, planner_context)
