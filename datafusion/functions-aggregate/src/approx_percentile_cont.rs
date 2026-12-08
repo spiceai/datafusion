@@ -511,9 +511,9 @@ mod tests {
 
     use crate::approx_percentile_cont::ApproxPercentileAccumulator;
 
-    /// [`ApproxPercentileAccumulator`] updating as it did before
-    /// `sort_total_order`: each batch sorted by arrow's comparison sort in the
-    /// input's type, then converted to `f64`.
+    /// The reference that `sort_total_order` must match: an
+    /// [`ApproxPercentileAccumulator`] whose update sorts each batch with
+    /// arrow's comparison sort in the input's type, then converts it to `f64`.
     #[derive(Debug)]
     struct ComparisonSortAccumulator(ApproxPercentileAccumulator);
 
@@ -612,7 +612,7 @@ mod tests {
     /// `merge_sorted_f64` asserts that its input is sorted as `f64`, which a
     /// `Float32` or `Float16` signaling NaN breaks: sorted in its own type and
     /// then quieted by the conversion to `f64`, it can land after a NaN it now
-    /// orders before. A release build takes them, before this change and after.
+    /// orders before. A release build has no such assertion and keeps them.
     fn quiet_in_debug(bits: u64, nan_exponent: u64, quiet_bit: u64) -> u64 {
         let nan = bits & nan_exponent == nan_exponent && bits & (quiet_bit - 1) != 0;
         if cfg!(debug_assertions) && nan {
@@ -832,8 +832,8 @@ mod tests {
     }
 
     /// Feeds `batches` to an accumulator that sorts with `sort_total_order`
-    /// and to one that sorts as before, and requires their digests after each
-    /// batch and their percentiles to have the same bits.
+    /// and to a [`ComparisonSortAccumulator`], and requires their digests
+    /// after each batch and their percentiles to have the same bits.
     fn check_ungrouped(
         batches: &[ArrayRef],
         data_type: &DataType,
@@ -923,11 +923,11 @@ mod tests {
     }
 
     /// Sorting each batch with `sort_total_order` gives the same digests and
-    /// percentiles, bit for bit, as the comparison sort did: for every type the
-    /// function takes, ungrouped and per group, with and without nulls, and
-    /// for empty inputs, inputs of only nulls and empty groups.
+    /// percentiles, bit for bit, as sorting it with the comparison sort: for
+    /// every type the function takes, ungrouped and per group, with and without
+    /// nulls, and for empty inputs, inputs of only nulls and empty groups.
     #[test]
-    fn sorting_by_sort_total_order_answers_as_the_comparison_sort_did() -> Result<()> {
+    fn sorting_by_sort_total_order_answers_as_the_comparison_sort_does() -> Result<()> {
         const BATCH_LENGTHS: [usize; 9] = [0, 1, 5, 127, 128, 200, 1_000, 2_048, 8_192];
         const PERCENTILES: [f64; 5] = [0.0, 0.01, 0.5, 0.99, 1.0];
         for seed in 0..2_u64 {
