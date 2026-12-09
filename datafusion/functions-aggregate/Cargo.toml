@@ -97,6 +97,10 @@ name = "percentile_cont"
 harness = false
 
 [[bench]]
+name = "approx_percentile_cont"
+harness = false
+
+[[bench]]
 name = "sliding_max"
 harness = false
 

@@ -23,11 +23,12 @@ use arrow::array::types::{
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use arrow::array::{ArrayRef, downcast_primitive};
-use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use datafusion_common::Result;
 
 use datafusion_expr::EmitTo;
 
+mod dictionary;
 pub mod multi_group_by;
 
 mod row;
@@ -125,11 +126,17 @@ pub trait GroupValues: Send {
 ///     the specific [`GroupValues`] implementation, such implementation
 ///     will be chosen.
 ///
+///   - If group by multiple columns without an input ordering, each column a
+///     dictionary or an integer-like primitive and at least one a dictionary,
+///     and the key fits in 128 bits, `GroupValuesPacked` will be chosen (see
+///     [`packs_group_keys`]).
+///
 ///   - If group by multiple columns, and all column types have the specific
 ///     `GroupColumn` implementations, `GroupValuesColumn` will be chosen.
 ///
 ///   - Otherwise, the general implementation `GroupValuesRows` will be chosen.
 ///
+/// `GroupValuesPacked`: crate::aggregates::group_values::multi_group_by::packed::GroupValuesPacked
 /// `GroupColumn`:  crate::aggregates::group_values::multi_group_by::GroupColumn
 /// `GroupValuesColumn`: crate::aggregates::group_values::multi_group_by::GroupValuesColumn
 /// `GroupValuesRows`: crate::aggregates::group_values::GroupValuesRows
@@ -195,11 +202,21 @@ pub fn new_group_values(
             DataType::BinaryView => {
                 return Ok(Box::new(GroupValuesBytesView::new(OutputType::BinaryView)));
             }
+            DataType::Dictionary(_, _) => {
+                return single_group_by::dictionary::new_group_values(
+                    &schema.fields[0],
+                    group_ordering,
+                );
+            }
             DataType::Boolean => {
                 return Ok(Box::new(GroupValuesBoolean::new()));
             }
             _ => {}
         }
+    }
+
+    if packs_group_keys(schema.as_ref(), group_ordering) {
+        return multi_group_by::packed::new_group_values(&schema);
     }
 
     if multi_group_by::supported_schema(schema.as_ref()) {
@@ -211,4 +228,16 @@ pub fn new_group_values(
     } else {
         Ok(Box::new(GroupValuesRows::try_new(schema)?))
     }
+}
+
+/// Whether [`new_group_values`] gives a group by of `schema` and
+/// `group_ordering` the group values that pack each row's key into one integer:
+/// a group by of two or more columns without an input ordering, each column a
+/// dictionary (of strings, binaries or integer-like primitives) or an
+/// integer-like primitive, at least one a dictionary, whose key fits in 128
+/// bits. Such a group by finds each row's group by comparing integers, with the
+/// values of each dictionary looked at once per batch rather than once per row.
+pub fn packs_group_keys(schema: &Schema, group_ordering: &GroupOrdering) -> bool {
+    matches!(group_ordering, GroupOrdering::None)
+        && multi_group_by::packed::packed_key_bits(schema).is_some()
 }

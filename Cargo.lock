@@ -2550,6 +2550,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr-common",
  "datafusion-physical-expr-common",
+ "half",
  "rand 0.9.4",
 ]
 

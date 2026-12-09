@@ -1645,6 +1645,78 @@ mod tests {
         Ok(())
     }
 
+    /// The statistics of `predicate` over 100 rows of a column `a` of
+    /// `data_type`, none NULL, with 13 distinct values between the `bounds`
+    /// (unknown without them).
+    fn filtered_statistics(
+        data_type: DataType,
+        bounds: Option<(ScalarValue, ScalarValue)>,
+        predicate: impl Fn(&Schema) -> Result<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<Statistics>> {
+        let schema = Schema::new(vec![Field::new("a", data_type, false)]);
+        let (min_value, max_value) = bounds
+            .map_or((Precision::Absent, Precision::Absent), |(min, max)| {
+                (Precision::Exact(min), Precision::Exact(max))
+            });
+        let input = Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Exact(100),
+                total_byte_size: Precision::Absent,
+                column_statistics: vec![ColumnStatistics {
+                    null_count: Precision::Exact(0),
+                    min_value,
+                    max_value,
+                    distinct_count: Precision::Inexact(13),
+                    ..Default::default()
+                }],
+            },
+            schema.clone(),
+        ));
+        let filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate(&schema)?, input)?);
+        StatisticsContext::new().compute(filter.as_ref(), &StatisticsArgs::new())
+    }
+
+    /// A filter over a dictionary column whose bounds are dictionary values,
+    /// read through a cast to the dictionary's values (as a filter pushed below
+    /// a cast back out of a dictionary reads it), estimates its rows: the
+    /// bounds do not fail the analysis, and the estimate is the one the filter
+    /// gets when the column's bounds are unknown.
+    #[test]
+    fn test_filter_statistics_over_dictionary_bounds() -> Result<()> {
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let as_dictionary = |value: &str| {
+            ScalarValue::Dictionary(
+                Box::new(DataType::UInt32),
+                Box::new(ScalarValue::from(value)),
+            )
+        };
+        for op in [Operator::GtEq, Operator::Eq, Operator::Lt] {
+            let predicate = |schema: &Schema| {
+                binary(
+                    Arc::new(CastExpr::new(col("a", schema)?, DataType::Utf8, None)),
+                    op,
+                    lit("c"),
+                    schema,
+                )
+            };
+            let bounded = filtered_statistics(
+                dictionary.clone(),
+                Some((as_dictionary("a"), as_dictionary("m"))),
+                predicate,
+            )?;
+            let unbounded = filtered_statistics(dictionary.clone(), None, predicate)?;
+            assert_eq!(bounded.num_rows, unbounded.num_rows, "a {op} 'c'");
+            assert!(
+                matches!(bounded.num_rows, Precision::Inexact(rows) if rows < 100),
+                "a {op} 'c': {:?}",
+                bounded.num_rows
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_filter_statistics_basic_expr() -> Result<()> {
         // Table:

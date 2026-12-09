@@ -20,7 +20,9 @@
 mod boolean;
 mod bytes;
 pub mod bytes_view;
+mod dictionary;
 mod fixed_size_binary;
+pub(crate) mod packed;
 pub mod primitive;
 pub mod row_backed;
 
@@ -34,7 +36,6 @@ use crate::aggregates::group_values::multi_group_by::{
     primitive::PrimitiveGroupValueBuilder, row_backed::RowsGroupColumn,
 };
 use arrow::array::{Array, ArrayRef, BooleanBufferBuilder};
-use arrow::compute::cast;
 use arrow::datatypes::{
     BinaryViewType, DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type,
     DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
@@ -48,7 +49,7 @@ use arrow::datatypes::{
 };
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
+use datafusion_common::{Result, not_impl_err};
 use datafusion_execution::memory_pool::proxy::{HashTableAllocExt, VecAllocExt};
 use datafusion_expr::EmitTo;
 use datafusion_physical_expr::binary_map::OutputType;
@@ -85,7 +86,7 @@ pub trait GroupColumn: Send + Sync {
     /// And if found nth result in `equal_to_results` is already
     /// `false`, the check for nth row will be skipped.
     fn vectorized_equal_to(
-        &self,
+        &mut self,
         lhs_rows: &[usize],
         array: &ArrayRef,
         rhs_rows: &[usize],
@@ -202,13 +203,6 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
     ///   `latest group index -> older group index -> even older group index -> ...`
     group_index_lists: Vec<Vec<usize>>,
 
-    /// When emitting first n, we need to decrease/erase group indices in
-    /// `map` and `group_index_lists`.
-    ///
-    /// This buffer is used to temporarily store the remaining group indices in
-    /// a specific list in `group_index_lists`.
-    emit_group_index_list_buffer: Vec<usize>,
-
     /// Buffers for `vectorized_append` and `vectorized_equal_to`
     vectorized_operation_buffers: VectorizedOperationBuffers,
 
@@ -284,7 +278,6 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             schema,
             map,
             group_index_lists: Vec::new(),
-            emit_group_index_list_buffer: Vec::new(),
             vectorized_operation_buffers: VectorizedOperationBuffers::default(),
             map_size: 0,
             group_values,
@@ -658,7 +651,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         equal_to_results.truncate(0);
         equal_to_results.append_n(n, true);
 
-        for (col_idx, group_col) in self.group_values.iter().enumerate() {
+        for (col_idx, group_col) in self.group_values.iter_mut().enumerate() {
             group_col.vectorized_equal_to(
                 &self.vectorized_operation_buffers.equal_to_group_indices,
                 &cols[col_idx],
@@ -980,7 +973,7 @@ fn group_column_supported_type(data_type: &DataType) -> bool {
             | DataType::Utf8View
             | DataType::BinaryView
             | DataType::Boolean
-    )
+    ) || matches!(data_type, DataType::Dictionary(_,v ) if group_column_supported_type(v))
 }
 
 /// Build a [`GroupColumn`] for a single schema field.
@@ -1130,6 +1123,33 @@ fn make_group_column(field: &Field) -> Result<Box<dyn GroupColumn>> {
                 v.push(Box::new(BooleanGroupValueBuilder::<false>::new()));
             }
         }
+        DataType::Dictionary(ref key_dt, ref value_dt) => {
+            let new_field = Field::new("", *value_dt.clone(), true);
+            let inner = make_group_column(&new_field)?;
+            macro_rules! dict_col {
+                ($T:ty) => {
+                    Box::new(dictionary::DictionaryGroupValuesColumn::<$T>::new(
+                        inner, &new_field,
+                    ))
+                };
+            }
+            let col: Box<dyn GroupColumn> = match key_dt.as_ref() {
+                DataType::Int8 => dict_col!(Int8Type),
+                DataType::Int16 => dict_col!(Int16Type),
+                DataType::Int32 => dict_col!(Int32Type),
+                DataType::Int64 => dict_col!(Int64Type),
+                DataType::UInt8 => dict_col!(UInt8Type),
+                DataType::UInt16 => dict_col!(UInt16Type),
+                DataType::UInt32 => dict_col!(UInt32Type),
+                DataType::UInt64 => dict_col!(UInt64Type),
+                _ => {
+                    return not_impl_err!(
+                        "Dictionary key type {key_dt} not supported in GroupValuesColumn"
+                    );
+                }
+            };
+            v.push(col)
+        }
         // Generic fallback for nested types (Struct / List / LargeList /
         // FixedSizeList, recursively) that lack a type-specialized builder but
         // can be encoded by arrow's row format. This is what lets a mixed
@@ -1178,7 +1198,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
     }
 
     fn emit(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let mut output = match emit_to {
+        let output = match emit_to {
             EmitTo::All => {
                 // Replace the column builders with a fresh set so the
                 // aggregator is immediately reusable after the drain.
@@ -1200,47 +1220,48 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                     .iter_mut()
                     .map(|v| v.take_n(n))
                     .collect::<Vec<_>>();
-                let mut next_new_list_offset = 0;
+                // The table is visited in bucket order, not in the order its
+                // lists were made, so the kept lists move to a new vector
+                // rather than over lists other buckets have yet to read.
+                let mut old_group_index_lists = mem::take(&mut self.group_index_lists);
+                let group_index_lists = &mut self.group_index_lists;
 
                 self.map.retain(|(_exist_hash, group_idx_view)| {
                     // In non-streaming case, we need to check if the `group index view`
                     // is `inlined` or `non-inlined`
                     if !STREAMING && group_idx_view.is_non_inlined() {
-                        // Non-inlined case
-                        // We take `group_index_list` from `old_group_index_lists`
-
-                        // list_offset is incrementally
-                        self.emit_group_index_list_buffer.clear();
+                        // Non-inlined case: keep the indices at or after `n`,
+                        // shifted down by `n`
                         let list_offset = group_idx_view.value() as usize;
-                        for group_index in self.group_index_lists[list_offset].iter() {
-                            if let Some(remaining) = group_index.checked_sub(n) {
-                                self.emit_group_index_list_buffer.push(remaining);
+                        let group_index_list = &mut old_group_index_lists[list_offset];
+                        group_index_list.retain_mut(|group_index| {
+                            match group_index.checked_sub(n) {
+                                Some(remaining) => {
+                                    *group_index = remaining;
+                                    true
+                                }
+                                None => false,
                             }
-                        }
+                        });
 
                         // The possible results:
-                        //   - `new_group_index_list` is empty, we should erase this bucket
-                        //   - only one value in `new_group_index_list`, switch the `view` to `inlined`
-                        //   - still multiple values in `new_group_index_list`, build and set the new `unlined view`
-                        if self.emit_group_index_list_buffer.is_empty() {
-                            false
-                        } else if self.emit_group_index_list_buffer.len() == 1 {
-                            let group_index =
-                                self.emit_group_index_list_buffer.first().unwrap();
-                            *group_idx_view =
-                                GroupIndexView::new_inlined(*group_index as u64);
-                            true
-                        } else {
-                            let group_index_list =
-                                &mut self.group_index_lists[next_new_list_offset];
-                            group_index_list.clear();
-                            group_index_list
-                                .extend(self.emit_group_index_list_buffer.iter());
-                            *group_idx_view = GroupIndexView::new_non_inlined(
-                                next_new_list_offset as u64,
-                            );
-                            next_new_list_offset += 1;
-                            true
+                        //   - the list is empty, we should erase this bucket
+                        //   - only one index is left, switch the `view` to `inlined`
+                        //   - still multiple indices, move the list and point the `non-inlined view` at it
+                        match group_index_list.as_slice() {
+                            [] => false,
+                            [group_index] => {
+                                *group_idx_view =
+                                    GroupIndexView::new_inlined(*group_index as u64);
+                                true
+                            }
+                            _ => {
+                                *group_idx_view = GroupIndexView::new_non_inlined(
+                                    group_index_lists.len() as u64,
+                                );
+                                group_index_lists.push(mem::take(group_index_list));
+                                true
+                            }
                         }
                     } else {
                         // In `streaming case`, the `group index view` is ensured to be `inlined`
@@ -1260,27 +1281,9 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                     }
                 });
 
-                if !STREAMING {
-                    self.group_index_lists.truncate(next_new_list_offset);
-                }
-
                 output
             }
         };
-
-        // TODO: Materialize dictionaries in group keys (#7647)
-        for (field, array) in self.schema.fields.iter().zip(&mut output) {
-            let expected = field.data_type();
-            if let DataType::Dictionary(_, v) = expected {
-                let actual = array.data_type();
-                if v.as_ref() != actual {
-                    return Err(internal_datafusion_err!(
-                        "Converted group rows expected dictionary of {v} got {actual}"
-                    ));
-                }
-                *array = cast(array.as_ref(), expected)?;
-            }
-        }
 
         Ok(output)
     }
@@ -1301,7 +1304,6 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         // Such structures are only used in `non-streaming` case
         if !STREAMING {
             self.group_index_lists.clear();
-            self.emit_group_index_list_buffer.clear();
             self.vectorized_operation_buffers.clear();
         }
     }
@@ -1645,6 +1647,20 @@ mod tests {
             DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth),
             DataType::Interval(arrow::datatypes::IntervalUnit::DayTime),
             DataType::Interval(arrow::datatypes::IntervalUnit::MonthDayNano),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+            DataType::Dictionary(
+                Box::new(DataType::UInt16),
+                Box::new(DataType::LargeUtf8),
+            ),
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Nanosecond,
+                    None,
+                )),
+            ),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float16)),
         ];
 
         for dt in &supported_cases {
@@ -1905,6 +1921,56 @@ mod tests {
         }
     }
 
+    // https://github.com/apache/datafusion/issues/23127
+    // validate DictionaryGroupColumn deduplicates values — only k distinct keys appear
+    // in the values array even when there are more than 128 groups total.
+    #[test]
+    fn multi_col_groupby_dict_many_groups_two_values() {
+        use arrow::array::{AsArray, DictionaryArray, Int8Array};
+        use arrow::datatypes::Int8Type;
+
+        let n_groups = 129_usize;
+        let dict_vocab: ArrayRef = Arc::new(StringArray::from(vec!["cat", "dog"]));
+
+        // Each row has a unique label (forcing a new group) and alternates
+        // between the two dictionary values.  Int8 keys are used; only 2
+        // distinct values exist so the key type never overflows.
+        let labels: ArrayRef = Arc::new(StringArray::from(
+            (0..n_groups).map(|i| format!("g{i}")).collect::<Vec<_>>(),
+        ));
+        let dict_keys = Int8Array::from(
+            (0..n_groups)
+                .map(|i| Some((i % 2) as i8))
+                .collect::<Vec<_>>(),
+        );
+        let categories: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            dict_keys,
+            Arc::clone(&dict_vocab),
+        ));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("label", DataType::Utf8, false),
+            Field::new(
+                "category",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                false,
+            ),
+        ]));
+
+        let mut gv = GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).unwrap();
+        gv.intern(&[labels, categories], &mut vec![]).unwrap();
+        let out = gv.emit(EmitTo::All).unwrap();
+
+        assert_eq!(out[0].len(), n_groups);
+        assert!(matches!(
+            out[1].data_type(),
+            DataType::Dictionary(k, v)
+                if k.as_ref() == &DataType::Int8 && v.as_ref() == &DataType::Utf8
+        ));
+        // Both vectorized and streaming paths now deduplicate dict values.
+        assert_eq!(out[1].as_dictionary::<Int8Type>().values().len(), 2);
+    }
+
     #[test]
     fn test_intern_for_vectorized_group_values() {
         let data_set = VectorizedTestDataSet::new();
@@ -1988,6 +2054,85 @@ mod tests {
 
         assert_eq!(actual_batch.num_rows(), expected_batch.num_rows());
         check_result(&actual_batch, &expected_batch);
+    }
+
+    /// Keys of nullable columns whose values differ only in which column is
+    /// null share hashes, so the vectorized table chains their groups in lists.
+    /// `EmitTo::First(n)` must keep every group that stays findable: afterwards
+    /// a row of a kept group must get that group's index, never a new one.
+    #[test]
+    fn emit_first_keeps_groups_that_share_a_hash() {
+        use datafusion_common::ScalarValue;
+
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % n
+            }
+        }
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+            Field::new("c", DataType::Int64, true),
+        ]));
+        for seed in 1..=50u64 {
+            let mut rng = Rng(seed);
+            let mut group_values =
+                GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).unwrap();
+            // Each kept group's key, by group index.
+            let mut groups: Vec<Vec<ScalarValue>> = vec![];
+            for step in 0..30 {
+                let rows = rng.below(200) as usize;
+                let cols: Vec<ArrayRef> = (0..3)
+                    .map(|_| {
+                        Arc::new(Int64Array::from_iter((0..rows).map(|_| {
+                            match rng.below(3) {
+                                0 => None,
+                                v => Some(v as i64),
+                            }
+                        }))) as ArrayRef
+                    })
+                    .collect();
+                let mut ids = vec![];
+                group_values.intern(&cols, &mut ids).unwrap();
+                let old = groups.len();
+                let mut new: HashMap<usize, Vec<ScalarValue>> = HashMap::new();
+                for (row, &id) in ids.iter().enumerate() {
+                    let key: Vec<ScalarValue> = cols
+                        .iter()
+                        .map(|c| ScalarValue::try_from_array(c, row).unwrap())
+                        .collect();
+                    if let Some(existing) = groups.iter().position(|g| *g == key) {
+                        assert_eq!(
+                            id, existing,
+                            "seed {seed} step {step}: kept group {key:?} got a new index"
+                        );
+                    } else {
+                        assert!(id >= old, "seed {seed} step {step}: {key:?}");
+                        assert_eq!(new.entry(id).or_insert_with(|| key.clone()), &key);
+                    }
+                }
+                for id in old..old + new.len() {
+                    groups.push(new.remove(&id).unwrap());
+                }
+                assert_eq!(group_values.len(), groups.len());
+                if !groups.is_empty() && rng.below(4) == 0 {
+                    let n = 1 + rng.below(groups.len() as u64) as usize;
+                    let emitted = group_values.emit(EmitTo::First(n)).unwrap();
+                    for (row, key) in groups.drain(..n).enumerate() {
+                        let got: Vec<ScalarValue> = emitted
+                            .iter()
+                            .map(|c| ScalarValue::try_from_array(c, row).unwrap())
+                            .collect();
+                        assert_eq!(got, key, "seed {seed} step {step}: emitted group");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
