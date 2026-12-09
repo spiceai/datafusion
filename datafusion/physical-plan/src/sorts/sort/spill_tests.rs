@@ -536,8 +536,9 @@ async fn test_chunked_string_view_spill_can_use_workspace() -> Result<()> {
     check_chunked_string_view_workspace(true).await
 }
 
-/// Prepared runs retain their workspace loans until merging starts. Looking
-/// ahead during the merge returns enough workspace for its batch and cursors.
+/// Prepared runs retain their workspace loans until merging starts. The loans
+/// they return as the merge takes their batches cover the merge's batches, and
+/// the cursors take nothing more, since the key column is part of each batch.
 async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     let batch_size = 1024;
     let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
@@ -619,7 +620,7 @@ async fn test_sort_preparation_retains_workspace_until_drop() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_sort_merge_lookahead_returns_cursor_workspace() -> Result<()> {
+async fn test_sort_merge_fits_in_returned_workspace() -> Result<()> {
     check_sort_preparation_workspace(true).await
 }
 
@@ -683,6 +684,334 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     drop(other);
     assert_eq!(runtime.memory_pool.reserved(), 0);
     Ok(())
+}
+
+/// Runs that output several batches keep each batch reserved until the merge
+/// reserves it, and keep room for the merge's cursors, so the merge can start
+/// after another consumer takes the rest of the pool. The keys merge in the
+/// row format, whose cursors hold memory of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
+    let rows: i64 = 4096;
+    let int_keys = |run: i64| -> Vec<(&'static str, ArrayRef)> {
+        vec![
+            (
+                "a",
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| (i * 7 + run) % rows),
+                )),
+            ),
+            ("b", Arc::new(Int64Array::from_iter_values((0..rows).rev()))),
+        ]
+    };
+    // A payload makes each batch larger than its keys
+    check_merge_keeps_run_batches_reserved(|run| {
+        let payload =
+            FixedSizeBinaryArray::try_from_iter((0..rows).map(|i| [i as u8; 64]))?;
+        Ok([int_keys(run), vec![("c", Arc::new(payload) as ArrayRef)]].concat())
+    })
+    .await?;
+    // Encoded keys are larger than the batch
+    check_merge_keeps_run_batches_reserved(|run| Ok(int_keys(run))).await?;
+    // The row format pads strings, so their keys are larger than their bytes
+    check_merge_keeps_run_batches_reserved(|run| {
+        let strings = |values: Vec<i64>| -> ArrayRef {
+            Arc::new(StringArray::from_iter_values(
+                values.into_iter().map(|v| format!("{v:040}")),
+            ))
+        };
+        Ok(vec![
+            (
+                "a",
+                strings((0..rows).map(|i| (i * 7 + run) % rows).collect()),
+            ),
+            ("b", strings((0..rows).rev().collect())),
+        ])
+    })
+    .await
+}
+
+/// Sorts 4 runs of 4 batches each, keyed on the `a` and `b` columns of
+/// `columns(run)`, and checks that the merge starts and keeps every sorted
+/// batch reserved once another consumer holds the rest of the pool.
+async fn check_merge_keeps_run_batches_reserved(
+    columns: impl Fn(i64) -> Result<Vec<(&'static str, ArrayRef)>>,
+) -> Result<()> {
+    let batch_size = 1024;
+    let batches = (0..4)
+        .map(|run| Ok(RecordBatch::try_from_iter(columns(run)?)?))
+        .collect::<Result<Vec<_>>>()?;
+    let ordering: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
+    ]
+    .into();
+    let mut sorted_bytes = 0;
+    for batch in &batches {
+        for sorted in sort_batch_chunked(batch, &ordering, batch_size)? {
+            sorted_bytes += get_record_batch_memory_size(&sorted);
+        }
+    }
+    let capacity = 4 * sorted_bytes;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(capacity)))
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        batches[0].schema(),
+        ordering.clone(),
+        batch_size,
+        0,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    let mut stream = sorter.sort().await?;
+    let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+    other.try_grow(capacity - runtime.memory_pool.reserved())?;
+
+    let mut output = vec![stream.try_next().await?.expect("output")];
+    // The merge holds the first batch of each run, and the runs hold the rest.
+    assert!(runtime.memory_pool.reserved() - other.size() >= sorted_bytes);
+    while let Some(batch) = stream.try_next().await? {
+        output.push(batch);
+    }
+    let input = concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        concat_batches(&input.schema(), &output)?,
+        sort_batch(&input, &ordering, None)?
+    );
+    drop(stream);
+    drop(sorter);
+    drop(other);
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    Ok(())
+}
+
+/// Merging sorted runs in the row format holds the keys of every run's current
+/// batch. Two `Int32` keys encode to 18 bytes per row against 8 bytes in the
+/// batches, and a single `FixedSizeBinary(16)` key and two long `Utf8View` keys
+/// also encode to more than their runs, so merging full-size runs needs more
+/// memory than the sort reserves while buffering them. The payloads make runs
+/// larger than their keys or keep buffers shared after sorting, so these runs
+/// keep `batch_size` and must not be charged once per batch either.
+async fn check_merge_keys_larger_than_batches() -> Result<()> {
+    let rows = 8192;
+    let int_keys = |batch: i32| -> Vec<ArrayRef> {
+        vec![
+            Arc::new(Int32Array::from_iter_values(
+                (0..rows).map(|i| (i * 31 + batch) % 1000),
+            )),
+            Arc::new(Int32Array::from_iter_values((0..rows).rev())),
+        ]
+    };
+    let int_fields = [("a", DataType::Int32), ("b", DataType::Int32)];
+    check_merge_keys(&int_fields, 2, 16, true, |batch| Ok(int_keys(batch))).await?;
+    // Longer than 12 bytes, so views keep them in data buffers.
+    let strings = |batch: i32| -> StringArray {
+        (0..rows)
+            .map(|i| Some(format!("{batch}-{i:0>64}")))
+            .collect()
+    };
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    for payload in [DataType::Utf8View, dictionary] {
+        let fields = [&int_fields[..], &[("c", payload.clone())]].concat();
+        // Runs of this `Utf8View` payload are not split, as on `main`
+        let within_pool = payload != DataType::Utf8View;
+        check_merge_keys(&fields, 2, 16, within_pool, |batch| {
+            let payload = cast(&strings(batch), &payload)?;
+            Ok([int_keys(batch), vec![payload]].concat())
+        })
+        .await?;
+    }
+    // Views into 1024 dictionary values share their bytes, as a
+    // dictionary-encoded Parquet column produces. A computed key without a
+    // fixed width counts as larger than the run, so only the shared views keep
+    // these runs at `batch_size`. Sorting the buffered batches before a spill
+    // grows past the pool, on `main` too.
+    let fields = [&int_fields[..], &[("c", DataType::Utf8View)]].concat();
+    let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+    let keys = vec![
+        Arc::new(CastExpr::new(a, DataType::Utf8, None)) as Arc<dyn PhysicalExpr>,
+        Arc::new(Column::new("b", 1)),
+    ];
+    check_merge_exprs(&fields, keys, 16, false, |batch| {
+        let values: StringArray = (0..1024)
+            .map(|v| Some(format!("{batch:>4}-{v:0>59}")))
+            .collect();
+        let keys =
+            Int32Array::from_iter_values((0..rows).map(|i| (i * 7 + batch) % 1024));
+        let views = cast(
+            &DictionaryArray::try_new(keys, Arc::new(values))?,
+            &DataType::Utf8View,
+        )?;
+        Ok([int_keys(batch), vec![views]].concat())
+    })
+    .await?;
+    // Batches that do not overlap, so a merged batch takes the strings of
+    // several split batches of one run, in as many buffers.
+    let view_keys = [("a", DataType::Utf8View), ("b", DataType::Utf8View)];
+    check_merge_keys(&view_keys, 2, 8, true, |batch| {
+        let keys = |key: &str| -> Result<ArrayRef> {
+            let strings: StringArray = (0..rows)
+                .rev()
+                .map(|i| Some(format!("{batch:0>4}{key}{i:0>61}")))
+                .collect();
+            Ok(cast(&strings, &DataType::Utf8View)?)
+        };
+        Ok(vec![keys("a")?, keys("b")?])
+    })
+    .await?;
+    check_merge_keys(
+        &[("k", DataType::FixedSizeBinary(16))],
+        1,
+        16,
+        true,
+        |batch| {
+            let keys = (0..rows).map(|i| u128::from(((i * 31 + batch) % 1000) as u32));
+            let keys = FixedSizeBinaryArray::try_from_iter(keys.map(u128::to_be_bytes))?;
+            Ok(vec![Arc::new(keys)])
+        },
+    )
+    .await
+}
+
+/// Sorts 64 batches of `columns` by the first `keys` fields with room to buffer
+/// `buffered` of them, then checks the spilled output and that all memory is
+/// released. Unless `within_pool`, the pool may have been exceeded by an
+/// unchecked `grow`.
+async fn check_merge_keys(
+    fields: &[(&str, DataType)],
+    keys: usize,
+    buffered: usize,
+    within_pool: bool,
+    columns: impl Fn(i32) -> Result<Vec<ArrayRef>>,
+) -> Result<()> {
+    let keys = (0..keys)
+        .map(|i| Arc::new(Column::new(fields[i].0, i)) as Arc<dyn PhysicalExpr>)
+        .collect();
+    check_merge_exprs(fields, keys, buffered, within_pool, columns).await
+}
+
+/// Like [`check_merge_keys`], sorting by `keys`.
+async fn check_merge_exprs(
+    fields: &[(&str, DataType)],
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+    buffered: usize,
+    within_pool: bool,
+    columns: impl Fn(i32) -> Result<Vec<ArrayRef>>,
+) -> Result<()> {
+    let schema = Arc::new(Schema::new(
+        fields
+            .iter()
+            .map(|(name, data_type)| Field::new(*name, data_type.clone(), false))
+            .collect::<Vec<_>>(),
+    ));
+    let batches = (0..64)
+        .map(|batch| Ok(RecordBatch::try_new(Arc::clone(&schema), columns(batch)?)?))
+        .collect::<Result<Vec<_>>>()?;
+    let ordering = LexOrdering::new(keys.into_iter().map(PhysicalSortExpr::new_default))
+        .expect("at least one sort key");
+    let capacity =
+        MERGE_BYTES + buffered * get_reserved_bytes_for_record_batch(&batches[0])?;
+    let pool = AdjustablePool::new(capacity);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering.clone(),
+        batches[0].num_rows(),
+        MERGE_BYTES,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert!(sorter.spilled_before());
+    let output: Vec<RecordBatch> = sorter.sort().await?.try_collect().await?;
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    drop(sorter);
+    if within_pool {
+        assert_released(&pool, &runtime).await;
+    } else {
+        wait_until_released(&pool, &runtime).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_merge_keys_larger_than_batches() -> Result<()> {
+    check_merge_keys_larger_than_batches().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_merge_keys_larger_than_batches_multithreaded() -> Result<()> {
+    check_merge_keys_larger_than_batches().await
+}
+
+/// Only runs whose encoded keys are larger than the run are split.
+#[test]
+fn test_merge_run_batch_size_follows_key_size() -> Result<()> {
+    let batch_size = 8192;
+    let rows = batch_size as i32;
+    // Sorts by `first`, then `b`
+    let check = |first: Arc<dyn PhysicalExpr>,
+                 payload: Option<ArrayRef>,
+                 expected: usize|
+     -> Result<()> {
+        let mut columns: Vec<(&str, ArrayRef)> = vec![
+            ("a", Arc::new(Int64Array::from_iter_values(0..rows as i64))),
+            ("b", Arc::new(Int64Array::from_iter_values(0..rows as i64))),
+        ];
+        columns.extend(payload.map(|payload| ("c", payload)));
+        let batch = RecordBatch::try_from_iter(columns)?;
+        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let ordering =
+            LexOrdering::new([first, b].into_iter().map(PhysicalSortExpr::new_default))
+                .expect("two sort keys");
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(1024 * 1024 * 1024, 1.0)
+            .build_arc()?;
+        let sorter = ExternalSorter::new(
+            0,
+            batch.schema(),
+            ordering,
+            batch_size,
+            0,
+            0,
+            SpillCompression::Uncompressed,
+            &ExecutionPlanMetricsSet::new(),
+            runtime,
+        )?;
+        assert_eq!(sorter.merge_run_batch_size(&batch)?, expected);
+        Ok(())
+    };
+    let a = || Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+    // Encoded keys: 26 bytes a row, against 16 bytes a row
+    check(a(), None, batch_size / 8)?;
+    // Against 16 + 16 bytes a row: inlined views add more than the keys need
+    let short: StringViewArray = (0..rows).map(|i| Some(format!("{i}"))).collect();
+    check(a(), Some(Arc::new(short)), batch_size)?;
+    // Against 16 + 16 + 64 bytes a row
+    let long: StringViewArray = (0..rows).map(|i| Some(format!("{i:0>64}"))).collect();
+    let long: ArrayRef = Arc::new(long);
+    check(a(), Some(Arc::clone(&long)), batch_size)?;
+    // A computed key is sized from its type if that has a fixed width, and
+    // otherwise counts as larger than the run
+    let cast = |to| Arc::new(CastExpr::new(a(), to, None)) as Arc<dyn PhysicalExpr>;
+    check(cast(DataType::Int64), Some(Arc::clone(&long)), batch_size)?;
+    check(cast(DataType::Utf8), Some(long), batch_size / 8)
 }
 
 #[tokio::test]
