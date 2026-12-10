@@ -215,7 +215,9 @@ impl<'a> ColumnChecker<'a> {
         if self.left_columns.is_none() {
             self.left_columns = Some(schema_columns(self.left_schema));
         }
-        has_all_column_refs(predicate, self.left_columns.as_ref().unwrap())
+        let left_columns = self.left_columns.as_ref().unwrap();
+        has_all_column_refs(predicate, left_columns)
+            && has_all_correlated_refs(predicate, left_columns)
     }
 
     /// Return true if the expression references only columns from the right side of the join
@@ -223,8 +225,53 @@ impl<'a> ColumnChecker<'a> {
         if self.right_columns.is_none() {
             self.right_columns = Some(schema_columns(self.right_schema));
         }
-        has_all_column_refs(predicate, self.right_columns.as_ref().unwrap())
+        let right_columns = self.right_columns.as_ref().unwrap();
+        has_all_column_refs(predicate, right_columns)
+            && has_all_correlated_refs(predicate, right_columns)
     }
+}
+
+/// Whether every outer column that a subquery inside `predicate` correlates on
+/// is one of `schema_cols`.
+///
+/// A subquery records those columns in `Subquery::outer_ref_columns`, not as an
+/// `Expr::Column` in the predicate, and `Expr::column_refs` does not descend into
+/// that field. Without this check, `EXISTS (SELECT … WHERE inner.k = outer_ref(r.k))`
+/// above a join looks as if it read no column at all, so it would be pushed into
+/// the join's left input even when `r` is defined on the right, where the
+/// correlation no longer resolves.
+fn has_all_correlated_refs(
+    predicate: &Expr,
+    schema_cols: &HashSet<ColumnReference>,
+) -> bool {
+    let mut all_in_schema = true;
+    predicate
+        .apply(|e| {
+            let outer_refs = match e {
+                Expr::Exists(exists) => &exists.subquery.outer_ref_columns,
+                Expr::InSubquery(in_subquery) => &in_subquery.subquery.outer_ref_columns,
+                Expr::ScalarSubquery(subquery) => &subquery.outer_ref_columns,
+                Expr::SetComparison(set_comparison) => {
+                    &set_comparison.subquery.outer_ref_columns
+                }
+                _ => return Ok(TreeNodeRecursion::Continue),
+            };
+            let resolves = outer_refs.iter().all(|outer_ref| match outer_ref {
+                Expr::OuterReferenceColumn(_, col) => schema_cols
+                    .contains(&ColumnReference::new(col.relation.as_ref(), col.name())),
+                // An outer reference that is not a plain column cannot be placed on
+                // either input, so keep the predicate above the join.
+                _ => false,
+            });
+            if resolves {
+                Ok(TreeNodeRecursion::Continue)
+            } else {
+                all_in_schema = false;
+                Ok(TreeNodeRecursion::Stop)
+            }
+        })
+        .expect("traversal is infallible");
+    all_in_schema
 }
 
 /// Determine whether the predicate can evaluate as the join conditions
@@ -388,7 +435,9 @@ fn extract_or_clause(
             }
         }
         _ => {
-            if has_all_column_refs(expr, schema_columns) {
+            if has_all_column_refs(expr, schema_columns)
+                && has_all_correlated_refs(expr, schema_columns)
+            {
                 predicate = Some(expr.clone());
             }
         }
@@ -3545,6 +3594,127 @@ mod tests {
                 TableScan: sq
         "
         )
+    }
+
+    /// Whether any expression in `plan` (not descending into subquery plans)
+    /// contains an `EXISTS`.
+    fn subtree_has_exists(plan: &LogicalPlan) -> bool {
+        let mut found = false;
+        plan.apply(|node| {
+            for expr in node.expressions() {
+                expr.apply(|e| {
+                    if matches!(e, Expr::Exists(_)) {
+                        found = true;
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            Ok(if found {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })
+        .expect("traversal is infallible");
+        found
+    }
+
+    /// `EXISTS (SELECT 1 FROM sq WHERE sq.a = outer_ref(<correlated_on>))`
+    fn correlated_exists(correlated_on: &str) -> Result<Expr> {
+        let subplan = Arc::new(
+            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+                .filter(col("sq.a").eq(datafusion_expr::out_ref_col(
+                    DataType::UInt32,
+                    correlated_on,
+                )))?
+                .project(vec![lit(1i64)])?
+                .build()?,
+        );
+        Ok(datafusion_expr::exists(subplan))
+    }
+
+    /// `predicate` above `l JOIN r`, optimized by `PushDownFilter`. A correlated
+    /// `EXISTS` reads no `Expr::Column`, only the subquery's correlated column,
+    /// so it may move only into the input that defines that column, or stay
+    /// above the join.
+    fn optimize_filter_over_join(predicate: Expr) -> Result<LogicalPlan> {
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("l")?)
+            .join(
+                test_table_scan_with_name("r")?,
+                JoinType::Inner,
+                (vec!["l.a"], vec!["r.a"]),
+                None,
+            )?
+            .filter(predicate)?
+            .build()?;
+        Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]).optimize(
+            plan,
+            &OptimizerContext::new().with_max_passes(1),
+            observe,
+        )
+    }
+
+    fn find_join(plan: &LogicalPlan) -> Option<Join> {
+        let mut join = None;
+        plan.apply(|node| {
+            if let LogicalPlan::Join(j) = node {
+                join = Some(j.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("traversal is infallible");
+        join
+    }
+
+    #[test]
+    fn correlated_exists_is_not_pushed_into_the_join_input_lacking_its_outer_column()
+    -> Result<()> {
+        // Correlated on the right input: must not land on the left.
+        let optimized = optimize_filter_over_join(correlated_exists("r.a")?)?;
+        let join = find_join(&optimized).expect("plan keeps the join");
+        assert!(
+            subtree_has_exists(&optimized),
+            "the EXISTS predicate must survive optimization:\n{optimized}"
+        );
+        assert!(
+            !subtree_has_exists(&join.left),
+            "EXISTS correlated on r.a was pushed into the left input l:\n{optimized}"
+        );
+
+        // Correlated on the left input: must not land on the right.
+        let optimized = optimize_filter_over_join(correlated_exists("l.a")?)?;
+        let join = find_join(&optimized).expect("plan keeps the join");
+        assert!(
+            subtree_has_exists(&optimized),
+            "the EXISTS predicate must survive optimization:\n{optimized}"
+        );
+        assert!(
+            !subtree_has_exists(&join.right),
+            "EXISTS correlated on l.a was pushed into the right input r:\n{optimized}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn correlated_exists_in_or_is_not_extracted_into_the_join_input_lacking_its_outer_column()
+    -> Result<()> {
+        // `EXISTS (… outer_ref(l.a)) OR r.b = 1`: the OR-clause extraction must
+        // not copy it into the right input, where `l.a` does not resolve.
+        let optimized = optimize_filter_over_join(
+            correlated_exists("l.a")?.or(col("r.b").eq(lit(1u32))),
+        )?;
+        let join = find_join(&optimized).expect("plan keeps the join");
+        assert!(
+            subtree_has_exists(&optimized),
+            "the EXISTS predicate must survive optimization:\n{optimized}"
+        );
+        assert!(
+            !subtree_has_exists(&join.right),
+            "EXISTS correlated on l.a was extracted into the right input r:\n{optimized}"
+        );
+        Ok(())
     }
 
     #[test]
