@@ -3260,10 +3260,12 @@ select o.k from set_cmp_agg_outer o where o.v > all (select max(i.v) from set_cm
 ----
 
 # A join condition may not hold a correlated scalar subquery, so a correlated
-# comparison there keeps the EXISTS form, which spiceai-55 cannot plan in a
-# join condition. Expected `(1, 5) (1, 10)`.
-query error No field named a\.v
+# comparison there keeps the EXISTS form, which stays in the join condition.
+query II
 select a.k, b.v from set_cmp_agg_outer a join set_cmp_agg_inner b on a.k = b.k and a.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = a.k) order by a.k, b.v;
+----
+1 5
+1 10
 
 # An uncorrelated comparison takes the scalar form in a join condition too.
 query II
