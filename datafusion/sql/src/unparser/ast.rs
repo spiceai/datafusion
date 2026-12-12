@@ -114,6 +114,14 @@ impl QueryBuilder {
         self.offset = value;
         self
     }
+    /// Whether this query already has an `ORDER BY`.
+    pub fn has_order_by(&self) -> bool {
+        self.order_by_kind.is_some()
+    }
+    /// Whether this query already has a `LIMIT`, `OFFSET` or `FETCH`.
+    pub fn has_row_limit(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some() || self.fetch.is_some()
+    }
     pub fn fetch(&mut self, value: Option<ast::Fetch>) -> &mut Self {
         self.fetch = value;
         self
@@ -576,6 +584,19 @@ impl SelectBuilder {
         self.projection.is_some()
     }
 
+    /// Whether the projection holds a wildcard, so the relations it reads,
+    /// rather than the list itself, decide which columns the query returns.
+    pub fn projects_a_wildcard(&self) -> bool {
+        self.projection.as_ref().is_some_and(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    item,
+                    ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..)
+                )
+            })
+        })
+    }
+
     /// Records the outer references `expr` reads, for a clause it is emitted into
     /// on this SELECT, and the subqueries it holds. A subquery is not entered
     /// here: it is kept whole in `clause_subqueries`, for a guard that has to
@@ -999,6 +1020,19 @@ impl RelationBuilder {
             Some(TableFactorBuilder::Derived(ref value)) => {
                 value.alias.as_ref().map(|a| a.name.to_string())
             }
+            Some(TableFactorBuilder::Unnest(ref value)) => {
+                value.alias.as_ref().map(|a| a.name.to_string())
+            }
+            Some(TableFactorBuilder::Flatten(ref value)) => {
+                value.alias.as_ref().map(|a| a.name.to_string())
+            }
+            _ => None,
+        }
+    }
+    /// The name of the bare table this relation reads, if it is one.
+    pub(super) fn table_name(&self) -> Option<&ast::ObjectName> {
+        match self.relation {
+            Some(TableFactorBuilder::Table(ref value)) => value.name.as_ref(),
             _ => None,
         }
     }
