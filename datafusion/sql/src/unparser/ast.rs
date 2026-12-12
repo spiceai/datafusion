@@ -114,6 +114,14 @@ impl QueryBuilder {
         self.offset = value;
         self
     }
+    /// Whether this query already has an `ORDER BY`.
+    pub fn has_order_by(&self) -> bool {
+        self.order_by_kind.is_some()
+    }
+    /// Whether this query already has a `LIMIT`, `OFFSET` or `FETCH`.
+    pub fn has_row_limit(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some() || self.fetch.is_some()
+    }
     pub fn fetch(&mut self, value: Option<ast::Fetch>) -> &mut Self {
         self.fetch = value;
         self
