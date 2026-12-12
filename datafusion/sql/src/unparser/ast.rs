@@ -584,6 +584,19 @@ impl SelectBuilder {
         self.projection.is_some()
     }
 
+    /// Whether the projection holds a wildcard, so the relations it reads,
+    /// rather than the list itself, decide which columns the query returns.
+    pub fn projects_a_wildcard(&self) -> bool {
+        self.projection.as_ref().is_some_and(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    item,
+                    ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..)
+                )
+            })
+        })
+    }
+
     /// Records the outer references `expr` reads, for a clause it is emitted into
     /// on this SELECT, and the subqueries it holds. A subquery is not entered
     /// here: it is kept whole in `clause_subqueries`, for a guard that has to

@@ -1689,7 +1689,7 @@ impl Unparser<'_> {
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
     ) -> Result<()> {
-        let Some(table_ref) = Self::scanned_relation_of(plan) else {
+        let Some(table_ref) = Self::limited_relation_of(plan) else {
             return not_impl_err!(
                 "Unparsing a row limit in a scope of its own is only supported when the limited input is a single table scan"
             );
@@ -1780,13 +1780,36 @@ impl Unparser<'_> {
             return Ok(expr);
         }
         let mut relation = RelationBuilder::default();
-        self.derive_with_dialect_alias(
-            DERIVED_LIMIT_ALIAS,
-            input,
-            &mut relation,
-            false,
-            vec![],
-        )?;
+        if name_derived_scope_outputs(input)?.is_some() {
+            // An output the engine would name has to be aliased first, which
+            // takes a render of the renamed plan.
+            self.derive_with_dialect_alias(
+                DERIVED_LIMIT_ALIAS,
+                input,
+                &mut relation,
+                false,
+                vec![],
+            )?;
+        } else {
+            // The query rendered above is the derived table: rendering the
+            // input again for it would repeat the work at every level of nested
+            // set operations, doubling it per level.
+            let mut query = input_query.unwrap_or_default();
+            let query = query
+                .body(Box::new(expr))
+                .build()
+                .map_err(|e| internal_datafusion_err!("{e}"))?;
+            let alias = self
+                .dialect
+                .requires_derived_table_alias()
+                .then(|| self.new_table_alias(DERIVED_LIMIT_ALIAS.to_string(), vec![]));
+            let mut derived = DerivedRelationBuilder::default();
+            derived
+                .lateral(false)
+                .alias(alias)
+                .subquery(Box::new(query));
+            relation.derived(derived);
+        }
         let mut from = TableWithJoinsBuilder::default();
         from.relation(relation);
         let mut select = SelectBuilder::default();
@@ -1874,6 +1897,19 @@ impl Unparser<'_> {
         }
     }
 
+    /// The relation a row-limited subtree scans: [`Self::scanned_relation_of`],
+    /// and also through a `Sort` that carries a fetch. Such a sort selects
+    /// which rows the scope keeps, and that row set survives being wrapped
+    /// even though its order does not.
+    fn limited_relation_of(plan: &LogicalPlan) -> Option<TableReference> {
+        match plan {
+            LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
+                Self::scanned_relation_of(sort.input.as_ref())
+            }
+            _ => Self::scanned_relation_of(plan),
+        }
+    }
+
     /// Derives a `Limit` that is a join input.
     ///
     /// Over one scan it takes the scan's own name, so the enclosing join's
@@ -1895,7 +1931,7 @@ impl Unparser<'_> {
         // projection already above the join, the dialect-alias derived table
         // (`SELECT 1 FROM b LIMIT n`) keeps its cardinality, as before.
         let projects_nothing = plan.schema().fields().is_empty();
-        if Self::scanned_relation_of(plan).is_some() && !projects_nothing {
+        if Self::limited_relation_of(plan).is_some() && !projects_nothing {
             return self.derive_row_limited_scope(plan, select, relation);
         }
         if select.already_projected() {
@@ -2190,13 +2226,17 @@ impl Unparser<'_> {
                     .unwrap_or_else(|| select.next_flatten_alias())
             };
 
+            // As in the table-factor path, the peeled clauses are kept only
+            // once the FLATTEN is rendered here.
+            let mut peeled_query = query.clone();
             if let Some((unnest, unnest_plan)) = self.peel_to_unnest_with_modifiers(
                 p.input.as_ref(),
-                query,
+                &mut peeled_query,
                 Some(&flatten_alias_name),
             )? && let Some(mut flatten) =
                 self.try_unnest_to_lateral_flatten_sql(unnest)?
             {
+                *query = peeled_query;
                 let inner_projection = Self::peel_to_inner_projection(
                     unnest.input.as_ref(),
                 )
@@ -2501,14 +2541,24 @@ impl Unparser<'_> {
                 // Uses peel_to_unnest_with_modifiers (rather than matching
                 // p.input directly) to handle Limit/Sort between Projection
                 // and Unnest.
+                // The peel writes the clauses it walks through onto a copy of
+                // the query, kept only once the UNNEST it reaches is rendered
+                // here: otherwise the fallback below unparses those clauses
+                // again and they would apply twice.
+                let mut peeled_query = query.clone();
                 if self.dialect.unnest_as_table_factor()
                     && p.expr.len() == 1
                     && Self::is_bare_unnest_placeholder(&p.expr[0])
-                    && let Some((unnest, unnest_plan)) =
-                        self.peel_to_unnest_with_modifiers(p.input.as_ref(), query, None)?
+                    && let Some((unnest, unnest_plan)) = self
+                        .peel_to_unnest_with_modifiers(
+                            p.input.as_ref(),
+                            &mut peeled_query,
+                            None,
+                        )?
                     && let Some(unnest_relation) =
                         self.try_unnest_to_table_factor_sql(unnest)?
                 {
+                    *query = peeled_query;
                     relation.unnest(unnest_relation);
                     return self.select_to_sql_recursively(
                         unnest_plan,
@@ -2529,6 +2579,19 @@ impl Unparser<'_> {
                     return Ok(());
                 }
 
+                // Neither dialect-specific path rendered a limit or sort between
+                // this projection and the UNNEST it reads. Unparsed below, that
+                // clause would become a derived table over the UNNEST's input,
+                // bounding the source rows rather than the unnested ones.
+                if unnest_input_type.is_some()
+                    && !matches!(p.input.as_ref(), LogicalPlan::Unnest(_))
+                    && Self::reaches_unnest_through_modifiers(p.input.as_ref())
+                {
+                    return not_impl_err!(
+                        "Unparsing a row limit or sort between a projection and the UNNEST it reads is not supported for this dialect"
+                    );
+                }
+
                 // If it's a unnest projection, we should provide the table column alias
                 // to provide a column name for the unnest relation.
                 let columns = if unnest_input_type.is_some() {
@@ -2543,14 +2606,9 @@ impl Unparser<'_> {
                 };
                 // Projection can be top-level plan for derived table
                 if select.already_projected() {
-                    let aliased = if unnest_input_type.is_none() {
-                        Self::alias_derived_projection_outputs(plan, p)?
-                    } else {
-                        None
-                    };
                     return self.derive_with_dialect_alias(
                         DERIVED_PROJECTION_ALIAS,
-                        aliased.as_ref().unwrap_or(plan),
+                        plan,
                         relation,
                         unnest_input_type
                             .filter(|t| matches!(t, UnnestInputType::OuterReference))
@@ -3205,6 +3263,22 @@ impl Unparser<'_> {
                 )
             }
             LogicalPlan::Sort(sort) => {
+                // A join input's order is not one the join keeps, so a sort
+                // there with no fetch orders nothing and is not written. One
+                // with a fetch selects that input's top rows, which the
+                // enclosing query cannot state: its `ORDER BY` and `LIMIT`
+                // would order and bound the join's output instead.
+                if select.within_join_input() {
+                    if sort.fetch.is_none() {
+                        return self.select_to_sql_recursively(
+                            sort.input.as_ref(),
+                            query,
+                            select,
+                            relation,
+                        );
+                    }
+                    return self.derive_join_input_limit(plan, select, relation);
+                }
                 // Sort can be top-level plan for derived table
                 if select.already_projected() {
                     return self.derive_with_dialect_alias(
@@ -3545,7 +3619,7 @@ impl Unparser<'_> {
 
                 let mut left_scan_fetch = None;
                 let mut left_scan_only_filters = vec![];
-                let left_plan = if already_projected {
+                let left_plan = if already_projected && !select.projects_a_wildcard() {
                     Self::unwrap_qualified_passthrough_scan_projection(left_plan)?
                 } else {
                     Arc::clone(left_plan)
@@ -3694,7 +3768,8 @@ impl Unparser<'_> {
                 } else {
                     let mut right_scan_fetch = None;
                     let mut right_scan_only_filters = vec![];
-                    let right_plan = if already_projected {
+                    let right_plan = if already_projected && !select.projects_a_wildcard()
+                    {
                         Self::unwrap_qualified_passthrough_scan_projection(right_plan)?
                     } else {
                         Arc::clone(right_plan)
@@ -4773,68 +4848,14 @@ impl Unparser<'_> {
             .all(|expr| matches!(expr, Expr::Column(column) if column.relation.is_some()))
     }
 
-    /// Names the window outputs of a projection about to become a derived
-    /// table.
-    ///
-    /// The derived `SELECT` writes a column that reads a window output as the
-    /// window expression, which has no name of its own in SQL, while the
-    /// enclosing query reads the column by the name the plan gives it. Each
-    /// such column is aliased to that name, so the derived table exposes it.
-    /// Returns `None` when no column needs one.
-    fn alias_derived_projection_outputs(
-        plan: &LogicalPlan,
-        projection: &Projection,
-    ) -> Result<Option<LogicalPlan>> {
-        let mut computed: HashSet<&str> = HashSet::new();
-        if let Some(windows) = find_window_nodes_within_select(plan, None, false) {
-            for window in windows {
-                let inputs = window.input.schema().fields().len();
-                computed.extend(
-                    window
-                        .schema
-                        .fields()
-                        .iter()
-                        .skip(inputs)
-                        .map(|f| f.name().as_str()),
-                );
-            }
-        }
-        if computed.is_empty() {
-            return Ok(None);
-        }
-        let mut changed = false;
-        let expr = projection
-            .expr
-            .iter()
-            .map(|expr| match expr {
-                Expr::Column(column)
-                    if column.relation.is_none()
-                        && computed.contains(column.name.as_str()) =>
-                {
-                    changed = true;
-                    expr.clone().alias(column.name.clone())
-                }
-                _ => expr.clone(),
-            })
-            .collect::<Vec<_>>();
-        if !changed {
-            return Ok(None);
-        }
-        Ok(Some(LogicalPlan::Projection(
-            Projection::try_new_with_schema(
-                expr,
-                Arc::clone(&projection.input),
-                Arc::clone(&projection.schema),
-            )?,
-        )))
-    }
-
     /// A join input that is a qualified pass-through projection over one
     /// table scan (with filters, or a table alias) only drops columns the
     /// enclosing query never selects. When that query already has its own
-    /// projection, the input is unparsed as the scan itself, so the join's
-    /// `ON` and the select list keep naming its columns by the scan's name.
-    /// As a derived table, those names would be out of scope above it.
+    /// projection, and it lists its columns rather than a wildcard, the input
+    /// is unparsed as the scan itself, so the join's `ON` and the select list
+    /// keep naming its columns by the scan's name. As a derived table, those
+    /// names would be out of scope above it. Under a wildcard the projection
+    /// is what decides which columns the query returns, so it is kept.
     fn unwrap_qualified_passthrough_scan_projection(
         plan: &Arc<LogicalPlan>,
     ) -> Result<Arc<LogicalPlan>> {
