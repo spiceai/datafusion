@@ -21703,3 +21703,46 @@ fn test_unparse_join_input_projection_is_kept_under_a_wildcard() -> Result<()> {
     assert!(sql.contains("(SELECT b.y, b.x FROM b)"), "{sql}");
     Ok(())
 }
+
+/// A volatile filter on a join input draws once per row of that input: a row
+/// is kept or dropped for every row it joins with. Written in the join's `ON`
+/// or `WHERE`, it draws once per joined row instead, so a `j2` row could join
+/// some `j1` rows and not others, so the input is refused.
+#[test]
+fn test_unparse_volatile_filter_on_a_join_input_is_refused() -> Result<()> {
+    let schema = int32_schema(&["id"]);
+    let filtered = |projected: bool| -> Result<LogicalPlan> {
+        let scan =
+            table_scan(Some("j2"), &schema, None)?.filter(random().lt(lit(0.5)))?;
+        if projected {
+            scan.project(vec![col("j2.id")])?.build()
+        } else {
+            scan.build()
+        }
+    };
+    for projected in [true, false] {
+        for join_type in [
+            datafusion_expr::JoinType::Inner,
+            datafusion_expr::JoinType::Left,
+        ] {
+            let plan = table_scan(Some("j1"), &schema, None)?
+                .join(
+                    filtered(projected)?,
+                    join_type,
+                    (vec!["j1.id"], vec!["j2.id"]),
+                    None,
+                )?
+                .project(vec![col("j1.id"), col("j2.id")])?
+                .build()?;
+            let err = plan_to_sql(&plan).map(|sql| sql.to_string()).expect_err(&format!(
+                "projected={projected} {join_type}: a volatile filter on a join input must be refused"
+            ));
+            assert_eq!(
+                err.strip_backtrace(),
+                "This feature is not implemented: Unparsing a volatile filter on a join input is not supported",
+                "projected={projected} {join_type}"
+            );
+        }
+    }
+    Ok(())
+}

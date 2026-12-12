@@ -4710,6 +4710,7 @@ impl Unparser<'_> {
                     try_transform_to_simple_table_scan_with_filters(&left_plan)?
                 } {
                     Some(scan) => {
+                        Self::refuse_volatile_join_input_filters(&scan.filters)?;
                         left_scan_filters.extend(scan.filters);
                         left_scan_only_filters = scan.scan_filters;
                         left_scan_fetch = scan.fetch;
@@ -4882,6 +4883,7 @@ impl Unparser<'_> {
                             &right_plan,
                         )? {
                             Some(scan) => {
+                                Self::refuse_volatile_join_input_filters(&scan.filters)?;
                                 right_scan_filters.extend(scan.filters);
                                 right_scan_only_filters = scan.scan_filters;
                                 right_scan_fetch = scan.fetch;
@@ -5972,6 +5974,20 @@ impl Unparser<'_> {
     /// keep naming its columns by the scan's name. As a derived table, those
     /// names would be out of scope above it. Under a wildcard the projection
     /// is what decides which columns the query returns, so it is kept.
+    /// A join input's scan filters are written into the join's `ON` or `WHERE`,
+    /// which evaluates them once per joined row. A volatile filter (`random() <
+    /// 0.5`) is drawn once per row of the input in the plan, keeping or dropping
+    /// that row for every row it joins with; drawn per joined row, it could keep
+    /// some of those pairs and drop others. Such an input is refused.
+    fn refuse_volatile_join_input_filters(filters: &[Expr]) -> Result<()> {
+        if filters.iter().any(Expr::is_volatile) {
+            return not_impl_err!(
+                "Unparsing a volatile filter on a join input is not supported"
+            );
+        }
+        Ok(())
+    }
+
     fn unwrap_qualified_passthrough_scan_projection(
         plan: &Arc<LogicalPlan>,
     ) -> Result<Arc<LogicalPlan>> {
