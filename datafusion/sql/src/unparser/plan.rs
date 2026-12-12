@@ -2615,7 +2615,7 @@ impl Unparser<'_> {
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
     ) -> Result<()> {
-        let Some(table_ref) = Self::scanned_relation_of(plan) else {
+        let Some(table_ref) = Self::limited_relation_of(plan) else {
             return not_impl_err!(
                 "Unparsing a row limit in a scope of its own is only supported when the limited input is a single table scan"
             );
@@ -2664,6 +2664,69 @@ impl Unparser<'_> {
         )
     }
 
+    /// Whether a `Limit` bounds its rows: it skips rows, or fetches a count. A
+    /// `Limit` that does neither (`OFFSET 0`, `LIMIT NULL`) passes its input
+    /// through unchanged.
+    fn limit_bounds_rows(limit: &datafusion_expr::Limit) -> Result<bool> {
+        Ok(!matches!(limit.get_skip_type()?, SkipType::Literal(0))
+            || !matches!(limit.get_fetch_type()?, FetchType::Literal(None)))
+    }
+
+    /// Combines a `Limit` with a row limit directly below it: another `Limit`,
+    /// or a `Sort`'s fetch. Both bound the same rows in the same order, so one
+    /// `LIMIT`/`OFFSET` states them both, merged by the optimizer's own rule.
+    /// Returns the `Limit` to unparse in their place, over the inner node's
+    /// input (or over the sort, without its fetch), or `None` when there is
+    /// nothing to merge or a bound is not a literal.
+    fn merge_stacked_row_limit(
+        limit: &datafusion_expr::Limit,
+    ) -> Result<Option<LogicalPlan>> {
+        let (SkipType::Literal(skip), FetchType::Literal(fetch)) =
+            (limit.get_skip_type()?, limit.get_fetch_type()?)
+        else {
+            return Ok(None);
+        };
+        let ((child_skip, child_fetch), input) = match limit.input.as_ref() {
+            LogicalPlan::Limit(child) => {
+                let (SkipType::Literal(s), FetchType::Literal(f)) =
+                    (child.get_skip_type()?, child.get_fetch_type()?)
+                else {
+                    return Ok(None);
+                };
+                ((s, f), Arc::clone(&child.input))
+            }
+            LogicalPlan::Sort(sort) if sort.fetch.is_some() => (
+                (0, sort.fetch),
+                Arc::new(LogicalPlan::Sort(Sort {
+                    expr: sort.expr.clone(),
+                    input: Arc::clone(&sort.input),
+                    fetch: None,
+                })),
+            ),
+            _ => return Ok(None),
+        };
+        let (skip, fetch) = combine_limit(skip, fetch, child_skip, child_fetch);
+        let bound = |n: usize| -> Result<Option<Box<Expr>>> {
+            let n = i64::try_from(n).map_err(|_| {
+                DataFusionError::NotImplemented(format!(
+                    "Unparsing a row limit of {n} rows is not supported"
+                ))
+            })?;
+            Ok(Some(Box::new(Expr::Literal(
+                ScalarValue::Int64(Some(n)),
+                None,
+            ))))
+        };
+        Ok(Some(LogicalPlan::Limit(datafusion_expr::Limit {
+            skip: if skip == 0 { None } else { bound(skip)? },
+            fetch: match fetch {
+                Some(fetch) => bound(fetch)?,
+                None => None,
+            },
+            input,
+        })))
+    }
+
     /// The relation a subtree scans, when the subtree is one scan under
     /// clauses that neither rename nor add columns and neither reorder nor
     /// combine rows from elsewhere.
@@ -2683,6 +2746,19 @@ impl Unparser<'_> {
                 Self::scanned_relation_of(filter.input.as_ref())
             }
             _ => None,
+        }
+    }
+
+    /// The relation a row-limited subtree scans: [`Self::scanned_relation_of`],
+    /// and also through a `Sort` that carries a fetch. Such a sort selects
+    /// which rows the scope keeps, and that row set survives being wrapped
+    /// even though its order does not.
+    fn limited_relation_of(plan: &LogicalPlan) -> Option<TableReference> {
+        match plan {
+            LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
+                Self::scanned_relation_of(sort.input.as_ref())
+            }
+            _ => Self::scanned_relation_of(plan),
         }
     }
 
@@ -2707,7 +2783,7 @@ impl Unparser<'_> {
         // projection already above the join, the dialect-alias derived table
         // (`SELECT 1 FROM b LIMIT n`) keeps its cardinality, as before.
         let projects_nothing = plan.schema().fields().is_empty();
-        if Self::scanned_relation_of(plan).is_some() && !projects_nothing {
+        if Self::limited_relation_of(plan).is_some() && !projects_nothing {
             return self.derive_row_limited_scope(plan, select, relation);
         }
         if select.already_projected() {
@@ -2965,6 +3041,50 @@ impl Unparser<'_> {
         self.derive(&derived_plan, relation, alias, false)
     }
 
+    /// Projection unparsing when [`super::dialect::Dialect::unnest_as_table_factor`]
+    /// is enabled (BigQuery and others): a single bare-placeholder projection
+    /// becomes an `UNNEST(...)` table factor.
+    ///
+    /// [`Self::peel_to_unnest_with_modifiers`] walks through any Limit/Sort nodes
+    /// between the Projection and the Unnest, writing their clauses onto a copy of
+    /// the query. The copy is kept only once the UNNEST it reaches is rendered
+    /// here: otherwise the caller's fallback unparses those clauses again and they
+    /// would apply twice. The copy lives in this frame, not in the recursive
+    /// caller's.
+    ///
+    /// Returns `Ok(true)` when this path fully handled the projection.
+    #[inline(never)]
+    fn try_projection_unnest_as_table_factor(
+        &self,
+        p: &Projection,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<bool> {
+        if !(self.dialect.unnest_as_table_factor()
+            && p.expr.len() == 1
+            && Self::is_bare_unnest_placeholder(&p.expr[0]))
+        {
+            return Ok(false);
+        }
+        let mut peeled_query = query.clone();
+        let Some((unnest, unnest_plan)) = self.peel_to_unnest_with_modifiers(
+            p.input.as_ref(),
+            &mut peeled_query,
+            None,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(unnest_relation) = self.try_unnest_to_table_factor_sql(unnest)? else {
+            return Ok(false);
+        };
+        *query = peeled_query;
+        relation.unnest(unnest_relation);
+        self.select_to_sql_recursively(unnest_plan, query, select, relation)?;
+        Ok(true)
+    }
+
     /// Projection unparsing when [`super::dialect::Dialect::unnest_as_lateral_flatten`] is enabled:
     /// Snowflake-style `LATERAL FLATTEN` for unnest (not other dialect spellings).
     ///
@@ -3002,13 +3122,17 @@ impl Unparser<'_> {
                     .unwrap_or_else(|| select.next_flatten_alias())
             };
 
+            // As in the table-factor path, the peeled clauses are kept only
+            // once the FLATTEN is rendered here.
+            let mut peeled_query = query.clone();
             if let Some((unnest, unnest_plan)) = self.peel_to_unnest_with_modifiers(
                 p.input.as_ref(),
-                query,
+                &mut peeled_query,
                 Some(&flatten_alias_name),
             )? && let Some(mut flatten) =
                 self.try_unnest_to_lateral_flatten_sql(unnest)?
             {
+                *query = peeled_query;
                 let inner_projection = Self::peel_to_inner_projection(
                     unnest.input.as_ref(),
                 )
@@ -3308,26 +3432,10 @@ impl Unparser<'_> {
                 let unnest_input_type: Option<UnnestInputType> =
                     p.expr.iter().find_map(Self::find_unnest_placeholder);
 
-                // --- UNNEST table factor path (BigQuery, etc.) ---
-                // Only fires for a single bare-placeholder projection.
-                // Uses peel_to_unnest_with_modifiers (rather than matching
-                // p.input directly) to handle Limit/Sort between Projection
-                // and Unnest.
-                if self.dialect.unnest_as_table_factor()
-                    && p.expr.len() == 1
-                    && Self::is_bare_unnest_placeholder(&p.expr[0])
-                    && let Some((unnest, unnest_plan)) =
-                        self.peel_to_unnest_with_modifiers(p.input.as_ref(), query, None)?
-                    && let Some(unnest_relation) =
-                        self.try_unnest_to_table_factor_sql(unnest)?
+                if self
+                    .try_projection_unnest_as_table_factor(p, query, select, relation)?
                 {
-                    relation.unnest(unnest_relation);
-                    return self.select_to_sql_recursively(
-                        unnest_plan,
-                        query,
-                        select,
-                        relation,
-                    );
+                    return Ok(());
                 }
 
                 if self.try_projection_unnest_as_lateral_flatten(
@@ -3339,6 +3447,19 @@ impl Unparser<'_> {
                     unnest_input_type.as_ref(),
                 )? {
                     return Ok(());
+                }
+
+                // Neither dialect-specific path rendered a limit or sort between
+                // this projection and the UNNEST it reads. Unparsed below, that
+                // clause would become a derived table over the UNNEST's input,
+                // bounding the source rows rather than the unnested ones.
+                if unnest_input_type.is_some()
+                    && !matches!(p.input.as_ref(), LogicalPlan::Unnest(_))
+                    && Self::reaches_unnest_through_modifiers(p.input.as_ref())
+                {
+                    return not_impl_err!(
+                        "Unparsing a row limit or sort between a projection and the UNNEST it reads is not supported for this dialect"
+                    );
                 }
 
                 // If it's a unnest projection, we should provide the table column alias
@@ -3622,7 +3743,26 @@ impl Unparser<'_> {
                     );
                 }
 
-                if let Some(sort) = absorbed_sort {
+                // Clauses already on this query came from above this
+                // projection. A row limit folded here runs before them, which
+                // one `SELECT` cannot state: writing it would replace the
+                // outer `LIMIT`/`OFFSET`, or put the outer `ORDER BY` before it.
+                // Without such a limit, an outer `ORDER BY` decides the order,
+                // so a sort folded here is not written over it.
+                let folds_row_limit = direct_limit.is_some()
+                    || (have_combined_limit
+                        && (combined_skip > 0 || combined_fetch.is_some()));
+                let (outer_row_limit, outer_order_by) = query
+                    .as_ref()
+                    .map_or((false, false), |q| (q.has_row_limit(), q.has_order_by()));
+                if folds_row_limit && (outer_row_limit || outer_order_by) {
+                    return not_impl_err!(
+                        "Unparsing a row limit below another row limit or sort in the same query is not supported"
+                    );
+                }
+                if let Some(sort) = absorbed_sort
+                    && !outer_order_by
+                {
                     let Some(query_ref) = query.as_mut() else {
                         return internal_err!(
                             "Sort operator only valid in a statement context."
@@ -3973,6 +4113,20 @@ impl Unparser<'_> {
                 )
             }
             LogicalPlan::Limit(limit) => {
+                // A limit that bounds nothing passes its input through. When the
+                // query already has a row limit, writing this one would replace
+                // it, so it is not written; otherwise it is kept as written
+                // (`OFFSET 0` is a common optimization fence).
+                let bounds_rows = Self::limit_bounds_rows(limit)?;
+                if !bounds_rows && query.as_ref().is_some_and(QueryBuilder::has_row_limit)
+                {
+                    return self.select_to_sql_recursively(
+                        limit.input.as_ref(),
+                        query,
+                        select,
+                        relation,
+                    );
+                }
                 // A join input's limit has no faithful home in the enclosing
                 // query, whatever else that query carries: its `LIMIT` bounds
                 // the join's output, not one input's contribution to it. The
@@ -3998,6 +4152,25 @@ impl Unparser<'_> {
                     && Self::row_limit_needs_own_scope(plan, select)?
                 {
                     return self.derive_row_limited_scope(plan, select, relation);
+                }
+                // A row limit directly over another one shares this query's
+                // single `LIMIT`/`OFFSET`, so the two are combined into it.
+                if let Some(merged) = Self::merge_stacked_row_limit(limit)? {
+                    return self
+                        .select_to_sql_recursively(&merged, query, select, relation);
+                }
+                // A row limit or `ORDER BY` already on this query came from a
+                // node above this one, so this limit runs first. One `SELECT`
+                // cannot state that: writing this limit would replace the
+                // outer one, or put the outer sort before it.
+                if bounds_rows
+                    && query
+                        .as_ref()
+                        .is_some_and(|q| q.has_row_limit() || q.has_order_by())
+                {
+                    return not_impl_err!(
+                        "Unparsing a row limit below another row limit or sort in the same query is not supported"
+                    );
                 }
                 if let Some(fetch) = &limit.fetch {
                     let Some(query) = query.as_mut() else {
@@ -4029,6 +4202,22 @@ impl Unparser<'_> {
                 )
             }
             LogicalPlan::Sort(sort) => {
+                // A join input's order is not one the join keeps, so a sort
+                // there with no fetch orders nothing and is not written. One
+                // with a fetch selects that input's top rows, which the
+                // enclosing query cannot state: its `ORDER BY` and `LIMIT`
+                // would order and bound the join's output instead.
+                if select.within_join_input() {
+                    if sort.fetch.is_none() {
+                        return self.select_to_sql_recursively(
+                            sort.input.as_ref(),
+                            query,
+                            select,
+                            relation,
+                        );
+                    }
+                    return self.derive_join_input_limit(plan, select, relation);
+                }
                 // Sort can be top-level plan for derived table
                 if select.already_projected() {
                     // The derived table is unparsed with a builder of its own,
@@ -4178,6 +4367,15 @@ impl Unparser<'_> {
                 };
 
                 if let Some(fetch) = sort.fetch {
+                    // A row limit directly above this sort was merged with its
+                    // fetch in the `Limit` arm, so a row limit or `ORDER BY`
+                    // already on this query came from above another clause, and
+                    // this fetch runs first; see the `Limit` arm.
+                    if query_ref.has_row_limit() || query_ref.has_order_by() {
+                        return not_impl_err!(
+                            "Unparsing a sort's fetch below another row limit or sort in the same query is not supported"
+                        );
+                    }
                     query_ref.limit(Some(ast::Expr::value(ast::Value::Number(
                         fetch.to_string(),
                         false,
@@ -4216,9 +4414,15 @@ impl Unparser<'_> {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                query_ref.order_by(self.sorts_to_sql(&sort_exprs)?);
-                for sort_expr in &sort_exprs {
-                    select.note_clause_outer_references(&sort_expr.expr);
+                // An `ORDER BY` already on this query came from a sort above
+                // this one with no row limit between them (the `Limit` arm and
+                // the fetch check above refuse one), so it decides the order and
+                // this sort's is not written over it.
+                if !query_ref.has_order_by() {
+                    query_ref.order_by(self.sorts_to_sql(&sort_exprs)?);
+                    for sort_expr in &sort_exprs {
+                        select.note_clause_outer_references(&sort_expr.expr);
+                    }
                 }
 
                 self.select_to_sql_recursively(
@@ -4374,6 +4578,16 @@ impl Unparser<'_> {
                             .collect::<Result<Vec<_>>>()?;
                         if let Some(sort_expr) = &on.sort_expr {
                             if let Some(query_ref) = query {
+                                // An `ORDER BY` already on this query came from
+                                // a sort above, which orders the distinct rows;
+                                // this one picks a row per key, and must lead
+                                // with the `DISTINCT ON` keys. One `ORDER BY`
+                                // cannot state both.
+                                if query_ref.has_order_by() {
+                                    return not_impl_err!(
+                                        "Unparsing a sort above a DISTINCT ON with its own sort in the same query is not supported"
+                                    );
+                                }
                                 query_ref.order_by(self.sorts_to_sql(sort_expr)?);
                                 for sort_expr in sort_expr {
                                     select.note_clause_outer_references(&sort_expr.expr);
@@ -4482,10 +4696,18 @@ impl Unparser<'_> {
                 };
                 let mut left_scan_fetch = None;
                 let mut left_scan_only_filters = vec![];
+                let left_plan = if already_projected
+                    && scoped_probe.is_none()
+                    && !select.projects_a_wildcard()
+                {
+                    Self::unwrap_qualified_passthrough_scan_projection(left_plan)?
+                } else {
+                    Arc::clone(left_plan)
+                };
                 let left_plan = match if scoped_probe.is_some() {
                     None
                 } else {
-                    try_transform_to_simple_table_scan_with_filters(left_plan)?
+                    try_transform_to_simple_table_scan_with_filters(&left_plan)?
                 } {
                     Some(scan) => {
                         left_scan_filters.extend(scan.filters);
@@ -4493,7 +4715,7 @@ impl Unparser<'_> {
                         left_scan_fetch = scan.fetch;
                         Arc::new(scan.plan)
                     }
-                    None => Arc::clone(left_plan),
+                    None => left_plan,
                 };
                 // A qualified pass-through projection over a join is flattened
                 // into this already-projected SELECT rather than derived, so
@@ -4649,16 +4871,23 @@ impl Unparser<'_> {
                 } else {
                     let mut right_scan_fetch = None;
                     let mut right_scan_only_filters = vec![];
+                    let right_plan = if already_projected && !select.projects_a_wildcard()
+                    {
+                        Self::unwrap_qualified_passthrough_scan_projection(right_plan)?
+                    } else {
+                        Arc::clone(right_plan)
+                    };
                     let right_plan =
-                        match try_transform_to_simple_table_scan_with_filters(right_plan)?
-                        {
+                        match try_transform_to_simple_table_scan_with_filters(
+                            &right_plan,
+                        )? {
                             Some(scan) => {
                                 right_scan_filters.extend(scan.filters);
                                 right_scan_only_filters = scan.scan_filters;
                                 right_scan_fetch = scan.fetch;
                                 Arc::new(scan.plan)
                             }
-                            None => Arc::clone(right_plan),
+                            None => right_plan,
                         };
                     // A predicate lifted out of the non-preserved input carrying a
                     // subquery cannot go to `ON`, which some dialects refuse it in,
@@ -5414,6 +5643,27 @@ impl Unparser<'_> {
         match plan {
             LogicalPlan::Unnest(unnest) => Ok(Some((unnest, plan))),
             LogicalPlan::Limit(limit) => {
+                // The walk is top-down, so a row limit or an `ORDER BY` already
+                // on this query came from above this limit, which runs first.
+                // One `SELECT` cannot state that order.
+                let bounds_rows = Self::limit_bounds_rows(limit)?;
+                if !bounds_rows && query.as_ref().is_some_and(QueryBuilder::has_row_limit)
+                {
+                    return self.peel_to_unnest_with_modifiers(
+                        limit.input.as_ref(),
+                        query,
+                        flatten_alias,
+                    );
+                }
+                if bounds_rows
+                    && query
+                        .as_ref()
+                        .is_some_and(|q| q.has_row_limit() || q.has_order_by())
+                {
+                    return not_impl_err!(
+                        "Unparsing a row limit below another row limit or sort between a projection and an UNNEST is not supported"
+                    );
+                }
                 if let Some(fetch) = &limit.fetch
                     && let Some(q) = query.as_mut()
                 {
@@ -5440,6 +5690,11 @@ impl Unparser<'_> {
                     );
                 };
                 if let Some(fetch) = sort.fetch {
+                    if query_ref.has_row_limit() || query_ref.has_order_by() {
+                        return not_impl_err!(
+                            "Unparsing a sort's fetch below another row limit or sort between a projection and an UNNEST is not supported"
+                        );
+                    }
                     query_ref.limit(Some(ast::Expr::value(ast::Value::Number(
                         fetch.to_string(),
                         false,
@@ -5472,7 +5727,13 @@ impl Unparser<'_> {
                 } else {
                     sort.expr.clone()
                 };
-                query_ref.order_by(self.sorts_to_sql(&sort_exprs)?);
+                // An `ORDER BY` already on this query came from a sort above
+                // this one, with no row limit between them (see the fetch
+                // check above and the `Limit` arm), so it decides the order and
+                // this sort's is not written over it.
+                if !query_ref.has_order_by() {
+                    query_ref.order_by(self.sorts_to_sql(&sort_exprs)?);
+                }
                 self.peel_to_unnest_with_modifiers(
                     sort.input.as_ref(),
                     query,
@@ -5701,6 +5962,28 @@ impl Unparser<'_> {
             .expr
             .iter()
             .all(|expr| matches!(expr, Expr::Column(column) if column.relation.is_some()))
+    }
+
+    /// A join input that is a qualified pass-through projection over one
+    /// table scan (with filters, or a table alias) only drops columns the
+    /// enclosing query never selects. When that query already has its own
+    /// projection, and it lists its columns rather than a wildcard, the input
+    /// is unparsed as the scan itself, so the join's `ON` and the select list
+    /// keep naming its columns by the scan's name. As a derived table, those
+    /// names would be out of scope above it. Under a wildcard the projection
+    /// is what decides which columns the query returns, so it is kept.
+    fn unwrap_qualified_passthrough_scan_projection(
+        plan: &Arc<LogicalPlan>,
+    ) -> Result<Arc<LogicalPlan>> {
+        if let LogicalPlan::Projection(projection) = plan.as_ref()
+            && Self::is_qualified_passthrough_projection(projection)
+            && try_transform_to_simple_table_scan_with_filters(&projection.input)?
+                .is_some()
+        {
+            Ok(Arc::clone(&projection.input))
+        } else {
+            Ok(Arc::clone(plan))
+        }
     }
 
     fn unwrap_qualified_passthrough_join_projection(
