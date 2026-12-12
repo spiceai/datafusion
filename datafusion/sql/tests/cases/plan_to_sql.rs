@@ -6617,6 +6617,524 @@ fn test_unparse_aggregate_with_repeated_limits_combines_offset() -> Result<()> {
     Ok(())
 }
 
+/// Limit(skip=2, fetch=3) → Limit(fetch=5) → Sort → scan: the outer limit
+/// keeps rows 3 to 5 of the sorted rows. Writing the inner limit's
+/// `LIMIT 5` over the outer `LIMIT 3` would keep rows 3 to 7.
+#[test]
+fn test_unparse_limit_offset_over_limit() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .limit(0, Some(5))?
+        .limit(2, Some(3))?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST LIMIT 3 OFFSET 2");
+    Ok(())
+}
+
+/// Limit(skip=2, fetch=3) → Sort(fetch=5) → scan, the shape the optimizer
+/// gives `ORDER BY … LIMIT 3 OFFSET 2`: rows 3 to 5 of the sorted rows.
+#[test]
+fn test_unparse_limit_offset_over_sort_with_fetch() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .sort_with_limit(vec![col("j1.j1_id").sort(true, false)], Some(5))?
+        .limit(2, Some(3))?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST LIMIT 3 OFFSET 2");
+    Ok(())
+}
+
+/// Limit(skip=4, fetch=3) → Limit(fetch=5): the inner limit leaves one row
+/// past the outer offset, so the combined limit is that one row.
+#[test]
+fn test_unparse_limit_offset_past_inner_limit() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .limit(0, Some(5))?
+        .limit(4, Some(3))?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST LIMIT 1 OFFSET 4");
+    Ok(())
+}
+
+/// Limit(fetch=2) → Sort(DESC) → Limit(fetch=5) → Sort(ASC) → scan: the inner
+/// limit keeps the five smallest rows and the outer one the two largest of
+/// those. One `LIMIT` cannot state both, so the plan is refused rather than
+/// unparsed with one limit replacing the other.
+#[test]
+fn test_unparse_limit_over_sort_over_limit_is_not_merged() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .limit(0, Some(5))?
+        .sort(vec![col("j1.j1_id").sort(false, false)])?
+        .limit(0, Some(2))?
+        .build()?;
+
+    let err = Unparser::default().plan_to_sql(&plan).unwrap_err();
+    insta::assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a row limit below another row limit or sort in the same query is not supported");
+    Ok(())
+}
+
+/// Projection → Join → [Projection(j1.j1_id) → Filter → scan j1, scan j2]: the
+/// shape the optimizer gives a join whose input drops a column only its
+/// filter reads. The join input is unparsed as the scan, so the join's `ON`
+/// can still name `j1`; as a derived table it would hide that name.
+#[test]
+fn test_unparse_join_input_passthrough_projection_over_filtered_scan() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+    let j2_schema = context
+        .get_table_source(TableReference::bare("j2"))?
+        .schema();
+
+    let left = table_scan(Some("j1"), &j1_schema, None)?
+        .filter(col("j1.j1_id").gt(lit(10)))?
+        .project(vec![col("j1.j1_id")])?
+        .build()?;
+    let right = table_scan(Some("j2"), &j2_schema, None)?.build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .join(
+            right,
+            datafusion_expr::JoinType::Inner,
+            (vec!["j1.j1_id"], vec!["j2.j2_id"]),
+            None,
+        )?
+        .project(vec![col("j1.j1_id"), col("j2.j2_string")])?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id, j2.j2_string FROM j1 INNER JOIN j2 ON j1.j1_id = j2.j2_id WHERE (j1.j1_id > 10)");
+    Ok(())
+}
+
+/// Projection → Window → Projection → Window → scan: the inner projection
+/// becomes a derived table, and the outer query reads its window column by
+/// the name the plan gives it, so the derived table must expose that name.
+#[test]
+fn test_unparse_derived_projection_names_its_window_column() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let row_number = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        params: WindowFunctionParams {
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![col("j1.j1_id").sort(true, false)],
+            window_frame: WindowFrame::new(Some(false)),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }));
+    let row_number_name = row_number.schema_name().to_string();
+    let total = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+        params: WindowFunctionParams {
+            args: vec![col("j1.j1_id")],
+            partition_by: vec![],
+            order_by: vec![],
+            window_frame: WindowFrame::new(None),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }));
+    let total_name = total.schema_name().to_string();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .window(vec![row_number])?
+        .project(vec![
+            col("j1.j1_id"),
+            Expr::Column(Column::new_unqualified(&row_number_name)),
+        ])?
+        .window(vec![total])?
+        .project(vec![
+            col("j1.j1_id"),
+            (Expr::Column(Column::new_unqualified(&row_number_name))
+                + Expr::Column(Column::new_unqualified(&total_name)))
+            .alias("x"),
+        ])?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @r#"SELECT j1_id, ("row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" + sum(j1.j1_id) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS x FROM (SELECT j1.j1_id, row_number() OVER (ORDER BY j1.j1_id ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM j1)"#);
+    Ok(())
+}
+
+/// Limit(skip=2, fetch=3) → Projection → Limit(fetch=5) → Sort → Aggregate:
+/// the outer limit keeps rows 3 to 5 of the inner limit's five rows. The
+/// projection folds the inner limit into its own `SELECT`, which already has
+/// the outer `LIMIT`/`OFFSET`, so the two cannot both be written there and
+/// the plan is refused.
+#[test]
+fn test_unparse_limit_over_aggregate_projection_with_limit() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, None)?
+        .aggregate(vec![col("j1.j1_id")], vec![] as Vec<Expr>)?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .limit(0, Some(5))?
+        .project(vec![col("j1.j1_id").alias("x")])?
+        .limit(2, Some(3))?
+        .build()?;
+
+    let err = Unparser::default().plan_to_sql(&plan).unwrap_err();
+    insta::assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a row limit below another row limit or sort in the same query is not supported");
+    Ok(())
+}
+
+/// Projection → Limit(skip=2, fetch=3) → Limit(fetch=5) → Unnest on a dialect
+/// that writes UNNEST as `LATERAL FLATTEN`: rows 3 to 5 of the first five.
+/// The UNNEST path writes each limit into the same `SELECT`, so the plan is
+/// refused rather than unparsed with one limit replacing the other.
+#[test]
+fn snowflake_flatten_stacked_limits_between_projection_and_unnest()
+-> Result<(), DataFusionError> {
+    let schema = Schema::new(vec![Field::new(
+        "items",
+        DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        true,
+    )]);
+
+    let plan = table_scan(Some("source"), &schema, None)?
+        .project(vec![col("items").alias("__unnest_placeholder(items)")])?
+        .unnest_column("__unnest_placeholder(items)")?
+        .limit(0, Some(5))?
+        .limit(2, Some(3))?
+        .project(vec![col("__unnest_placeholder(items)").alias("item")])?
+        .build()?;
+
+    let snowflake = SnowflakeDialect::new();
+    let unparser = Unparser::new(&snowflake);
+    let err = unparser.plan_to_sql(&plan).unwrap_err();
+    insta::assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a row limit below another row limit or sort between a projection and an UNNEST is not supported");
+    Ok(())
+}
+
+/// Limit(1) → Sort(x DESC) → Projection(j1_id AS x) → Sort(j1_id ASC) →
+/// Aggregate: the outer sort decides which row the limit keeps (the largest),
+/// so the inner sort, which only reorders the same rows, is not written over it.
+#[test]
+fn test_unparse_outer_sort_over_aggregate_projection_with_sort() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, None)?
+        .aggregate(vec![col("j1.j1_id")], vec![] as Vec<Expr>)?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .project(vec![col("j1.j1_id").alias("x")])?
+        .sort(vec![col("x").sort(false, false)])?
+        .limit(0, Some(1))?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id AS x FROM j1 GROUP BY j1.j1_id ORDER BY x DESC NULLS LAST LIMIT 1");
+    Ok(())
+}
+
+/// Limit(3) → Projection → Limit(no skip, no fetch) → Aggregate: the inner
+/// limit bounds nothing, so it does not stop the outer `LIMIT` being written.
+#[test]
+fn test_unparse_limit_over_aggregate_projection_with_unbounded_limit() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, None)?
+        .aggregate(vec![col("j1.j1_id")], vec![] as Vec<Expr>)?
+        .limit(0, None)?
+        .project(vec![col("j1.j1_id").alias("x")])?
+        .limit(0, Some(3))?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id AS x FROM j1 GROUP BY j1.j1_id LIMIT 3");
+    Ok(())
+}
+
+/// UNION ALL of `Limit(1) → j1` and `j2`: the limit bounds only the first
+/// input, so it is not written as a `LIMIT` on the whole union.
+#[test]
+fn test_unparse_union_input_limit_stays_on_its_input() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+    let j2_schema = context
+        .get_table_source(TableReference::bare("j2"))?
+        .schema();
+
+    let first = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .limit(0, Some(1))?
+        .build()?;
+    let second = table_scan(Some("j2"), &j2_schema, Some(vec![0]))?.build()?;
+    let plan = LogicalPlanBuilder::from(first).union(second)?.build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT * FROM (SELECT j1.j1_id FROM j1 LIMIT 1) UNION ALL SELECT j2.j2_id FROM j2");
+    Ok(())
+}
+
+/// UNION ALL of `j1` and a distinct UNION of `j2` and `j3`: the inner union
+/// removes duplicates only among its own inputs, so it keeps its grouping.
+#[test]
+fn test_unparse_distinct_union_input_of_union_all_keeps_its_grouping() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let scan = |name: &str| -> Result<LogicalPlan> {
+        let schema = context
+            .get_table_source(TableReference::bare(name))?
+            .schema();
+        table_scan(Some(name), &schema, Some(vec![0]))?.build()
+    };
+    let inner = LogicalPlanBuilder::from(scan("j2")?)
+        .union_distinct(scan("j3")?)?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(scan("j1")?)
+        .union(inner)?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM j1 UNION ALL SELECT * FROM (SELECT j2.j2_id FROM j2 UNION SELECT j3.j3_id FROM j3)");
+    Ok(())
+}
+
+/// UNION ALL of a `DISTINCT ON` with its own sort and `j2`: that sort picks
+/// which row each key keeps, so the input keeps it.
+#[test]
+fn test_unparse_union_input_distinct_on_keeps_its_sort() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+    let j2_schema = context
+        .get_table_source(TableReference::bare("j2"))?
+        .schema();
+
+    let first = table_scan(Some("j1"), &j1_schema, Some(vec![0, 1]))?
+        .distinct_on(
+            vec![col("j1.j1_id")],
+            vec![col("j1.j1_id"), col("j1.j1_string")],
+            Some(vec![
+                col("j1.j1_id").sort(true, false),
+                col("j1.j1_string").sort(false, false),
+            ]),
+        )?
+        .build()?;
+    let second = table_scan(Some("j2"), &j2_schema, Some(vec![0, 1]))?.build()?;
+    let plan = LogicalPlanBuilder::from(first).union(second)?.build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT * FROM (SELECT DISTINCT ON (j1.j1_id) j1.j1_id, j1.j1_string FROM j1 ORDER BY j1.j1_id ASC NULLS LAST, j1.j1_string DESC NULLS LAST) UNION ALL SELECT j2.j2_id, j2.j2_string FROM j2");
+    Ok(())
+}
+
+/// Limit(1) → Sort(v DESC) → DistinctOn(k, sort k ASC): the outer sort picks
+/// the row with the largest `v` among the distinct ones, which one `SELECT`
+/// whose `ORDER BY` must lead with the `DISTINCT ON` key cannot state.
+#[test]
+fn test_unparse_sort_over_distinct_on_with_sort_is_refused() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int32, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .distinct_on(
+            vec![col("t.k")],
+            vec![col("t.k"), col("t.v")],
+            Some(vec![
+                col("t.k").sort(true, false),
+                col("t.v").sort(false, false),
+            ]),
+        )?
+        .sort(vec![col("t.v").sort(false, false)])?
+        .limit(0, Some(1))?
+        .build()?;
+
+    let err = Unparser::default().plan_to_sql(&plan).unwrap_err();
+    insta::assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a sort above a DISTINCT ON with its own sort in the same query is not supported");
+    Ok(())
+}
+
+/// Limit(3) → Sort → Limit(fetch=NULL) → scan: a `NULL` fetch bounds nothing,
+/// so the inner limit neither is refused nor replaces the outer `LIMIT 3`.
+#[test]
+fn test_unparse_null_fetch_limit_under_sort_and_limit() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .limit_by_expr(None, Some(lit(datafusion_common::ScalarValue::Int64(None))))?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .limit(0, Some(3))?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST LIMIT 3");
+    Ok(())
+}
+
+/// Limit(3) → Projection → Limit(skip=0) → Aggregate: `OFFSET 0` skips
+/// nothing, so it does not replace the outer limit.
+#[test]
+fn test_unparse_zero_offset_limit_under_limit() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .limit_by_expr(Some(lit(0_i64)), None)?
+        .project(vec![col("j1.j1_id")])?
+        .limit(2, Some(3))?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @"SELECT j1_id FROM (SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST) LIMIT 3 OFFSET 2");
+    Ok(())
+}
+
+/// Sort(DESC) → Limit(fetch=5) → Sort(ASC) → scan: the limit keeps the five
+/// smallest rows, which the outer sort then reverses. `ORDER BY … LIMIT 5` in
+/// one `SELECT` would keep the five largest, so the plan is refused.
+#[test]
+fn test_unparse_sort_over_limit_is_refused() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+
+    let plan = table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+        .sort(vec![col("j1.j1_id").sort(true, false)])?
+        .limit(0, Some(5))?
+        .sort(vec![col("j1.j1_id").sort(false, false)])?
+        .build()?;
+
+    let err = Unparser::default().plan_to_sql(&plan).unwrap_err();
+    insta::assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a row limit below another row limit or sort in the same query is not supported");
+    Ok(())
+}
+
+/// Projection → Limit(1) → Sort(DESC) → Sort(ASC) → Unnest on a dialect that
+/// writes UNNEST as `LATERAL FLATTEN`: the outer sort decides the order, so the
+/// limit keeps the largest value.
+#[test]
+fn snowflake_flatten_outer_sort_over_inner_sort() -> Result<(), DataFusionError> {
+    let schema = Schema::new(vec![Field::new(
+        "items",
+        DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        true,
+    )]);
+
+    let plan = table_scan(Some("source"), &schema, None)?
+        .project(vec![col("items").alias("__unnest_placeholder(items)")])?
+        .unnest_column("__unnest_placeholder(items)")?
+        .sort(vec![col("__unnest_placeholder(items)").sort(true, false)])?
+        .sort(vec![col("__unnest_placeholder(items)").sort(false, false)])?
+        .limit(0, Some(1))?
+        .project(vec![col("__unnest_placeholder(items)").alias("item")])?
+        .build()?;
+
+    let snowflake = SnowflakeDialect::new();
+    let unparser = Unparser::new(&snowflake);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @r#"SELECT "_unnest_1"."VALUE" AS "item" FROM "source" CROSS JOIN LATERAL FLATTEN(INPUT => "source"."items", OUTER => true) AS "_unnest_1" ORDER BY "_unnest_1"."VALUE" DESC NULLS LAST LIMIT 1"#);
+    Ok(())
+}
+
+/// Projection → Sort → Limit(no skip, no fetch) → Unnest: the limit bounds
+/// nothing, so the sort above it is still written.
+#[test]
+fn snowflake_flatten_sort_over_unbounded_limit() -> Result<(), DataFusionError> {
+    let schema = Schema::new(vec![Field::new(
+        "items",
+        DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        true,
+    )]);
+
+    let plan = table_scan(Some("source"), &schema, None)?
+        .project(vec![col("items").alias("__unnest_placeholder(items)")])?
+        .unnest_column("__unnest_placeholder(items)")?
+        .limit(0, None)?
+        .sort(vec![col("__unnest_placeholder(items)").sort(true, false)])?
+        .project(vec![col("__unnest_placeholder(items)").alias("item")])?
+        .build()?;
+
+    let snowflake = SnowflakeDialect::new();
+    let unparser = Unparser::new(&snowflake);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+    insta::assert_snapshot!(sql, @r#"SELECT "_unnest_1"."VALUE" AS "item" FROM "source" CROSS JOIN LATERAL FLATTEN(INPUT => "source"."items", OUTER => true) AS "_unnest_1" ORDER BY "_unnest_1"."VALUE" ASC NULLS LAST"#);
+    Ok(())
+}
+
 /// Projection → Sort(DESC) → Sort(ASC) → Aggregate. Two stacked Sorts
 /// fold into a single ORDER BY using the outermost (top) Sort's order;
 /// the inner Sort is reordered by the outer one and is therefore
@@ -16955,7 +17473,6 @@ fn test_volatile_sort_scope_is_allowed_for_projection_and_refused_for_exists_bui
     let plan = volatile_projection("t")?
         .sort(vec![col("r").add(lit(1.0)).sort(true, true)])?
         .limit(0, Some(1))?
-        .sort(vec![col("t.a").sort(true, true)])?
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
@@ -17000,7 +17517,7 @@ fn test_fetched_sort_key_reading_a_volatile_output_in_a_join_input_is_refused()
         .expect_err("a fetched sort scope in a join input must be refused");
     assert_snapshot!(
         err,
-        @"This feature is not implemented: Unparsing a sort key reading a projection output that cannot be repeated is not supported when the sort's fetch bounds an input of a join"
+        @"This feature is not implemented: Unparsing a row limit on a join input that is not a single table scan is not supported without a projection above the join"
     );
     Ok(())
 }
@@ -20239,7 +20756,7 @@ fn test_a_sorted_or_distinct_window_as_a_join_input_reads_only_its_input_relatio
 
     assert_snapshot!(
         joined_to_t(derived()?.sort(vec![col("rn").sort(true, true)])?.build()?)?,
-        @"SELECT t.*, derived_window_input.*, row_number() OVER (ORDER BY derived_window_input.a ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn FROM t INNER JOIN (SELECT u.a FROM u) AS derived_window_input ON true ORDER BY rn ASC NULLS FIRST"
+        @"SELECT t.*, derived_window_input.*, row_number() OVER (ORDER BY derived_window_input.a ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn FROM t INNER JOIN (SELECT u.a FROM u) AS derived_window_input ON true"
     );
     assert_snapshot!(
         joined_to_t(derived()?.distinct()?.build()?)?,
@@ -20247,7 +20764,7 @@ fn test_a_sorted_or_distinct_window_as_a_join_input_reads_only_its_input_relatio
     );
     assert_snapshot!(
         joined_to_t(qualified()?.sort(vec![col("u.a").sort(true, true)])?.build()?)?,
-        @"SELECT t.*, u.*, row_number() OVER (ORDER BY u.a ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn FROM t INNER JOIN u ON true ORDER BY u.a ASC NULLS FIRST"
+        @"SELECT t.*, u.*, row_number() OVER (ORDER BY u.a ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn FROM t INNER JOIN u ON true"
     );
     assert_snapshot!(
         joined_to_t(qualified()?.distinct()?.build()?)?,
@@ -20747,19 +21264,21 @@ fn test_snowflake_unnest_under_an_empty_projection_keeps_its_scope() -> Result<(
 }
 
 /// A Limit between the empty projection and the Unnest does not hide the
-/// Unnest: the derived table still unnests, and still applies the LIMIT to the
-/// unnested rows. (The generic dialect places that LIMIT the way it does for a
-/// non-empty projection over Limit and Unnest, so only Snowflake is snapshotted.)
+/// Unnest: on Snowflake the derived table still unnests, and still applies the
+/// LIMIT to the unnested rows. The generic dialect refuses the shape.
 #[test]
 fn test_unnest_under_a_limit_under_an_empty_projection_keeps_its_rows() -> Result<()> {
     let plan = LogicalPlan::Projection(Projection::try_new(
         vec![],
         Arc::new(unnest_source_items()?.limit(0, Some(5))?.build()?),
     )?);
-    let generic = plan_to_sql(&plan)?.to_string();
-    assert!(
-        generic.contains("UNNEST(\"source\".\"items\")"),
-        "{generic}"
+    // A dialect that spells UNNEST in the select list has no place for a limit
+    // between it and the projection: as a derived table over the UNNEST's
+    // input, the limit would bound the source rows rather than the elements.
+    let generic = plan_to_sql(&plan).unwrap_err().to_string();
+    assert_contains!(
+        generic,
+        "Unparsing a row limit or sort between a projection and the UNNEST it reads is not supported"
     );
     let snowflake = SnowflakeDialect::new();
     assert_snapshot!(
@@ -20979,5 +21498,208 @@ fn test_sql_sort_key_over_distinct_names_aggregate_and_window_outputs() -> Resul
             "{sql}"
         );
     }
+    Ok(())
+}
+
+/// A join input that is a sort with a fetch selects that input's top rows. Its
+/// `ORDER BY` and `LIMIT` stay in a derived table under the scan's name: on the
+/// enclosing query they would order and bound the join's output instead, and
+/// a derived table under another name would leave `c.id` unbound. A join input
+/// sorted without a fetch orders nothing the join keeps, so no `ORDER BY` is
+/// written for it.
+#[test]
+fn test_unparse_sort_with_fetch_in_join_input_stays_on_that_input() -> Result<()> {
+    use datafusion_expr::JoinType::{Full, Inner, Left};
+    let schema = Schema::new(vec![Field::new("id", DataType::Utf8, false)]);
+    let scan = |name: &str| -> Result<LogicalPlan> {
+        table_scan(Some(name), &schema, Some(vec![0]))?.build()
+    };
+    let top = |name: &str| -> Result<LogicalPlan> {
+        LogicalPlanBuilder::from(scan(name)?)
+            .sort_with_limit(vec![col(format!("{name}.id")).sort(false, false)], Some(1))?
+            .build()
+    };
+    let join =
+        |left: LogicalPlan, right: LogicalPlan, join_type| -> Result<LogicalPlan> {
+            LogicalPlanBuilder::from(left)
+                .join(right, join_type, (vec!["b.id"], vec!["c.id"]), None)?
+                .build()
+        };
+
+    assert_snapshot!(
+        plan_to_sql(&join(scan("b")?, top("c")?, Full)?)?,
+        @"SELECT b.id, c.id FROM b FULL JOIN (SELECT c.id FROM c ORDER BY c.id DESC NULLS LAST LIMIT 1) AS c ON b.id = c.id"
+    );
+    assert_snapshot!(
+        plan_to_sql(&join(scan("b")?, top("c")?, Left)?)?,
+        @"SELECT b.id, c.id FROM b LEFT OUTER JOIN (SELECT c.id FROM c ORDER BY c.id DESC NULLS LAST LIMIT 1) AS c ON b.id = c.id"
+    );
+    assert_snapshot!(
+        plan_to_sql(&join(top("b")?, scan("c")?, Inner)?)?,
+        @"SELECT b.id, c.id FROM (SELECT b.id FROM b ORDER BY b.id DESC NULLS LAST LIMIT 1) AS b INNER JOIN c ON b.id = c.id"
+    );
+    let projected = LogicalPlanBuilder::from(join(scan("b")?, top("c")?, Inner)?)
+        .project(vec![col("b.id"), col("c.id")])?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&projected)?,
+        @"SELECT b.id, c.id FROM b INNER JOIN (SELECT c.id FROM c ORDER BY c.id DESC NULLS LAST LIMIT 1) AS c ON b.id = c.id"
+    );
+
+    let sorted = LogicalPlanBuilder::from(scan("c")?)
+        .sort(vec![col("c.id").sort(false, false)])?
+        .build()?;
+    let limited = LogicalPlanBuilder::from(join(scan("b")?, sorted, Full)?)
+        .limit(0, Some(1))?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&limited)?,
+        @"SELECT b.id, c.id FROM b FULL JOIN c ON b.id = c.id LIMIT 1"
+    );
+    Ok(())
+}
+
+/// The clauses between a projection and the UNNEST it reads are written once.
+/// Where a dialect's own UNNEST rendering does not take the shape, the clauses
+/// are not left on the query for the fallback to write a second time; and a
+/// limit the fallback could only place over the UNNEST's input, bounding the
+/// source rows rather than the unnested ones, is refused.
+#[test]
+fn test_unparse_unnest_modifiers_are_written_once() -> Result<()> {
+    let over_filter = unnest_source_items()?
+        .filter(col("__unnest_placeholder(items)").is_not_null())?
+        .limit(1, Some(2))?
+        .project(vec![col("__unnest_placeholder(items)").alias("item")])?
+        .build()?;
+    for (name, dialect) in [
+        (
+            "snowflake",
+            &SnowflakeDialect::new() as &dyn UnparserDialect,
+        ),
+        ("bigquery", &BigQueryDialect::new()),
+    ] {
+        let sql = Unparser::new(dialect)
+            .plan_to_sql(&over_filter)?
+            .to_string();
+        assert_eq!(sql.matches("LIMIT 2 OFFSET 1").count(), 1, "{name}: {sql}");
+    }
+
+    let direct = unnest_source_items()?
+        .limit(1, Some(2))?
+        .project(vec![col("__unnest_placeholder(items)")])?
+        .build()?;
+    for (name, dialect) in [
+        ("default", &DefaultDialect {} as &dyn UnparserDialect),
+        ("bigquery", &BigQueryDialect::new()),
+    ] {
+        let err = Unparser::new(dialect)
+            .plan_to_sql(&direct)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Unparsing a row limit or sort between a projection and the UNNEST it reads is not supported"),
+            "{name}: {err}"
+        );
+    }
+    assert_snapshot!(
+        Unparser::new(&SnowflakeDialect::new()).plan_to_sql(&direct)?,
+        @r#"SELECT "_unnest_1"."VALUE" FROM "source" CROSS JOIN LATERAL FLATTEN(INPUT => "source"."items", OUTER => true) AS "_unnest_1" LIMIT 2 OFFSET 1"#
+    );
+    Ok(())
+}
+
+/// A window column read through a derived table is named by the plan's name
+/// for it, whichever clause made the derived table: a limit, a sort (with or
+/// without a fetch) or a `DISTINCT` between the two projections derives it as
+/// well as a projection does.
+#[test]
+fn test_unparse_window_column_named_through_any_derived_scope() -> Result<()> {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let j1_schema = context
+        .get_table_source(TableReference::bare("j1"))?
+        .schema();
+    let row_number = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        params: WindowFunctionParams {
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![col("j1.j1_id").sort(true, false)],
+            window_frame: WindowFrame::new(Some(false)),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }));
+    let name = row_number.schema_name().to_string();
+    let inner = || -> Result<LogicalPlanBuilder> {
+        table_scan(Some("j1"), &j1_schema, Some(vec![0]))?
+            .window(vec![row_number.clone()])?
+            .project(vec![
+                col("j1.j1_id"),
+                Expr::Column(Column::new_unqualified(&name)),
+            ])
+    };
+    let read = |builder: LogicalPlanBuilder| -> Result<LogicalPlan> {
+        builder
+            .project(vec![
+                col("j1.j1_id"),
+                (Expr::Column(Column::new_unqualified(&name)) + lit(1i64)).alias("x"),
+            ])?
+            .build()
+    };
+    let by_id = || vec![col("j1.j1_id").sort(true, false)];
+    for (shape, plan) in [
+        ("limit", read(inner()?.limit(0, Some(5))?)?),
+        ("sort", read(inner()?.sort(by_id())?)?),
+        (
+            "sort with fetch",
+            read(inner()?.sort_with_limit(by_id(), Some(3))?)?,
+        ),
+        ("distinct", read(inner()?.distinct()?)?),
+    ] {
+        let sql = Unparser::new(&UnparserPostgreSqlDialect {})
+            .plan_to_sql(&plan)?
+            .to_string();
+        assert!(
+            sql.contains(&format!(
+                "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS \"{name}\""
+            )),
+            "{shape}: the derived table leaves its window column unnamed: {sql}"
+        );
+    }
+    Ok(())
+}
+
+/// A join input's pass-through projection is unparsed as its scan only under a
+/// select list that names its columns. Under `SELECT *` the projection is what
+/// drops and orders that input's columns, so unwrapping it would return the
+/// columns it pruned.
+#[test]
+fn test_unparse_join_input_projection_is_kept_under_a_wildcard() -> Result<()> {
+    let a = table_scan(
+        Some("a"),
+        &Schema::new(vec![Field::new("id", DataType::Int32, false)]),
+        None,
+    )?
+    .build()?;
+    let b = table_scan(
+        Some("b"),
+        &Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("y", DataType::Int32, false),
+            Field::new("z", DataType::Int32, false),
+        ]),
+        None,
+    )?
+    .project(vec![col("b.y"), col("b.x")])?
+    .build()?;
+    let plan = LogicalPlanBuilder::from(a)
+        .cross_join(b)?
+        .alias("q")?
+        .build()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert!(sql.contains("(SELECT b.y, b.x FROM b)"), "{sql}");
     Ok(())
 }

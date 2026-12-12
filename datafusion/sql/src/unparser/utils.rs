@@ -479,15 +479,56 @@ fn with_named_input(
     Ok(name_scope_projection_outputs(input)?.map(|named| rebuild(Arc::new(named))))
 }
 
-/// The projection with each unnamed output aliased to the name its schema reports.
+/// The projection with each unnamed output aliased to the name its schema reports,
+/// and each window column it passes through aliased to its own name.
+///
+/// A window column is a bare reference in the plan, but its `SELECT` list emits the
+/// window call itself, which the engine names by its own rules (`row_number` in
+/// `PostgreSQL`), not by the plan's name for the column, which is the one the
+/// enclosing scope refers to it by.
 fn name_projection_outputs(projection: &Projection) -> Result<Option<LogicalPlan>> {
-    let Some(named) =
-        name_unnamed_outputs(&projection.expr, &projection.schema, |_| false)
-    else {
+    let named = name_unnamed_outputs(&projection.expr, &projection.schema, |_| false);
+    let window_columns = window_columns_within_select(projection);
+    let mut renamed_windows = false;
+    let expr = named
+        .unwrap_or_else(|| projection.expr.clone())
+        .into_iter()
+        .map(|expr| match expr {
+            Expr::Column(column)
+                if column.relation.is_none()
+                    && window_columns.contains(column.name.as_str()) =>
+            {
+                renamed_windows = true;
+                let name = column.name.clone();
+                Expr::Column(column).alias(name)
+            }
+            expr => expr,
+        })
+        .collect::<Vec<_>>();
+    if !renamed_windows && expr == projection.expr {
         return Ok(None);
-    };
-    Projection::try_new(named, Arc::clone(&projection.input))
+    }
+    Projection::try_new(expr, Arc::clone(&projection.input))
         .map(|projection| Some(LogicalPlan::Projection(projection)))
+}
+
+/// The names of the columns the window nodes of `projection`'s own `SELECT` compute.
+fn window_columns_within_select(projection: &Projection) -> HashSet<String> {
+    let plan = LogicalPlan::Projection(projection.clone());
+    find_window_nodes_within_select(&plan, None, true)
+        .into_iter()
+        .flatten()
+        .flat_map(|window| {
+            let inputs = window.input.schema().fields().len();
+            window
+                .schema
+                .fields()
+                .iter()
+                .skip(inputs)
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The `select_expr` of a `DISTINCT ON` with each unnamed output aliased, or `None`
