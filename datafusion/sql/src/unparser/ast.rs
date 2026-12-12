@@ -114,6 +114,14 @@ impl QueryBuilder {
         self.offset = value;
         self
     }
+    /// Whether this query already has an `ORDER BY`.
+    pub fn has_order_by(&self) -> bool {
+        self.order_by_kind.is_some()
+    }
+    /// Whether this query already has a `LIMIT`, `OFFSET` or `FETCH`.
+    pub fn has_row_limit(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some() || self.fetch.is_some()
+    }
     pub fn fetch(&mut self, value: Option<ast::Fetch>) -> &mut Self {
         self.fetch = value;
         self
@@ -606,6 +614,20 @@ impl SelectBuilder {
     pub fn already_projected(&self) -> bool {
         self.projection.is_some()
     }
+
+    /// Whether the projection holds a wildcard, so the relations it reads,
+    /// rather than the list itself, decide which columns the query returns.
+    pub fn projects_a_wildcard(&self) -> bool {
+        self.projection.as_ref().is_some_and(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    item,
+                    ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..)
+                )
+            })
+        })
+    }
+
     pub fn into(&mut self, value: Option<ast::SelectInto>) -> &mut Self {
         self.into = value;
         self
