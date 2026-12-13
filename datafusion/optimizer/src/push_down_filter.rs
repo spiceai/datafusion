@@ -33,14 +33,14 @@ use datafusion_common::{
     Column, DFSchema, Result, assert_eq_or_internal_err, internal_err, plan_err,
     qualified_name,
 };
-use datafusion_expr::expr::{Exists, InSubquery, SetComparison, WindowFunction};
+use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan};
 use datafusion_expr::utils::{
     conjunction, expr_to_columns, split_conjunction, split_conjunction_owned,
 };
 use datafusion_expr::{
-    BinaryExpr, Distinct, Expr, Filter, Operator, Projection, Subquery,
+    BinaryExpr, Distinct, Expr, Filter, Operator, Projection,
     TableProviderFilterPushDown, and, or,
 };
 
@@ -215,8 +215,7 @@ impl<'a> ColumnChecker<'a> {
         if self.left_columns.is_none() {
             self.left_columns = Some(schema_columns(self.left_schema));
         }
-        !contains_correlated_subquery(predicate)
-            && has_all_column_refs(predicate, self.left_columns.as_ref().unwrap())
+        has_all_column_refs(predicate, self.left_columns.as_ref().unwrap())
     }
 
     /// Return true if the expression references only columns from the right side of the join
@@ -224,58 +223,8 @@ impl<'a> ColumnChecker<'a> {
         if self.right_columns.is_none() {
             self.right_columns = Some(schema_columns(self.right_schema));
         }
-        !contains_correlated_subquery(predicate)
-            && has_all_column_refs(predicate, self.right_columns.as_ref().unwrap())
+        has_all_column_refs(predicate, self.right_columns.as_ref().unwrap())
     }
-}
-
-/// Whether `expr` contains a subquery that refers to a column outside it.
-///
-/// Such a predicate is never moved. The columns it depends on are the
-/// `OuterReferenceColumn`s inside the subquery's plan, at any depth of nested
-/// subqueries, and neither `Expr::column_refs` nor `Subquery::outer_ref_columns`
-/// (which lists only the subquery's own level) reports all of them. A check that
-/// relies on either one can move the predicate below a node that defines or
-/// renames the column it correlates on (a join input, `SubqueryAlias`,
-/// `Projection`, `Aggregate`, `Union`, `Unnest`), where the reference no longer
-/// resolves, or below a `Window`, which changes the window's result.
-///
-/// A subquery whose outer references all bind inside it (a nested subquery
-/// correlated only on its enclosing subquery) is treated as correlated too, so
-/// it is not pushed either. Correlated subqueries are normally rewritten into
-/// joins before this rule runs, so the predicates kept in place are those that
-/// were not.
-fn contains_correlated_subquery(expr: &Expr) -> bool {
-    expr.exists(|e| {
-        Ok(match e {
-            Expr::Exists(Exists { subquery, .. })
-            | Expr::InSubquery(InSubquery { subquery, .. })
-            | Expr::SetComparison(SetComparison { subquery, .. })
-            | Expr::ScalarSubquery(subquery) => is_correlated(subquery),
-            _ => false,
-        })
-    })
-    .expect("traversal is infallible")
-}
-
-fn is_correlated(subquery: &Subquery) -> bool {
-    if !subquery.outer_ref_columns.is_empty() {
-        return true;
-    }
-    let mut correlated = false;
-    subquery
-        .subquery
-        .apply_with_subqueries(|node| {
-            node.apply_expressions(|expr| {
-                if expr.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..))))? {
-                    correlated = true;
-                    return Ok(TreeNodeRecursion::Stop);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })
-        .expect("traversal is infallible");
-    correlated
 }
 
 /// Determine whether the predicate can evaluate as the join conditions
@@ -439,9 +388,7 @@ fn extract_or_clause(
             }
         }
         _ => {
-            if !contains_correlated_subquery(expr)
-                && has_all_column_refs(expr, schema_columns)
-            {
+            if has_all_column_refs(expr, schema_columns) {
                 predicate = Some(expr.clone());
             }
         }
@@ -899,26 +846,6 @@ impl OptimizerRule for PushDownFilter {
         // the filter, not after.
         if filter.input.fetch()?.is_some() || filter.input.skip()?.is_some() {
             return Ok(Transformed::no(LogicalPlan::Filter(filter)));
-        }
-
-        // A conjunct with a correlated subquery stays directly above this input
-        // (see `contains_correlated_subquery`); only the others are pushed.
-        let (pinned, movable): (Vec<Expr>, Vec<Expr>) =
-            split_conjunction_owned(filter.predicate.clone())
-                .into_iter()
-                .partition(contains_correlated_subquery);
-        if let Some(pinned) = conjunction(pinned) {
-            let Some(movable) = conjunction(movable) else {
-                return Ok(Transformed::no(LogicalPlan::Filter(filter)));
-            };
-            let pushed = self.rewrite(
-                LogicalPlan::Filter(Filter::try_new(movable, filter.input)?),
-                config,
-            )?;
-            return Ok(Transformed::yes(LogicalPlan::Filter(Filter::try_new(
-                pinned,
-                Arc::new(pushed.data),
-            )?)));
         }
 
         match Arc::unwrap_or_clone(filter.input) {
@@ -3618,297 +3545,6 @@ mod tests {
                 TableScan: sq
         "
         )
-    }
-
-    /// `SELECT 1 FROM sq WHERE sq.a = outer_ref(<correlated_on>)`
-    fn correlated_subplan(correlated_on: &str) -> Result<Arc<LogicalPlan>> {
-        Ok(Arc::new(
-            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
-                .filter(col("sq.a").eq(datafusion_expr::out_ref_col(
-                    DataType::UInt32,
-                    correlated_on,
-                )))?
-                .project(vec![lit(1i64)])?
-                .build()?,
-        ))
-    }
-
-    fn correlated_exists(correlated_on: &str) -> Result<Expr> {
-        Ok(datafusion_expr::exists(correlated_subplan(correlated_on)?))
-    }
-
-    fn l_join_r(right: LogicalPlan, right_key: &str) -> Result<LogicalPlanBuilder> {
-        LogicalPlanBuilder::from(test_table_scan_with_name("l")?).join(
-            right,
-            JoinType::Inner,
-            (vec!["l.a"], vec![right_key]),
-            None,
-        )
-    }
-
-    /// Whether any expression in `plan` (not descending into subquery plans)
-    /// contains an `EXISTS`.
-    fn subtree_has_exists(plan: &LogicalPlan) -> bool {
-        plan.exists(|node| {
-            Ok(node
-                .expressions()
-                .iter()
-                .any(|expr| expr.exists(|e| Ok(matches!(e, Expr::Exists(_)))).unwrap()))
-        })
-        .unwrap()
-    }
-
-    /// An `EXISTS` correlated on the right input reads no `Expr::Column`. It must
-    /// stay above the join, not land on the left input where `r.a` does not
-    /// resolve; the other conjunct is still pushed.
-    #[test]
-    fn correlated_exists_stays_above_join_and_other_conjuncts_are_pushed() -> Result<()> {
-        let plan = l_join_r(test_table_scan_with_name("r")?, "r.a")?
-            .filter(and(col("l.b").gt(lit(1u32)), correlated_exists("r.a")?))?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: EXISTS (<subquery>)
-          Subquery:
-            Projection: Int64(1)
-              TableScan: sq, full_filters=[sq.a = outer_ref(r.a)]
-          Inner Join: l.a = r.a
-            TableScan: l, full_filters=[l.b > UInt32(1)]
-            TableScan: r
-        "
-        )
-    }
-
-    /// `l.b IN (<subquery correlated on r.a>)` reads `l.b` only, so the join
-    /// check alone would put it on the left input.
-    #[test]
-    fn correlated_in_subquery_stays_above_join() -> Result<()> {
-        let subplan = Arc::new(
-            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
-                .filter(
-                    col("sq.a").eq(datafusion_expr::out_ref_col(DataType::UInt32, "r.a")),
-                )?
-                .project(vec![col("sq.b")])?
-                .build()?,
-        );
-        let plan = l_join_r(test_table_scan_with_name("r")?, "r.a")?
-            .filter(in_subquery(col("l.b"), subplan))?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: l.b IN (<subquery>)
-          Subquery:
-            Projection: sq.b
-              TableScan: sq, full_filters=[sq.a = outer_ref(r.a)]
-          Inner Join: l.a = r.a
-            TableScan: l
-            TableScan: r
-        "
-        )
-    }
-
-    /// The correlation names the alias `r2`; below `SubqueryAlias: r2` it would
-    /// not resolve.
-    #[test]
-    fn correlated_exists_on_an_aliased_input_stays_above_join() -> Result<()> {
-        let right = LogicalPlanBuilder::from(test_table_scan_with_name("r")?)
-            .alias("r2")?
-            .build()?;
-        let plan = l_join_r(right, "r2.a")?
-            .filter(correlated_exists("r2.a")?)?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: EXISTS (<subquery>)
-          Subquery:
-            Projection: Int64(1)
-              TableScan: sq, full_filters=[sq.a = outer_ref(r2.a)]
-          Inner Join: l.a = r2.a
-            TableScan: l
-            SubqueryAlias: r2
-              TableScan: r
-        "
-        )
-    }
-
-    /// Only the nested subquery refers to `r.a`, so the outer subquery's
-    /// `outer_ref_columns` is empty.
-    #[test]
-    fn nested_correlated_exists_stays_above_join() -> Result<()> {
-        let outer = Arc::new(
-            LogicalPlanBuilder::from(test_table_scan_with_name("s1")?)
-                .filter(correlated_exists("r.a")?)?
-                .project(vec![lit(1i64)])?
-                .build()?,
-        );
-        let plan = l_join_r(test_table_scan_with_name("r")?, "r.a")?
-            .filter(datafusion_expr::exists(outer))?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: EXISTS (<subquery>)
-          Subquery:
-            Projection: Int64(1)
-              Filter: EXISTS (<subquery>)
-                Subquery:
-                  Projection: Int64(1)
-                    TableScan: sq, full_filters=[sq.a = outer_ref(r.a)]
-                TableScan: s1
-          Inner Join: l.a = r.a
-            TableScan: l
-            TableScan: r
-        "
-        )
-    }
-
-    /// `s` is an aggregate output; below the `Aggregate` it does not exist.
-    #[test]
-    fn correlated_exists_on_an_aggregate_output_stays_above_aggregate() -> Result<()> {
-        let plan = LogicalPlanBuilder::from(test_table_scan()?)
-            .aggregate(vec![col("a")], vec![sum(col("b")).alias("s")])?
-            .filter(correlated_exists("s")?)?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: EXISTS (<subquery>)
-          Subquery:
-            Projection: Int64(1)
-              TableScan: sq, full_filters=[sq.a = outer_ref(s)]
-          Aggregate: groupBy=[[test.a]], aggr=[[sum(test.b) AS s]]
-            TableScan: test
-        "
-        )
-    }
-
-    /// `test.c` is not a partition key: filtering before the window would change
-    /// the rank of the rows that remain.
-    #[test]
-    fn correlated_exists_stays_above_window() -> Result<()> {
-        let window = Expr::from(WindowFunction::new(
-            WindowFunctionDefinition::WindowUDF(
-                datafusion_functions_window::rank::rank_udwf(),
-            ),
-            vec![],
-        ))
-        .partition_by(vec![col("a")])
-        .order_by(vec![col("c").sort(true, true)])
-        .build()
-        .unwrap();
-        let plan = LogicalPlanBuilder::from(test_table_scan()?)
-            .window(vec![window])?
-            .filter(correlated_exists("test.c")?)?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: EXISTS (<subquery>)
-          Subquery:
-            Projection: Int64(1)
-              TableScan: sq, full_filters=[sq.a = outer_ref(test.c)]
-          WindowAggr: windowExpr=[[rank() PARTITION BY [test.a] ORDER BY [test.c ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            TableScan: test
-        "
-        )
-    }
-
-    /// `x` is a projection output; below the `Projection` it is named `test.a`.
-    #[test]
-    fn correlated_exists_on_a_renamed_column_stays_above_projection() -> Result<()> {
-        let plan = LogicalPlanBuilder::from(test_table_scan()?)
-            .project(vec![col("a").alias("x")])?
-            .filter(correlated_exists("x")?)?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: EXISTS (<subquery>)
-          Subquery:
-            Projection: Int64(1)
-              TableScan: sq, full_filters=[sq.a = outer_ref(x)]
-          Projection: test.a AS x
-            TableScan: test
-        "
-        )
-    }
-
-    /// An uncorrelated subquery predicate is still pushed to the input whose
-    /// columns it reads.
-    #[test]
-    fn uncorrelated_in_subquery_is_still_pushed_into_the_join_input() -> Result<()> {
-        let subplan = Arc::new(
-            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
-                .project(vec![col("sq.b")])?
-                .build()?,
-        );
-        let plan = l_join_r(test_table_scan_with_name("r")?, "r.a")?
-            .filter(in_subquery(col("l.b"), subplan))?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Inner Join: l.a = r.a
-          TableScan: l, full_filters=[l.b IN (<subquery>)]
-            Subquery:
-              Projection: sq.b
-                TableScan: sq
-          TableScan: r
-        "
-        )
-    }
-
-    /// A correlated `EXISTS` in an `OR` must not be extracted into an input:
-    /// `EXISTS (… outer_ref(l.a)) OR r.b = 1` would otherwise put
-    /// `EXISTS (…) OR r.b = 1` on the right input, where `l.a` does not resolve.
-    #[test]
-    fn correlated_exists_in_or_is_not_extracted_into_a_join_input() -> Result<()> {
-        let plan = l_join_r(test_table_scan_with_name("r")?, "r.a")?
-            .filter(correlated_exists("l.a")?.or(col("r.b").eq(lit(1u32))))?
-            .build()?;
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: EXISTS (<subquery>) OR r.b = UInt32(1)
-          Subquery:
-            Projection: Int64(1)
-              TableScan: sq, full_filters=[sq.a = outer_ref(l.a)]
-          Inner Join: l.a = r.a
-            TableScan: l
-            TableScan: r
-        "
-        )
-    }
-
-    /// A correlated `EXISTS` in the join's `ON` clause stays in the join filter.
-    #[test]
-    fn correlated_exists_in_join_on_stays_in_the_join() -> Result<()> {
-        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("l")?)
-            .join_on(
-                test_table_scan_with_name("r")?,
-                JoinType::Inner,
-                vec![col("l.a").eq(col("r.a")), correlated_exists("r.a")?],
-            )?
-            .build()?;
-        let optimized = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())])
-            .optimize(plan, &OptimizerContext::new().with_max_passes(1), observe)?;
-        let LogicalPlan::Join(join) = &optimized else {
-            panic!("expected the join at the root:\n{optimized}");
-        };
-        assert!(
-            join.filter
-                .as_ref()
-                .is_some_and(|f| f.exists(|e| Ok(matches!(e, Expr::Exists(_)))).unwrap()),
-            "the EXISTS must stay in the join filter:\n{optimized}"
-        );
-        assert!(
-            !subtree_has_exists(&join.left) && !subtree_has_exists(&join.right),
-            "the EXISTS must not be pushed into an input:\n{optimized}"
-        );
-        Ok(())
     }
 
     #[test]
