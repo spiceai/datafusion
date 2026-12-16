@@ -75,8 +75,13 @@ impl QueryBuilder {
     pub fn take_body(&mut self) -> Option<Box<ast::SetExpr>> {
         self.body.take()
     }
+    /// Sets the `ORDER BY`. An empty key list is no `ORDER BY`: SQL has no
+    /// clause with zero keys.
     pub fn order_by(&mut self, value: OrderByKind) -> &mut Self {
-        self.order_by_kind = Some(value);
+        self.order_by_kind = match value {
+            OrderByKind::Expressions(keys) if keys.is_empty() => None,
+            value => Some(value),
+        };
         self
     }
     pub fn get_order_by(&self) -> Option<OrderByKind> {
@@ -657,6 +662,26 @@ impl SelectBuilder {
     }
     pub fn has_selection(&self) -> bool {
         self.selection.is_some()
+    }
+    /// Whether this `SELECT` carries none of the clauses a row bound is applied
+    /// after: `DISTINCT`, `TOP`, `WHERE`, `GROUP BY`, `SORT BY`, `HAVING` and
+    /// `QUALIFY`. Only then does a `LIMIT` set on its query bound the rows the
+    /// plan's limit bounds.
+    pub fn holds_no_clause_before_limit(&self) -> bool {
+        self.distinct.is_none()
+            && self.top.is_none()
+            && self.selection.is_none()
+            // An empty list is how a fresh builder starts.
+            && match &self.group_by {
+                None => true,
+                Some(ast::GroupByExpr::Expressions(exprs, modifiers)) => {
+                    exprs.is_empty() && modifiers.is_empty()
+                }
+                Some(_) => false,
+            }
+            && self.sort_by.is_empty()
+            && self.having.is_none()
+            && self.qualify.is_none()
     }
     pub fn lateral_views(&mut self, value: Vec<ast::LateralView>) -> &mut Self {
         self.lateral_views = value;
