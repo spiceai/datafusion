@@ -651,3 +651,55 @@ GROUP BY region;
 NULL 2
 east 4
 west 4
+
+# A cast that packs values into a dictionary fails on a batch with more distinct
+# values than its keys index. A COUNT over the cast must fail too, rather than be
+# answered from the input's statistics without running the cast.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE dictionary_key_overflow AS
+SELECT arrow_cast(CONCAT('v', CAST(value AS VARCHAR)), 'Utf8') AS s
+FROM generate_series(0, 128);
+
+query II
+SELECT COUNT(*), COUNT(DISTINCT s) FROM dictionary_key_overflow;
+----
+129 129
+
+# `Int8` keys index 128 values
+query error Dictionary key bigger than the key type
+SELECT arrow_cast(s, 'Dictionary(Int8, Utf8)') FROM dictionary_key_overflow;
+
+query error Dictionary key bigger than the key type
+SELECT COUNT(d) FROM (SELECT arrow_cast(s, 'Dictionary(Int8, Utf8)') AS d FROM dictionary_key_overflow);
+
+query error Dictionary key bigger than the key type
+SELECT COUNT(u) FROM (
+  SELECT arrow_cast(arrow_cast(s, 'Dictionary(Int8, Utf8)'), 'Utf8') AS u FROM dictionary_key_overflow
+);
+
+# `UInt8` keys index 256 values, more than the table's 129 rows: the count is
+# exact, and the optimizer answers it from the statistics
+query I
+SELECT COUNT(d) FROM (SELECT arrow_cast(s, 'Dictionary(UInt8, Utf8)') AS d FROM dictionary_key_overflow);
+----
+129
+
+query TT
+EXPLAIN SELECT COUNT(d) FROM (SELECT arrow_cast(s, 'Dictionary(UInt8, Utf8)') AS d FROM dictionary_key_overflow);
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[count(d)]]
+02)--Projection: CAST(dictionary_key_overflow.s AS Dictionary(UInt8, Utf8)) AS d
+03)----TableScan: dictionary_key_overflow projection=[s]
+physical_plan
+01)ProjectionExec: expr=[129 as count(d)]
+02)--PlaceholderRowExec
+
+statement ok
+DROP TABLE dictionary_key_overflow;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;

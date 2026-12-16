@@ -209,7 +209,7 @@ impl TDigest {
     // public for testing in other modules
     pub fn merge_unsorted_f64(&self, unsorted_values: Vec<f64>) -> TDigest {
         let mut values = unsorted_values;
-        values.sort_by(|a, b| a.total_cmp(b));
+        sort_total_order(&mut values);
         self.merge_sorted_f64(&values)
     }
 
@@ -703,9 +703,300 @@ fn is_sorted(values: &[f64]) -> bool {
     values.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le())
 }
 
+/// A floating point type that [`sort_total_order`] sorts: `f64`, `f32` or
+/// `f16`. Sealed, as the sort relies on the key and the comparison agreeing.
+pub trait TotalOrderFloat: sealed::Sealed + Copy {
+    /// Returns an integer whose unsigned order is this value's IEEE 754
+    /// totalOrder among values of its type, the order of `total_cmp`.
+    fn total_order_key(self) -> u64;
+
+    /// Compares two values in IEEE 754 totalOrder.
+    fn total_order_cmp(&self, other: &Self) -> Ordering;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for f64 {}
+    impl Sealed for f32 {}
+    impl Sealed for half::f16 {}
+}
+
+// totalOrder orders the bits as sign and magnitude, so a key flips every bit of
+// a negative value, putting larger magnitudes first, and only the sign bit of a
+// positive value, putting it after every negative one.
+impl TotalOrderFloat for f64 {
+    #[inline]
+    fn total_order_key(self) -> u64 {
+        let bits = self.to_bits();
+        let negative = ((bits as i64) >> 63) as u64;
+        bits ^ (negative | (1 << 63))
+    }
+
+    #[inline]
+    fn total_order_cmp(&self, other: &Self) -> Ordering {
+        self.total_cmp(other)
+    }
+}
+
+impl TotalOrderFloat for f32 {
+    #[inline]
+    fn total_order_key(self) -> u64 {
+        let bits = self.to_bits();
+        let negative = ((bits as i32) >> 31) as u32;
+        u64::from(bits ^ (negative | (1 << 31)))
+    }
+
+    #[inline]
+    fn total_order_cmp(&self, other: &Self) -> Ordering {
+        self.total_cmp(other)
+    }
+}
+
+impl TotalOrderFloat for half::f16 {
+    #[inline]
+    fn total_order_key(self) -> u64 {
+        let bits = self.to_bits();
+        let negative = ((bits as i16) >> 15) as u16;
+        u64::from(bits ^ (negative | (1 << 15)))
+    }
+
+    #[inline]
+    fn total_order_cmp(&self, other: &Self) -> Ordering {
+        self.total_cmp(other)
+    }
+}
+
+/// Below this many values even two radix sort passes cost more than a
+/// comparison sort (see [`radix_sort_pays`]), and keys that differ in a single
+/// byte are rare, so shorter inputs skip the look at their keys and take the
+/// comparison sort.
+const RADIX_SORT_MIN_LEN: usize = 384;
+
+/// Sorts `values` ascending in IEEE 754 totalOrder, the order of `total_cmp`:
+/// negative NaNs, negative infinity, negative numbers, `-0.0`, `+0.0`, positive
+/// numbers, positive infinity, positive NaNs, with NaNs ordered by payload.
+///
+/// Two values are equal in this order only when their bits are, so `values`
+/// ends up bit for bit as `values.sort_unstable_by(T::total_cmp)` leaves it.
+///
+/// When the values' keys ([`TotalOrderFloat::total_order_key`]) differ in few
+/// of their bytes, as those of integers stored as floats do, this is a least
+/// significant digit radix sort over just those bytes, which takes a few linear
+/// passes instead of `log2(len)` levels of comparisons. Values already in
+/// order, or in reverse order, take one pass. Otherwise, as for short inputs
+/// and inputs of few distinct values, it is a comparison sort.
+pub fn sort_total_order<T: TotalOrderFloat>(values: &mut [T]) {
+    let len = values.len();
+    if len < RADIX_SORT_MIN_LEN || u32::try_from(len).is_err() {
+        values.sort_unstable_by(T::total_order_cmp);
+        return;
+    }
+    match sort_plan(values) {
+        SortPlan::InOrder => {}
+        // Equal values have the same bits, so reversing a descending sequence
+        // leaves what sorting it would.
+        SortPlan::Reversed => values.reverse(),
+        SortPlan::Radix(varying) => radix_sort(values, varying),
+        SortPlan::Compare => values.sort_unstable_by(T::total_order_cmp),
+    }
+}
+
+/// How [`sort_total_order`] sorts values, from one look at their keys.
+#[derive(Debug, PartialEq, Eq)]
+enum SortPlan {
+    /// They are already in ascending order.
+    InOrder,
+    /// They are in descending order.
+    Reversed,
+    /// A radix sort over the key bytes with a bit in this mask.
+    Radix(u64),
+    /// A comparison sort.
+    Compare,
+}
+
+/// Chooses how to sort `values`, which number at least
+/// [`RADIX_SORT_MIN_LEN`], from the bytes in which their keys differ, whether
+/// they are already in order, and whether they hold few distinct values.
+///
+/// Looks at 64 values at a time. Once the values are out of order it checks
+/// for few distinct values, once, and settles on the comparison sort as soon as
+/// they differ in so many bytes that a radix sort cannot pay, so values that
+/// differ in every byte, as fractions do, cost little more than their
+/// comparison sort.
+fn sort_plan<T: TotalOrderFloat>(values: &[T]) -> SortPlan {
+    let fold_keys = |(all, any): (u64, u64), values: &[T]| {
+        values.iter().fold((all, any), |(all, any), value| {
+            let key = value.total_order_key();
+            (all & key, any | key)
+        })
+    };
+    let (mut all, mut any) = (u64::MAX, 0);
+    let (mut ascending, mut descending) = (true, true);
+    let mut previous = values[0].total_order_key();
+    for (i, chunk) in values.chunks(64).enumerate() {
+        if ascending || descending {
+            for value in chunk {
+                let key = value.total_order_key();
+                ascending &= previous <= key;
+                descending &= previous >= key;
+                previous = key;
+            }
+            if ascending || descending {
+                // Values in order need no varying bytes.
+                continue;
+            }
+            // Out of order here: take in every key so far, and check once for
+            // few distinct values.
+            (all, any) = fold_keys((all, any), &values[..i * 64 + chunk.len()]);
+            if !radix_sort_pays(values.len(), radix_sort_passes(all ^ any))
+                || few_distinct_keys(values)
+            {
+                return SortPlan::Compare;
+            }
+        } else {
+            (all, any) = fold_keys((all, any), chunk);
+            if !radix_sort_pays(values.len(), radix_sort_passes(all ^ any)) {
+                return SortPlan::Compare;
+            }
+        }
+    }
+    if ascending {
+        SortPlan::InOrder
+    } else if descending {
+        SortPlan::Reversed
+    } else {
+        SortPlan::Radix(all ^ any)
+    }
+}
+
+/// Whether `values` look to hold few distinct values: at most 12 among 16
+/// spread across them, as about 25 or fewer distinct values give. A comparison
+/// sort sets aside the values equal to a pivot, so it takes about as many
+/// levels as the logarithm of their number, and beats the radix sort there.
+fn few_distinct_keys<T: TotalOrderFloat>(values: &[T]) -> bool {
+    const SAMPLE: usize = 16;
+    let step = values.len() / SAMPLE;
+    let mut sample: [u64; SAMPLE] =
+        std::array::from_fn(|i| values[i * step].total_order_key());
+    sample.sort_unstable();
+    let distinct = 1 + sample.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    distinct <= 12
+}
+
+/// The shifts of the key bytes that [`radix_sort`] takes a pass over: those
+/// with a bit in `varying`. A byte that is the same in every key would leave
+/// the order as it is.
+fn radix_sort_shifts(varying: u64) -> impl Iterator<Item = u32> + Clone {
+    (0..u64::BITS)
+        .step_by(8)
+        .filter(move |shift| (varying >> shift) as u8 != 0)
+}
+
+fn radix_sort_passes(varying: u64) -> usize {
+    radix_sort_shifts(varying).count()
+}
+
+/// Whether `passes` radix sort passes over `len` values are expected to take
+/// less time than comparison sorting them. On the aarch64 machine this was
+/// measured on, a pass costs about as much per value as 1.75 levels of a
+/// comparison sort, plus about as much as 450 values for its histograms.
+///
+/// More than [`RADIX_SORT_MAX_PASSES`] never pay: past them the gain measured
+/// was small enough that a machine with smaller caches could lose it.
+fn radix_sort_pays(len: usize, passes: usize) -> bool {
+    // In `u64`, which no `len` below `u32::MAX` overflows, even where `usize`
+    // has 32 bits.
+    let (len, passes) = (len as u64, passes as u64);
+    passes <= RADIX_SORT_MAX_PASSES
+        && passes * (len + 448) * 7 < len * u64::from(len.ilog2()) * 4
+}
+
+/// The most passes [`radix_sort_pays`] takes: enough for integers below 2^20,
+/// whose keys differ in at most four bytes.
+const RADIX_SORT_MAX_PASSES: u64 = 4;
+
+/// Least significant digit radix sort of `values` by their keys, over the key
+/// bytes with a bit in `varying`, which must hold every bit in which two of the
+/// keys differ. `values` must number at most `u32::MAX`.
+fn radix_sort<T: TotalOrderFloat>(values: &mut [T], varying: u64) {
+    if radix_sort_passes(varying) == 0 {
+        // Every value has the same bits.
+        return;
+    }
+    let mut scratch = values.to_vec();
+    let mut sorted_in_scratch = false;
+    for shift in radix_sort_shifts(varying) {
+        if sorted_in_scratch {
+            radix_sort_pass(&scratch, values, shift);
+        } else {
+            radix_sort_pass(values, &mut scratch, shift);
+        }
+        sorted_in_scratch = !sorted_in_scratch;
+    }
+    if sorted_in_scratch {
+        values.copy_from_slice(&scratch);
+    }
+}
+
+/// Stably moves `src` into `dst` in order of the byte of each value's key at
+/// `shift`.
+///
+/// Walks the four quarters of `src` side by side, each with its own counts and
+/// next positions. With one position per byte value, values that share a byte,
+/// as similar numbers share their exponent's, would each wait for the previous
+/// one's increment of the same position.
+fn radix_sort_pass<T: TotalOrderFloat>(src: &[T], dst: &mut [T], shift: u32) {
+    let byte = |value: &T| (value.total_order_key() >> shift) as u8 as usize;
+    let quarter = src.len() / 4;
+    let (q0, rest) = src.split_at(quarter);
+    let (q1, rest) = rest.split_at(quarter);
+    let (q2, rest) = rest.split_at(quarter);
+    // The last quarter also takes the remainder of the division.
+    let (q3, remainder) = rest.split_at(quarter);
+
+    let mut counts = [[0_u32; 256]; 4];
+    for (((v0, v1), v2), v3) in q0.iter().zip(q1).zip(q2).zip(q3) {
+        counts[0][byte(v0)] += 1;
+        counts[1][byte(v1)] += 1;
+        counts[2][byte(v2)] += 1;
+        counts[3][byte(v3)] += 1;
+    }
+    for value in remainder {
+        counts[3][byte(value)] += 1;
+    }
+
+    // Among the values with the same byte, the first quarter's go first, then
+    // the second's, and so on, so they keep their order.
+    let mut next = [[0_usize; 256]; 4];
+    let mut position = 0;
+    for b in 0..256 {
+        for q in 0..4 {
+            next[q][b] = position;
+            position += counts[q][b] as usize;
+        }
+    }
+
+    let mut place = |next: &mut [usize; 256], value: &T| {
+        let position = &mut next[byte(value)];
+        dst[*position] = *value;
+        *position += 1;
+    };
+    for (((v0, v1), v2), v3) in q0.iter().zip(q1).zip(q2).zip(q3) {
+        place(&mut next[0], v0);
+        place(&mut next[1], v1);
+        place(&mut next[2], v2);
+        place(&mut next[3], v3);
+    }
+    for value in remainder {
+        place(&mut next[3], value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
 
     // A macro to assert the specified `quantile` estimated by `t` is within the
     // allowable relative error bound.
@@ -987,5 +1278,339 @@ mod tests {
                 "weight {bad_weight}: unexpected error message: {msg}"
             );
         }
+    }
+
+    /// A float type for the `sort_total_order` tests, read from and written to
+    /// its bits.
+    trait TestFloat: TotalOrderFloat + std::fmt::Debug {
+        /// How many bytes the type's bits take.
+        const BYTES: u32;
+        fn from_bits(bits: u64) -> Self;
+        fn bits(self) -> u64;
+        fn from_integer(value: i64) -> Self;
+        /// Bit patterns whose totalOrder is easy to get wrong: NaNs of both
+        /// signs, quiet and signaling, with payloads; both infinities and
+        /// zeros; subnormals; the extremes.
+        fn edge_bits() -> Vec<u64>;
+    }
+
+    impl TestFloat for f64 {
+        const BYTES: u32 = 8;
+        fn from_bits(bits: u64) -> Self {
+            f64::from_bits(bits)
+        }
+        fn bits(self) -> u64 {
+            self.to_bits()
+        }
+        fn from_integer(value: i64) -> Self {
+            value as f64
+        }
+        fn edge_bits() -> Vec<u64> {
+            vec![
+                0x7FF8_0000_0000_0000,
+                0x7FF8_0000_0000_0001,
+                0x7FF0_0000_0000_0001,
+                0x7FF4_0000_0000_0000,
+                0x7FFF_FFFF_FFFF_FFFF,
+                0xFFF8_0000_0000_0000,
+                0xFFF8_0000_0000_0001,
+                0xFFF0_0000_0000_0001,
+                0xFFFF_FFFF_FFFF_FFFF,
+                0x7FF0_0000_0000_0000,
+                0xFFF0_0000_0000_0000,
+                0x0000_0000_0000_0000,
+                0x8000_0000_0000_0000,
+                0x0000_0000_0000_0001,
+                0x8000_0000_0000_0001,
+                0x000F_FFFF_FFFF_FFFF,
+                0x800F_FFFF_FFFF_FFFF,
+                0x0010_0000_0000_0000,
+                0x7FEF_FFFF_FFFF_FFFF,
+                0xFFEF_FFFF_FFFF_FFFF,
+                1.0_f64.to_bits(),
+                (-1.0_f64).to_bits(),
+                (9_007_199_254_740_993_i64 as f64).to_bits(),
+                (i64::MIN as f64).to_bits(),
+                (i64::MAX as f64).to_bits(),
+            ]
+        }
+    }
+
+    impl TestFloat for f32 {
+        const BYTES: u32 = 4;
+        fn from_bits(bits: u64) -> Self {
+            f32::from_bits(bits as u32)
+        }
+        fn bits(self) -> u64 {
+            u64::from(self.to_bits())
+        }
+        fn from_integer(value: i64) -> Self {
+            value as f32
+        }
+        fn edge_bits() -> Vec<u64> {
+            vec![
+                0x7FC0_0000,
+                0x7FC0_0001,
+                0x7F80_0001,
+                0x7FA0_0000,
+                0x7FFF_FFFF,
+                0xFFC0_0000,
+                0xFFC0_0001,
+                0xFF80_0001,
+                0xFFFF_FFFF,
+                0x7F80_0000,
+                0xFF80_0000,
+                0x0000_0000,
+                0x8000_0000,
+                0x0000_0001,
+                0x8000_0001,
+                0x007F_FFFF,
+                0x807F_FFFF,
+                0x0080_0000,
+                0x7F7F_FFFF,
+                0xFF7F_FFFF,
+                u64::from(1.0_f32.to_bits()),
+                u64::from((-1.0_f32).to_bits()),
+            ]
+        }
+    }
+
+    impl TestFloat for half::f16 {
+        const BYTES: u32 = 2;
+        fn from_bits(bits: u64) -> Self {
+            half::f16::from_bits(bits as u16)
+        }
+        fn bits(self) -> u64 {
+            u64::from(self.to_bits())
+        }
+        fn from_integer(value: i64) -> Self {
+            half::f16::from_f64(value as f64)
+        }
+        fn edge_bits() -> Vec<u64> {
+            vec![
+                0x7E00, 0x7E01, 0x7C01, 0x7D00, 0x7FFF, 0xFE00, 0xFE01, 0xFC01, 0xFFFF,
+                0x7C00, 0xFC00, 0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x83FF, 0x0400,
+                0x7BFF, 0xFBFF, 0x3C00, 0xBC00,
+            ]
+        }
+    }
+
+    /// Inputs for `sort_total_order` of `len` values of one shape, `kind`.
+    fn sort_input<T: TestFloat>(kind: usize, len: usize, rng: &mut StdRng) -> Vec<T> {
+        let width_mask = u64::MAX >> (64 - 8 * T::BYTES);
+        let edges = T::edge_bits();
+        let byte = rng.random_range(0..T::BYTES);
+        let other_byte = (byte + rng.random_range(1..T::BYTES)) % T::BYTES;
+        let base = rng.random::<u64>() & width_mask;
+        let ints = |rng: &mut StdRng, range: std::ops::Range<i64>| {
+            T::from_integer(rng.random_range(range))
+        };
+        let mut values: Vec<T> = (0..len)
+            .map(|_| match kind {
+                // Any bits.
+                0 => T::from_bits(rng.random::<u64>() & width_mask),
+                // Edge cases, each many times.
+                1 => T::from_bits(edges[rng.random_range(0..edges.len())]),
+                // Durations: integers whose keys differ in two or three bytes.
+                2 => ints(rng, 0..5_000),
+                3 => ints(rng, 2..5_000),
+                4 => ints(rng, -1_000..1_000),
+                5 => ints(rng, 0..10_000_000),
+                // Durations with a few edge cases among them.
+                6 if rng.random_range(0..64) == 0 => {
+                    T::from_bits(edges[rng.random_range(0..edges.len())])
+                }
+                6 => ints(rng, 0..5_000),
+                // Keys that differ in one byte, or in two.
+                7 => T::from_bits(base ^ (rng.random::<u64>() & (0xFF << (8 * byte)))),
+                8 => T::from_bits(
+                    base ^ (rng.random::<u64>()
+                        & ((0xFF << (8 * byte)) | (0xFF << (8 * other_byte)))),
+                ),
+                // All the same.
+                9 => T::from_bits(base),
+                // Few distinct values.
+                10 => ints(rng, 0..4),
+                _ => unreachable!(),
+            })
+            .collect();
+        match rng.random_range(0..5) {
+            0 => values.sort_unstable_by(T::total_order_cmp),
+            1 => values.sort_unstable_by(|a, b| b.total_order_cmp(a)),
+            // In order but for a few values late on, so the order breaks after
+            // keys whose bytes a radix sort still has to see.
+            2 => {
+                values.sort_unstable_by(T::total_order_cmp);
+                let len = values.len();
+                for _ in 0..3 {
+                    if len > 1 {
+                        let i = rng.random_range(len / 2..len);
+                        let j = rng.random_range(len / 2..len);
+                        values.swap(i, j);
+                    }
+                }
+            }
+            _ => {}
+        }
+        values
+    }
+
+    const SORT_INPUT_KINDS: usize = 11;
+
+    /// The lengths to sort: short ones, ones about the radix sort's thresholds,
+    /// ones about a quarter's boundary, and long ones.
+    fn sort_lengths(rng: &mut StdRng) -> Vec<usize> {
+        let mut lengths = vec![
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129, 150, 151,
+            152, 153, 160, 255, 256, 257, 258, 259, 300, 383, 384, 385, 511, 512, 513,
+            1023, 1024, 1025, 8191, 8192, 8193, 20_000,
+        ];
+        lengths.extend((0..8).map(|_| rng.random_range(0..20_000)));
+        lengths
+    }
+
+    /// Returns the bits in which the keys of `values` are not all the same.
+    fn varying_key_bits<T: TotalOrderFloat>(values: &[T]) -> u64 {
+        let (all, any) = values.iter().fold((u64::MAX, 0), |(all, any), value| {
+            let key = value.total_order_key();
+            (all & key, any | key)
+        });
+        all ^ any
+    }
+
+    /// `sort_total_order`, and its radix sort over whichever bytes vary, leave
+    /// `values` bit for bit as a comparison sort by `total_cmp` does. Returns
+    /// how `sort_total_order` sorted them, if it chose.
+    fn assert_sorts_as_total_cmp<T: TestFloat>(
+        values: &[T],
+        context: &str,
+    ) -> Option<SortPlan> {
+        let bits = |values: &[T]| values.iter().map(|v| v.bits()).collect::<Vec<_>>();
+        let mut expected = values.to_vec();
+        expected.sort_unstable_by(T::total_order_cmp);
+        let expected = bits(&expected);
+
+        let mut sorted = values.to_vec();
+        sort_total_order(&mut sorted);
+        assert_eq!(bits(&sorted), expected, "sort_total_order: {context}");
+
+        let varying = varying_key_bits(values);
+        let mut radix_sorted = values.to_vec();
+        radix_sort(&mut radix_sorted, varying);
+        assert_eq!(bits(&radix_sorted), expected, "radix_sort: {context}");
+
+        if values.len() < RADIX_SORT_MIN_LEN {
+            return None;
+        }
+        let plan = sort_plan(values);
+        let in_order = values
+            .windows(2)
+            .all(|pair| pair[0].total_order_key() <= pair[1].total_order_key());
+        let reversed = values
+            .windows(2)
+            .all(|pair| pair[0].total_order_key() >= pair[1].total_order_key());
+        let expected_plan = if in_order {
+            SortPlan::InOrder
+        } else if reversed {
+            SortPlan::Reversed
+        } else if radix_sort_pays(values.len(), radix_sort_passes(varying))
+            && !few_distinct_keys(values)
+        {
+            SortPlan::Radix(varying)
+        } else {
+            SortPlan::Compare
+        };
+        assert_eq!(plan, expected_plan, "sort_plan: {context}");
+        Some(plan)
+    }
+
+    fn check_sort_total_order<T: TestFloat>(type_name: &str) {
+        let (mut radix_sorts, mut in_order, mut reversed, mut compared) = (0, 0, 0, 0);
+        for seed in 0..4_u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for len in sort_lengths(&mut rng) {
+                for kind in 0..SORT_INPUT_KINDS {
+                    let values = sort_input::<T>(kind, len, &mut rng);
+                    let context = format!(
+                        "{type_name}, seed {seed}, length {len}, input kind {kind}"
+                    );
+                    match assert_sorts_as_total_cmp(&values, &context) {
+                        Some(SortPlan::Radix(_)) => radix_sorts += 1,
+                        Some(SortPlan::InOrder) => in_order += 1,
+                        Some(SortPlan::Reversed) => reversed += 1,
+                        Some(SortPlan::Compare) => compared += 1,
+                        None => {}
+                    }
+                }
+            }
+        }
+        // The cases took every way to sort.
+        let plans = [radix_sorts, in_order, reversed, compared];
+        assert!(
+            plans.iter().all(|&count| count > 50),
+            "{type_name}: radix, in order, reversed, compared: {plans:?}"
+        );
+    }
+
+    #[test]
+    fn sort_total_order_sorts_f64_as_total_cmp_does() {
+        check_sort_total_order::<f64>("f64");
+    }
+
+    #[test]
+    fn sort_total_order_sorts_f32_as_total_cmp_does() {
+        check_sort_total_order::<f32>("f32");
+    }
+
+    #[test]
+    fn sort_total_order_sorts_f16_as_total_cmp_does() {
+        check_sort_total_order::<half::f16>("f16");
+    }
+
+    /// The order of the edge cases themselves, spelled out.
+    #[test]
+    fn sort_total_order_orders_nans_zeros_and_infinities() {
+        let mut values = vec![
+            f64::INFINITY,
+            f64::from_bits(0x7FF8_0000_0000_0001),
+            -0.0,
+            f64::from_bits(0xFFF8_0000_0000_0000),
+            1.0,
+            f64::NEG_INFINITY,
+            0.0,
+            f64::from_bits(0x7FF0_0000_0000_0001),
+            -1.0,
+            f64::from_bits(0x8000_0000_0000_0001),
+            f64::from_bits(0x0000_0000_0000_0001),
+        ];
+        values = values.repeat(64);
+        sort_total_order(&mut values);
+        let expected = vec![
+            0xFFF8_0000_0000_0000,
+            0xFFF0_0000_0000_0000,
+            (-1.0_f64).to_bits(),
+            0x8000_0000_0000_0001,
+            0x8000_0000_0000_0000,
+            0x0000_0000_0000_0000,
+            0x0000_0000_0000_0001,
+            1.0_f64.to_bits(),
+            0x7FF0_0000_0000_0000,
+            0x7FF0_0000_0000_0001,
+            0x7FF8_0000_0000_0001,
+        ]
+        .into_iter()
+        .flat_map(|bits| std::iter::repeat_n(bits, 64))
+        .collect::<Vec<_>>();
+        let sorted = values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(sorted, expected);
+
+        // And through the radix sort, whatever the cost estimate.
+        values.reverse();
+        let varying = varying_key_bits(&values);
+        radix_sort(&mut values, varying);
+        assert_eq!(
+            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected
+        );
     }
 }

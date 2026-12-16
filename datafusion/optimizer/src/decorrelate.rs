@@ -36,7 +36,7 @@ use datafusion_expr::utils::{
 };
 use datafusion_expr::{
     BinaryExpr, Cast, EmptyRelation, Expr, ExprSchemable, FetchType, LogicalPlan,
-    LogicalPlanBuilder, Operator, expr, lit,
+    LogicalPlanBuilder, Operator, SkipType, expr, lit,
 };
 
 /// This struct rewrite the sub query plan by pull up the correlated
@@ -72,9 +72,20 @@ pub struct PullUpCorrelatedExpr {
     pub collected_count_expr_map: HashMap<LogicalPlan, ExprResultMap>,
     /// pull up having expr, which must be evaluated after the Join
     pub pull_up_having_expr: Option<Expr>,
+    /// Outer-reference conditions from a `Filter` that sits above a count-bug
+    /// `Aggregate`: a `HAVING` clause (or an outer-only filter)
+    /// that filters the aggregate *output*. Unlike `join_filters`, these do
+    /// not merely correlate the two sides: an unmatched LEFT JOIN row may
+    /// mean one of them rejected the group rather than that no group
+    /// matched, and a scalar subquery must yield NULL for a rejected group.
+    /// `build_join` uses them to reject such queries up front.
+    pub having_like_join_filters: Vec<Expr>,
     /// whether we have converted a scalar aggregation into a group aggregation. When unnesting
     /// lateral joins, we need to produce a left outer join in such cases.
     pub pulled_up_scalar_agg: bool,
+    /// The scalar aggregates the pull up grouped by the correlation. An
+    /// `Aggregate` whose input holds one stops the pull up.
+    pub grouped_scalar_aggs: Vec<LogicalPlan>,
     /// whether a subquery filter equal to `in_predicate_opt` was dropped from the
     /// join filters as its duplicate. The subquery then kept only rows whose value
     /// equals the outer value, which a `NOT IN` decorrelation has to account for.
@@ -99,7 +110,9 @@ impl PullUpCorrelatedExpr {
             need_handle_count_bug: false,
             collected_count_expr_map: HashMap::new(),
             pull_up_having_expr: None,
+            having_like_join_filters: Vec::new(),
             pulled_up_scalar_agg: false,
+            grouped_scalar_aggs: vec![],
             removed_duplicated_in_predicate: false,
         }
     }
@@ -196,6 +209,22 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     join_filters = remove_duplicated_filter(join_filters, in_predicate)?;
                     self.removed_duplicated_in_predicate |= join_filters.len() < before;
                 }
+                // A `Filter` above a count-bug `Aggregate` is a
+                // HAVING clause (or an outer-only filter above the aggregate):
+                // its outer-reference conditions filter the aggregate *output*,
+                // so a LEFT JOIN row can be unmatched either because the
+                // correlation matched no group or because one of them rejected
+                // the group. Record them so the scalar rewrite can tell the
+                // two apart; where the output needs count-bug compensation it
+                // rejects the query instead of guessing. A `Filter` below the
+                // aggregate only prunes input rows and is left out.
+                if self
+                    .collected_count_expr_map
+                    .contains_key(&*plan_filter.input)
+                {
+                    self.having_like_join_filters
+                        .extend(join_filters.iter().cloned());
+                }
                 let correlated_subquery_cols =
                     collect_subquery_cols(&join_filters, subquery_schema)?;
                 for expr in join_filters {
@@ -221,6 +250,50 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 } else {
                     None
                 };
+
+                if self.exists_sub_query
+                    && self.pull_up_having_expr.is_some()
+                    && let Some(expr) = conjunction(subquery_filters.clone())
+                {
+                    let unqualified_expr = expr
+                        .transform_up(|e| {
+                            if let Expr::Column(Column { name, .. }) = &e {
+                                Ok(Transformed::yes(Expr::Column(
+                                    Column::new_unqualified(name),
+                                )))
+                            } else {
+                                Ok(Transformed::no(e))
+                            }
+                        })
+                        .data()?;
+                    let combined = match self.pull_up_having_expr.take() {
+                        Some(existing) => existing.and(unqualified_expr),
+                        None => unqualified_expr,
+                    };
+                    self.pull_up_having_expr = Some(combined);
+                    let new_plan =
+                        LogicalPlanBuilder::from((*plan_filter.input).clone()).build()?;
+                    let mut carried_correlated_cols = correlated_subquery_cols;
+                    if let Some(existing) =
+                        self.correlated_subquery_cols_map.get(&*plan_filter.input)
+                    {
+                        carried_correlated_cols.extend(existing.iter().cloned());
+                    }
+                    self.correlated_subquery_cols_map
+                        .insert(new_plan.clone(), carried_correlated_cols);
+                    if !expr_result_map_for_count_bug.is_empty() {
+                        self.collected_count_expr_map
+                            .insert(new_plan.clone(), expr_result_map_for_count_bug);
+                    } else if let Some(input_map) = self
+                        .collected_count_expr_map
+                        .get(&*plan_filter.input)
+                        .cloned()
+                    {
+                        self.collected_count_expr_map
+                            .insert(new_plan.clone(), input_map);
+                    }
+                    return Ok(Transformed::yes(new_plan));
+                }
 
                 match (&pull_up_expr_opt, &self.pull_up_having_expr) {
                     (Some(_), Some(_)) => {
@@ -260,15 +333,18 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     &mut local_correlated_cols,
                 );
                 // add missing columns to Projection
-                let mut missing_exprs =
-                    self.collect_missing_exprs(&projection.expr, &local_correlated_cols)?;
+                let mut missing_exprs = self.collect_missing_exprs(
+                    &projection.expr,
+                    &local_correlated_cols,
+                    projection.input.schema(),
+                )?;
 
                 let mut expr_result_map_for_count_bug = HashMap::new();
                 if let Some(expr_result_map) =
                     self.collected_count_expr_map.get(projection.input.deref())
                 {
                     proj_exprs_evaluation_result_on_empty_batch(
-                        &projection.expr,
+                        &missing_exprs,
                         projection.input.schema(),
                         expr_result_map,
                         &mut expr_result_map_for_count_bug,
@@ -295,6 +371,17 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             LogicalPlan::Aggregate(aggregate)
                 if self.in_predicate_opt.is_some() || !self.join_filters.is_empty() =>
             {
+                // A pulled up scalar aggregate below gives no row for unmatched
+                // outer rows, so this aggregate would see an empty input. Stop
+                // the rewrite here, since rebuilding the nodes above can fail
+                // with a schema error. See https://github.com/apache/datafusion/issues/26508
+                if aggregate
+                    .input
+                    .exists(|node| Ok(self.grouped_scalar_aggs.contains(node)))?
+                {
+                    self.can_pull_up = false;
+                    return Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop));
+                }
                 // If the aggregation is from a distinct it will not change the result for
                 // exists/in subqueries so we can still pull up all predicates.
                 let is_distinct = aggregate.aggr_expr.is_empty();
@@ -311,7 +398,10 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 let mut missing_exprs = self.collect_missing_exprs(
                     &aggregate.group_expr,
                     &local_correlated_cols,
+                    aggregate.input.schema(),
                 )?;
+                let groups_a_scalar_agg =
+                    aggregate.group_expr.is_empty() && !missing_exprs.is_empty();
 
                 // if the original group expressions are empty, need to handle the Count bug
                 let mut expr_result_map_for_count_bug = HashMap::new();
@@ -332,13 +422,14 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     }
                 }
                 if aggregate.group_expr.is_empty() {
-                    // TODO: how do we handle the case where we have pulled multiple aggregations? For example,
-                    // a group agg with a scalar agg as child.
                     self.pulled_up_scalar_agg = true;
                 }
                 let new_plan = LogicalPlanBuilder::from((*aggregate.input).clone())
                     .aggregate(missing_exprs, aggregate.aggr_expr.to_vec())?
                     .build()?;
+                if groups_a_scalar_agg {
+                    self.grouped_scalar_aggs.push(new_plan.clone());
+                }
                 if !expr_result_map_for_count_bug.is_empty() {
                     self.collected_count_expr_map
                         .insert(new_plan.clone(), expr_result_map_for_count_bug);
@@ -372,11 +463,25 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     .collected_count_expr_map
                     .get(limit.input.deref())
                     .cloned();
+                // A LIMIT 0 or an OFFSET drops the aggregate's row, so the
+                // count bug does not apply above it.
+                let keeps_the_row =
+                    matches!(limit.get_skip_type()?, SkipType::Literal(0))
+                        && !matches!(
+                            limit.get_fetch_type()?,
+                            FetchType::Literal(Some(0))
+                        );
                 // handling the limit clause in the subquery
                 let new_plan = match (self.exists_sub_query, self.join_filters.is_empty())
                 {
                     // Correlated exist subquery, remove the limit(so that correlated expressions can pull up)
                     (true, false) => Transformed::yes(match limit.get_fetch_type()? {
+                        // An OFFSET drops rows of each correlated group, which
+                        // the join cannot do, so the subquery stays correlated.
+                        _ if !matches!(limit.get_skip_type()?, SkipType::Literal(0)) => {
+                            self.can_pull_up = false;
+                            LogicalPlanBuilder::from((*limit.input).clone()).build()?
+                        }
                         FetchType::Literal(Some(0)) => {
                             LogicalPlan::EmptyRelation(EmptyRelation {
                                 produce_one_row: false,
@@ -387,7 +492,9 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     }),
                     _ => Transformed::no(plan),
                 };
-                if let Some(input_map) = input_expr_map {
+                if let Some(input_map) = input_expr_map
+                    && keeps_the_row
+                {
                     self.collected_count_expr_map
                         .insert(new_plan.data.clone(), input_map);
                 }
@@ -400,9 +507,10 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
 
 impl PullUpCorrelatedExpr {
     fn collect_missing_exprs(
-        &self,
+        &mut self,
         exprs: &[Expr],
         correlated_subquery_cols: &BTreeSet<Column>,
+        _subquery_schema: &DFSchemaRef,
     ) -> Result<Vec<Expr>> {
         let mut missing_exprs = vec![];
         for expr in exprs {
@@ -412,24 +520,37 @@ impl PullUpCorrelatedExpr {
         }
         for col in correlated_subquery_cols.iter() {
             let col_expr = Expr::Column(col.clone());
-            if !missing_exprs.contains(&col_expr) {
+            if !collides_with_existing(&missing_exprs, &col_expr) {
                 missing_exprs.push(col_expr)
             }
         }
         if let Some(pull_up_having) = &self.pull_up_having_expr {
-            let filter_apply_columns = pull_up_having.column_refs();
-            for col in filter_apply_columns {
-                // add to missing_exprs if not already there
-                let contains = missing_exprs
+            for col in pull_up_having.column_refs() {
+                let col_expr = Expr::Column(col.clone());
+                // `col` is unqualified but the projection may already have
+                // it as `agg.c`. Check by bare name so that doesn't get
+                // added twice.
+                let already_present = missing_exprs
                     .iter()
-                    .any(|expr| matches!(expr, Expr::Column(c) if c == col));
-                if !contains {
-                    missing_exprs.push(Expr::Column(col.clone()))
+                    .any(|expr| matches!(expr, Expr::Column(c) if c.name == col.name))
+                    || collides_with_existing(&missing_exprs, &col_expr);
+                if !already_present {
+                    missing_exprs.push(col_expr)
                 }
             }
         }
         Ok(missing_exprs)
     }
+}
+
+/// True if `candidate` collides with an existing entry's schema name,
+/// e.g. a bare column already wrapped in an equally-named `CAST`.
+/// Colliding means `LogicalPlanBuilder::project` would reject it as a duplicate.
+fn collides_with_existing(exprs: &[Expr], candidate: &Expr) -> bool {
+    let candidate_name = candidate.schema_name().to_string();
+    exprs
+        .iter()
+        .any(|expr| expr.schema_name().to_string() == candidate_name)
 }
 
 fn can_pullup_over_aggregation(expr: &Expr) -> bool {
@@ -486,7 +607,7 @@ fn remove_duplicated_filter(
             Expr::BinaryExpr(b) => b.op.swap() == Some(b.op),
             _ => true,
         },
-        "remove_duplicated_filter: in_predicate must use a commutative operator"
+        "in_predicate must use a commutative operator"
     );
 
     Ok(filters
@@ -565,7 +686,28 @@ fn proj_exprs_evaluation_result_on_empty_batch(
             })
             .data()?;
 
-        if result_expr.ne(expr) {
+        // An expression that reads no column, like `1 AS x`, keeps its value
+        // on an empty input, while the join that replaces the subquery gives
+        // it NULL for an outer row without a match. A subquery, placeholder,
+        // variable or async function call is left out: its value cannot be
+        // computed here.
+        let is_constant = !expr.any_column_refs()
+            && !expr.contains_outer()
+            && !expr
+                .exists(|e| {
+                    Ok(match e {
+                        Expr::ScalarSubquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::SetComparison(_)
+                        | Expr::Placeholder(_)
+                        | Expr::ScalarVariable(..) => true,
+                        Expr::ScalarFunction(f) => f.func.as_async().is_some(),
+                        _ => false,
+                    })
+                })
+                .unwrap_or(true);
+        if result_expr.ne(expr) || is_constant {
             let info = SimplifyContext::builder()
                 .with_schema(Arc::clone(schema))
                 .build();
@@ -612,9 +754,14 @@ fn filter_exprs_evaluation_result_on_empty_batch(
         let simplifier = ExprSimplifier::new(info);
         let result_expr = simplifier.simplify(result_expr)?;
         match &result_expr {
-            // evaluate to false or null on empty batch, no need to pull up
             Expr::Literal(ScalarValue::Null, _)
-            | Expr::Literal(ScalarValue::Boolean(Some(false)), _) => None,
+            | Expr::Literal(ScalarValue::Boolean(None), _)
+            | Expr::Literal(ScalarValue::Boolean(Some(false)), _) => {
+                for (name, exprs) in input_expr_result_map_for_count_bug {
+                    expr_result_map_for_count_bug.insert(name.clone(), exprs.clone());
+                }
+                None
+            }
             // evaluate to true on empty batch, need to pull up the expr
             Expr::Literal(ScalarValue::Boolean(Some(true)), _) => {
                 for (name, exprs) in input_expr_result_map_for_count_bug {

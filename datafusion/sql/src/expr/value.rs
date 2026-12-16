@@ -169,11 +169,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         &self,
         elements: Vec<SQLExpr>,
         schema: &DFSchema,
+        planner_context: &PlannerContext,
     ) -> Result<Expr> {
+        let mut element_context = PlannerContext::new();
+        element_context.set_outer_join_nullable_relations(
+            planner_context.outer_join_nullable_relations().clone(),
+        );
         let values = elements
             .into_iter()
             .map(|element| {
-                self.sql_expr_to_logical_expr(element, schema, &mut PlannerContext::new())
+                self.sql_expr_to_logical_expr(element, schema, &mut element_context)
             })
             .collect::<Result<Vec<_>>>()?;
 

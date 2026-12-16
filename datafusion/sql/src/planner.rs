@@ -16,7 +16,7 @@
 // under the License.
 
 //! [`SqlToRel`]: SQL Query Planner (produces [`LogicalPlan`] from SQL AST)
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::vec;
@@ -276,6 +276,10 @@ pub struct PlannerContext {
     set_expr_left_schema: Option<DFSchemaRef>,
     /// The parameters of all lambdas seen so far
     lambda_parameters: HashMap<String, FieldRef>,
+    /// The relations whose rows an outer join can fill with NULLs in the input of the
+    /// expressions being planned: the current SELECT's FROM clause, or the query body or
+    /// pipe operator input
+    outer_join_nullable_relations: HashSet<TableReference>,
 }
 
 impl Default for PlannerContext {
@@ -295,6 +299,7 @@ impl PlannerContext {
             create_table_schema: None,
             set_expr_left_schema: None,
             lambda_parameters: HashMap::new(),
+            outer_join_nullable_relations: HashSet::new(),
         }
     }
 
@@ -429,6 +434,20 @@ impl PlannerContext {
         schema: Option<DFSchemaRef>,
     ) -> Option<DFSchemaRef> {
         std::mem::replace(&mut self.set_expr_left_schema, schema)
+    }
+
+    /// The relations on the nullable side of an outer join in the input of the expressions
+    /// being planned
+    pub(super) fn outer_join_nullable_relations(&self) -> &HashSet<TableReference> {
+        &self.outer_join_nullable_relations
+    }
+
+    /// Sets the relations on the nullable side of an outer join, returning the existing ones
+    pub(super) fn set_outer_join_nullable_relations(
+        &mut self,
+        relations: HashSet<TableReference>,
+    ) -> HashSet<TableReference> {
+        std::mem::replace(&mut self.outer_join_nullable_relations, relations)
     }
 }
 
