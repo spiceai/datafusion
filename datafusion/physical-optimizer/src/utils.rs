@@ -18,7 +18,9 @@
 use std::sync::Arc;
 
 use datafusion_common::Result;
-use datafusion_physical_expr::{Distribution, LexOrdering, LexRequirement};
+use datafusion_physical_expr::{
+    AcrossPartitions, Distribution, LexOrdering, LexRequirement, PhysicalSortRequirement,
+};
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -28,6 +30,31 @@ use datafusion_physical_plan::tree_node::PlanContext;
 use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+
+/// Drops the sort keys that are the same constant in every partition of
+/// `node`, since they cannot change the order of any rows.
+///
+/// A key that is constant only within each partition
+/// ([`AcrossPartitions::Heterogeneous`], for example a literal tag on each
+/// branch of a `UNION ALL`) is kept. A partition-preserving `SortExec` with
+/// a fetch shares one TopK threshold (and the dynamic filter it pushes down)
+/// across all its partitions. Without the key, a threshold learned in one
+/// partition would prune rows that another partition must return to the
+/// merge above, which still orders by that key.
+fn retain_non_uniform_constants<T>(
+    node: &PlanContext<T>,
+    sort_requirements: LexRequirement,
+) -> Vec<PhysicalSortRequirement> {
+    let eq_properties = node.plan.equivalence_properties();
+    let mut sort_reqs: Vec<_> = sort_requirements.into();
+    sort_reqs.retain(|sort_expr| {
+        !matches!(
+            eq_properties.is_expr_constant(&sort_expr.expr),
+            Some(AcrossPartitions::Uniform(_))
+        )
+    });
+    sort_reqs
+}
 
 /// This utility function adds a `SortExec` above an operator according to the
 /// given ordering requirements while preserving the original partitioning.
@@ -40,13 +67,7 @@ pub fn add_sort_above<T: Clone + Default>(
     sort_requirements: LexRequirement,
     fetch: Option<usize>,
 ) -> PlanContext<T> {
-    let mut sort_reqs: Vec<_> = sort_requirements.into();
-    sort_reqs.retain(|sort_expr| {
-        node.plan
-            .equivalence_properties()
-            .is_expr_constant(&sort_expr.expr)
-            .is_none()
-    });
+    let sort_reqs = retain_non_uniform_constants(&node, sort_requirements);
     let sort_exprs = sort_reqs.into_iter().map(Into::into).collect::<Vec<_>>();
     let Some(ordering) = LexOrdering::new(sort_exprs) else {
         return node;
@@ -68,13 +89,7 @@ pub fn add_sort_above_with_distribution<T: Clone + Default>(
     fetch: Option<usize>,
     required_distribution: &Distribution,
 ) -> PlanContext<T> {
-    let mut sort_reqs: Vec<_> = sort_requirements.into();
-    sort_reqs.retain(|sort_expr| {
-        node.plan
-            .equivalence_properties()
-            .is_expr_constant(&sort_expr.expr)
-            .is_none()
-    });
+    let sort_reqs = retain_non_uniform_constants(&node, sort_requirements);
     let sort_exprs = sort_reqs.into_iter().map(Into::into).collect::<Vec<_>>();
     let Some(ordering) = LexOrdering::new(sort_exprs) else {
         return node;
