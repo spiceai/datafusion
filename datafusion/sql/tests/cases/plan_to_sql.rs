@@ -405,7 +405,7 @@ fn roundtrip_statement_with_dialect_5() -> Result<(), DataFusionError> {
         parser_dialect: MySqlDialect {},
         unparser_dialect: UnparserMySqlDialect {},
         // `j1` is enclosed by `derived_limit`, so the outer reference is left unqualified.
-        expected: @"SELECT `j1_id` FROM (SELECT `j1`.`j1_id` FROM `j1` LIMIT 10) AS `derived_limit`",
+        expected: @"SELECT `derived_limit`.`j1_id` FROM (SELECT `j1`.`j1_id` FROM `j1`) AS `derived_limit` LIMIT 10",
     );
     Ok(())
 }
@@ -1943,7 +1943,7 @@ fn test_table_scan_alias() -> Result<()> {
     let table_scan_with_pushdown_all = plan_to_sql(&table_scan_with_pushdown_all)?;
     assert_snapshot!(
         table_scan_with_pushdown_all,
-        @"SELECT a.id FROM (SELECT a.id, a.age FROM t1 AS a WHERE (a.id > 1) LIMIT 10) AS a"
+        @"SELECT id FROM (SELECT a.id, a.age FROM t1 AS a WHERE (a.id > 1)) AS a LIMIT 10"
     );
     Ok(())
 }
@@ -6394,7 +6394,7 @@ fn roundtrip_aggregate_over_subquery() -> Result<(), DataFusionError> {
         sql: r#"SELECT __agg_0 AS "min(j1_id)", __agg_1 AS "max(j1_id)" FROM (SELECT min(j1_rename) AS __agg_0, max(j1_rename) AS __agg_1 FROM (SELECT j1_id AS j1_rename FROM j1) AS bla LIMIT 20)"#,
         parser_dialect: GenericDialect {},
         unparser_dialect: UnparserDefaultDialect {},
-        expected: @r#"SELECT __agg_0 AS "min(j1_id)", __agg_1 AS "max(j1_id)" FROM (SELECT min(bla.j1_rename) AS __agg_0, max(bla.j1_rename) AS __agg_1 FROM (SELECT j1.j1_id AS j1_rename FROM j1) AS bla LIMIT 20)"#,
+        expected: @r#"SELECT derived_limit.__agg_0 AS "min(j1_id)", derived_limit.__agg_1 AS "max(j1_id)" FROM (SELECT min(bla.j1_rename) AS __agg_0, max(bla.j1_rename) AS __agg_1 FROM (SELECT j1.j1_id AS j1_rename FROM j1) AS bla) AS derived_limit LIMIT 20"#,
     );
     Ok(())
 }
@@ -6685,8 +6685,8 @@ fn test_unparse_limit_offset_past_inner_limit() -> Result<()> {
 
 /// Limit(fetch=2) → Sort(DESC) → Limit(fetch=5) → Sort(ASC) → scan: the inner
 /// limit keeps the five smallest rows and the outer one the two largest of
-/// those. One `LIMIT` cannot state both, so the plan is refused rather than
-/// unparsed with one limit replacing the other.
+/// those. One `LIMIT` cannot state both, so the inner limit and its sort become
+/// a derived table rather than one limit replacing the other.
 #[test]
 fn test_unparse_limit_over_sort_over_limit_is_not_merged() -> Result<()> {
     let context = MockContextProvider {
@@ -6703,8 +6703,8 @@ fn test_unparse_limit_over_sort_over_limit_is_not_merged() -> Result<()> {
         .limit(0, Some(2))?
         .build()?;
 
-    let err = Unparser::default().plan_to_sql(&plan).unwrap_err();
-    insta::assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a row limit below another row limit or sort in the same query is not supported");
+    let sql = Unparser::default().plan_to_sql(&plan)?;
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM (SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST LIMIT 5) AS j1 ORDER BY j1.j1_id DESC NULLS LAST LIMIT 2");
     Ok(())
 }
 
@@ -7062,9 +7062,11 @@ fn test_unparse_zero_offset_limit_under_limit() -> Result<()> {
 
 /// Sort(DESC) → Limit(fetch=5) → Sort(ASC) → scan: the limit keeps the five
 /// smallest rows, which the outer sort then reverses. `ORDER BY … LIMIT 5` in
-/// one `SELECT` would keep the five largest, so the plan is refused.
+/// one `SELECT` would keep the five largest, so the limit and the sort under it
+/// become a derived table under the scan's own name, which the outer `ORDER BY`
+/// still reads.
 #[test]
-fn test_unparse_sort_over_limit_is_refused() -> Result<()> {
+fn test_unparse_sort_over_limit_is_derived() -> Result<()> {
     let context = MockContextProvider {
         state: MockSessionState::default(),
     };
@@ -7078,8 +7080,8 @@ fn test_unparse_sort_over_limit_is_refused() -> Result<()> {
         .sort(vec![col("j1.j1_id").sort(false, false)])?
         .build()?;
 
-    let err = Unparser::default().plan_to_sql(&plan).unwrap_err();
-    insta::assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a row limit below another row limit or sort in the same query is not supported");
+    let sql = Unparser::default().plan_to_sql(&plan)?;
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM (SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST LIMIT 5) AS j1 ORDER BY j1.j1_id DESC NULLS LAST");
     Ok(())
 }
 
@@ -10077,7 +10079,7 @@ fn test_filter_on_volatile_projection_output_over_a_limit_is_scoped() -> Result<
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT a, random() AS r FROM (SELECT t.a FROM t LIMIT 5)) WHERE (r > 0.5)"#
+        @"SELECT a, r FROM (SELECT derived_limit.a, random() AS r FROM t AS derived_limit LIMIT 5) WHERE (r > 0.5)"
     );
     Ok(())
 }
@@ -10592,7 +10594,7 @@ fn test_derived_limit_output_is_named() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "t.a + t.b" FROM (SELECT (t.a + t.b) AS "t.a + t.b" FROM t LIMIT 5)"#
+        @r#"SELECT derived_limit."t.a + t.b" FROM (SELECT (derived_limit.a + derived_limit.b) AS "t.a + t.b" FROM t AS derived_limit) AS derived_limit LIMIT 5"#
     );
     Ok(())
 }
@@ -17261,7 +17263,7 @@ fn test_sort_fold_is_declined_when_its_schema_would_collide() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT c, a, c FROM (SELECT (t.b * 2) AS c, (t.a + 1) AS a FROM t ORDER BY ((t.b * 2) + 1) ASC NULLS FIRST LIMIT 1)"
+        @"SELECT derived_limit.c AS d, derived_limit.a AS c, derived_limit.c AS a FROM (SELECT (t.b * 2) AS c, (t.a + 1) AS a FROM t) AS derived_limit ORDER BY (derived_limit.c + 1) ASC NULLS FIRST LIMIT 1"
     );
     Ok(())
 }
@@ -21220,7 +21222,7 @@ fn test_field_path_over_a_limit_input_is_judged_by_its_column() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "metadata".product FROM (SELECT * FROM t LIMIT 1)"#
+        @r#"SELECT derived_limit."metadata".product AS "t.metadata[product]" FROM t AS derived_limit LIMIT 1"#
     );
 
     let statement = generate_round_trip_statement(
@@ -21235,14 +21237,14 @@ fn test_field_path_over_a_limit_input_is_judged_by_its_column() -> Result<()> {
 }
 
 /// A projection that renames the outputs of an ordered, limited aggregate sits
-/// above the `Limit`, as a Substrait plan's root names do. A projection maps each
-/// row on its own, so it reads the same rows whether it is applied before or
-/// after the limit, and the statement folds into one `SELECT`. Left above the
-/// limit, the chain under it was derived as an unnamed table, and the select
-/// list kept qualifiers (`t.k`) and an aggregate's display name (`"sum(t.v)"`)
-/// that no column of that table carries.
+/// above the `Limit`, as a Substrait plan's root names do. The aggregate's
+/// projection becomes a derived table, `derived_limit`, that names every output
+/// (the unaliased `sum(t.v)` too, which an engine would otherwise name itself),
+/// and the `ORDER BY` and `LIMIT` go on the `SELECT` over it, keyed by the
+/// derived table's qualified columns.
 #[test]
-fn test_projection_over_limit_over_sorted_projection_folds() -> Result<()> {
+fn test_projection_over_limit_over_sorted_projection_reads_a_named_derived_table()
+-> Result<()> {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int32, false),
         Field::new("v", DataType::Int32, false),
@@ -21256,17 +21258,18 @@ fn test_projection_over_limit_over_sorted_projection_folds() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT t.k AS "K", sum(t.v) AS "S" FROM t GROUP BY t.k ORDER BY sum(t.v) DESC NULLS FIRST LIMIT 10"#
+        @r#"SELECT derived_limit.k AS "K", derived_limit."sum(t.v)" AS "S" FROM (SELECT t.k, sum(t.v) AS "sum(t.v)" FROM t GROUP BY t.k) AS derived_limit ORDER BY derived_limit."sum(t.v)" DESC NULLS FIRST LIMIT 10"#
     );
     Ok(())
 }
 
-/// The same fold without a limit: a projection renaming the outputs of a sorted
-/// projection over a join folds into one `SELECT`, with the `ORDER BY` at its top
-/// level, instead of leaving the sort in a derived table whose order the
-/// enclosing query does not have to keep.
+/// The same without a limit: a projection renaming the outputs of a sorted
+/// projection over a join reads that projection as a named derived table, with
+/// the `ORDER BY` on the outer `SELECT`, since a derived table's order does not
+/// reach the query selecting from it.
 #[test]
-fn test_renaming_projection_over_sorted_projection_folds() -> Result<()> {
+fn test_renaming_projection_over_sorted_projection_reads_a_named_derived_table()
+-> Result<()> {
     let t1 = Schema::new(vec![
         Field::new("a", DataType::Int32, false),
         Field::new("b", DataType::Utf8, false),
@@ -21288,15 +21291,15 @@ fn test_renaming_projection_over_sorted_projection_folds() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT t1.b AS "B", t2.c AS "C" FROM t1 INNER JOIN t2 ON t1.a = t2.a ORDER BY t1.b ASC NULLS LAST"#
+        @r#"SELECT derived_sort.b AS "B", derived_sort.c AS "C" FROM (SELECT t1.b, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a) AS derived_sort ORDER BY derived_sort.b ASC NULLS LAST"#
     );
     Ok(())
 }
 
-/// A rename that takes the name of a different column a sort key reads is not
-/// folded: in one `SELECT`, an engine that resolves a bare `ORDER BY` name to the
-/// output alias first (DuckDB, PostgreSQL) would order by the renamed output
-/// instead of the column. The plan is unparsed as it was before the fold.
+/// A rename that takes the name of a different column a sort key reads cannot
+/// capture the key: the key is written qualified by the derived table
+/// (`derived_sort.k`), which no engine resolves to an output alias, even one that
+/// resolves a bare `ORDER BY` name to the alias first (DuckDB, PostgreSQL).
 #[test]
 fn test_rename_capturing_a_sort_key_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![
@@ -21310,7 +21313,7 @@ fn test_rename_capturing_a_sort_key_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT t.v AS "K" FROM (SELECT t.k, t.v FROM t ORDER BY t.k ASC NULLS LAST)"#
+        @r#"SELECT derived_sort.v AS "K" FROM (SELECT t.k, t.v FROM t) AS derived_sort ORDER BY derived_sort.k ASC NULLS LAST"#
     );
     Ok(())
 }
@@ -21338,9 +21341,10 @@ fn test_filter_over_projection_over_limit_keeps_the_limit_scoped() -> Result<()>
     Ok(())
 }
 
-/// A sort above the projection orders the limited rows. Folding the limit into
-/// the query that sort's `ORDER BY` is on would pick the rows by the outer order
-/// instead, so the limit is not moved under the projection there either.
+/// A sort above the projection orders the limited rows. Putting the limit on the
+/// query that sort's `ORDER BY` is on would pick the rows by the outer order
+/// instead, so the projection and its limit stay in a derived table of their
+/// own, where the limit's own `ORDER BY` picks the rows.
 #[test]
 fn test_sort_over_projection_over_limit_keeps_the_limit_scoped() -> Result<()> {
     let schema = Schema::new(vec![
@@ -21356,15 +21360,16 @@ fn test_sort_over_projection_over_limit_keeps_the_limit_scoped() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "K" FROM (SELECT t.k AS "K", k FROM (SELECT t.k, t.v FROM t ORDER BY t.v ASC NULLS LAST LIMIT 3) ORDER BY k DESC NULLS LAST)"#
+        @r#"SELECT derived_sort."K" FROM (SELECT derived_limit.k AS "K", derived_limit.k FROM (SELECT t.k, t.v FROM t) AS derived_limit ORDER BY derived_limit.v ASC NULLS LAST LIMIT 3) AS derived_sort ORDER BY derived_sort.k DESC NULLS LAST"#
     );
     Ok(())
 }
 
 /// The capture is judged by the names the dialect writes. BigQuery writes the
-/// alias `x*` as `x_42`, the name of the column the sort key reads, so the
-/// rename is not folded there although the two plan names differ. The default
-/// dialect writes them apart and folds it.
+/// alias `x*` as `x_42`, the name of the column the sort key reads, yet the
+/// alias cannot capture the key there although the two plan names differ: the
+/// sorted rows are read from a named derived table, with the key qualified by
+/// it, in that dialect as in the default one, which writes the names apart.
 #[test]
 fn test_rename_capturing_a_sort_key_is_judged_by_emitted_names() -> Result<()> {
     let schema = Schema::new(vec![
@@ -21378,11 +21383,11 @@ fn test_rename_capturing_a_sort_key_is_judged_by_emitted_names() -> Result<()> {
         .build()?;
     assert_snapshot!(
         Unparser::new(&BigQueryDialect {}).plan_to_sql(&plan)?,
-        @"SELECT `t`.`v` AS `x_42` FROM (SELECT `t`.`x_42`, `t`.`v` FROM `t` ORDER BY `t`.`x_42` ASC NULLS LAST)"
+        @"SELECT `derived_sort`.`v` AS `x_42` FROM (SELECT `t`.`x_42`, `t`.`v` FROM `t`) AS `derived_sort` ORDER BY `derived_sort`.`x_42` ASC NULLS LAST"
     );
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT t.v AS "x*" FROM t ORDER BY t.x_42 ASC NULLS LAST"#
+        @r#"SELECT derived_sort.v AS "x*" FROM (SELECT t.x_42, t.v FROM t) AS derived_sort ORDER BY derived_sort.x_42 ASC NULLS LAST"#
     );
     Ok(())
 }
@@ -21408,10 +21413,9 @@ fn test_distinct_over_projection_over_limit_keeps_the_limit_scoped() -> Result<(
     Ok(())
 }
 
-/// A rename of a sorted projection's output drops the inner alias, so a sort key
-/// reading the alias would take its expression instead. Over `random() AS r`
-/// that orders by a second draw, not by the value the row shows, so the fold is
-/// declined and the plan is unparsed as it was before.
+/// A sort key reading a volatile output (`r + 1` over `random() AS r`) reads it
+/// from the derived table that computes it once per row, so the rows are ordered
+/// by the value they show, not by a second draw.
 #[test]
 fn test_rename_over_a_volatile_sort_key_output_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
@@ -21423,16 +21427,14 @@ fn test_rename_over_a_volatile_sort_key_output_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT r AS s FROM (SELECT r FROM (SELECT random() AS r FROM t) ORDER BY (r + 1) ASC NULLS LAST LIMIT 10)"
+        @"SELECT derived_limit.r AS s FROM (SELECT random() AS r FROM t) AS derived_limit ORDER BY (derived_limit.r + 1) ASC NULLS LAST LIMIT 10"
     );
     Ok(())
 }
 
 /// A computed inner output with no alias of its own is named by its display
-/// name, which a sort key reads it by. Renaming it leaves no output under that
-/// name, so the key would read a column the folded `SELECT` does not have. The
-/// fold is declined, with and without a limit, and the plan is unparsed as it
-/// was before.
+/// name, which a sort key reads it by. The derived table names it so
+/// (`AS "t.k + Int32(1)"`), and the key and the rename both read that column.
 #[test]
 fn test_rename_of_an_unaliased_computed_output_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
@@ -21446,7 +21448,7 @@ fn test_rename_of_an_unaliased_computed_output_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "t.k + Int32(1)" AS s FROM (SELECT (t.k + 1) AS "t.k + Int32(1)" FROM t ORDER BY "t.k + Int32(1)" ASC NULLS LAST)"#
+        @r#"SELECT derived_sort."t.k + Int32(1)" AS s FROM (SELECT (t.k + 1) AS "t.k + Int32(1)" FROM t) AS derived_sort ORDER BY derived_sort."t.k + Int32(1)" ASC NULLS LAST"#
     );
     let plan = sorted()?
         .limit(0, Some(10))?
@@ -21454,15 +21456,14 @@ fn test_rename_of_an_unaliased_computed_output_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "t.k + Int32(1)" AS s FROM (SELECT (t.k + 1) AS "t.k + Int32(1)" FROM t ORDER BY "t.k + Int32(1)" ASC NULLS LAST LIMIT 10)"#
+        @r#"SELECT derived_limit."t.k + Int32(1)" AS s FROM (SELECT (t.k + 1) AS "t.k + Int32(1)" FROM t) AS derived_limit ORDER BY derived_limit."t.k + Int32(1)" ASC NULLS LAST LIMIT 10"#
     );
     Ok(())
 }
 
-/// A rename next to the output it renames would have the folded `SELECT`
-/// evaluate that output twice, once per name. Over `random() AS r`, `r` and `s`
-/// would be two draws where the plan shows one value under both names, so the
-/// fold is declined, with and without a limit.
+/// A rename next to the output it renames reads both from the derived table,
+/// which evaluates `random() AS r` once per row, so `r` and `s` are one value
+/// under two names, as the plan shows.
 #[test]
 fn test_rename_beside_a_volatile_output_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
@@ -21476,7 +21477,7 @@ fn test_rename_beside_a_volatile_output_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT r, r AS s FROM (SELECT random() AS r FROM t ORDER BY r ASC NULLS LAST)"
+        @"SELECT derived_sort.r, derived_sort.r AS s FROM (SELECT random() AS r FROM t) AS derived_sort ORDER BY derived_sort.r ASC NULLS LAST"
     );
     let plan = sorted()?
         .limit(0, Some(10))?
@@ -21484,7 +21485,7 @@ fn test_rename_beside_a_volatile_output_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT r, r AS s FROM (SELECT random() AS r FROM t ORDER BY r ASC NULLS LAST LIMIT 10)"
+        @"SELECT derived_limit.r, derived_limit.r AS s FROM (SELECT random() AS r FROM t) AS derived_limit ORDER BY derived_limit.r ASC NULLS LAST LIMIT 10"
     );
     Ok(())
 }
@@ -21519,8 +21520,8 @@ fn test_filter_over_a_renaming_projection_is_not_folded() -> Result<()> {
 /// once: the column inside the replacement belongs to the input, not to the
 /// alias. Before, the substitution descended into its own replacement until the
 /// stack overflowed, on `spiceai-55` too, for an alias the outer list does not
-/// read. A rename of that alias, with and without a limit, is not folded at all,
-/// since a fold with a rename drops no alias.
+/// read. A rename of that alias, with and without a limit, is not folded: the
+/// sorted projection becomes a named derived table, and the key reads its `x`.
 #[test]
 fn test_a_self_referencing_dropped_alias_is_substituted_once() -> Result<()> {
     let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
@@ -21540,7 +21541,7 @@ fn test_a_self_referencing_dropped_alias_is_substituted_once() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT x AS s, y FROM (SELECT (x + 1) AS x, y FROM (SELECT t.a AS x, t.a AS y FROM t) ORDER BY x ASC NULLS LAST)"
+        @"SELECT derived_sort.x AS s, derived_sort.y FROM (SELECT (x + 1) AS x, y AS y FROM (SELECT t.a AS x, t.a AS y FROM t)) AS derived_sort ORDER BY derived_sort.x ASC NULLS LAST"
     );
     let plan = shadowed()?
         .limit(0, Some(10))?
@@ -21548,16 +21549,14 @@ fn test_a_self_referencing_dropped_alias_is_substituted_once() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT x AS s, y FROM (SELECT (x + 1) AS x, y FROM (SELECT t.a AS x, t.a AS y FROM t) ORDER BY x ASC NULLS LAST LIMIT 10)"
+        @"SELECT derived_limit.x AS s, derived_limit.y FROM (SELECT (x + 1) AS x, y AS y FROM (SELECT t.a AS x, t.a AS y FROM t)) AS derived_limit ORDER BY derived_limit.x ASC NULLS LAST LIMIT 10"
     );
     Ok(())
 }
 
-/// A rename that drops an inner alias would have a sort key reading the alias
-/// take the aliased expression. A constant is then a bare number in `ORDER BY`,
-/// which SQL reads as an output ordinal: `2 AS x` renamed to `s` and sorted on
-/// `x` would order by the second output instead. A fold with a rename takes no
-/// alias out of the inner list, so the plan is unparsed as it was before.
+/// A constant inner output (`2 AS x`) stays a named column of the derived table,
+/// so a sort key reading it is written `derived_limit.x`, not a bare number that
+/// `ORDER BY` would read as an output ordinal.
 #[test]
 fn test_rename_dropping_a_constant_alias_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
@@ -21572,16 +21571,16 @@ fn test_rename_dropping_a_constant_alias_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT x AS s, a FROM (SELECT 2 AS x, t.a FROM t ORDER BY x ASC NULLS LAST, t.a DESC NULLS LAST LIMIT 1)"
+        @"SELECT derived_limit.x AS s, derived_limit.a FROM (SELECT 2 AS x, t.a FROM t) AS derived_limit ORDER BY derived_limit.x ASC NULLS LAST, derived_limit.a DESC NULLS LAST LIMIT 1"
     );
     Ok(())
 }
 
 /// A correlated reference in a sort key names a value of the enclosing query,
-/// and the unparser writes it as a plain column. A rename taking its name would
-/// capture it in the folded `SELECT`: `ORDER BY s` would read the new output
-/// instead of the enclosing query's `s`. The fold is declined, and the plan is
-/// unparsed as it was before.
+/// and the unparser writes it as a plain column. On the `SELECT` over a derived
+/// table, `ORDER BY s` could read the new output `s` or a column of the derived
+/// table instead of the enclosing query's `s`, so the sort is not moved there,
+/// and the plan is unparsed as it was before.
 #[test]
 fn test_rename_capturing_a_correlated_sort_key_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![
@@ -21604,10 +21603,9 @@ fn test_rename_capturing_a_correlated_sort_key_is_not_folded() -> Result<()> {
     Ok(())
 }
 
-/// The limit fold drops no inner alias either, renamed or not: a sort key that
-/// reads a dropped `1 AS x` would take the bare constant, which `ORDER BY`
-/// reads as the first output's ordinal, and the limit would keep a different
-/// row. The plan is unparsed as it was before.
+/// A sort key reading a constant inner output (`1 AS x`) under a limit reads the
+/// derived table's column `derived_limit.x`, not the bare constant, which
+/// `ORDER BY` would read as the first output's ordinal, keeping another row.
 #[test]
 fn test_limit_fold_dropping_a_constant_alias_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
@@ -21622,15 +21620,14 @@ fn test_limit_fold_dropping_a_constant_alias_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT a FROM (SELECT 1 AS x, t.a FROM t ORDER BY x ASC NULLS LAST, t.a DESC NULLS LAST LIMIT 1)"
+        @"SELECT derived_limit.a FROM (SELECT 1 AS x, t.a FROM t) AS derived_limit ORDER BY derived_limit.x ASC NULLS LAST, derived_limit.a DESC NULLS LAST LIMIT 1"
     );
     Ok(())
 }
 
-/// A volatile aggregate behind a plain column: `r` reads `sum(random())`, and the
-/// folded `SELECT` would unproject both `r` and `s` into separate
-/// `sum(random())` calls where the plan shows one value under both names. The
-/// fold is declined.
+/// A volatile aggregate behind a plain column: `r` reads `sum(random())`, which
+/// the derived table computes once, so `r`, `s` and the sort key read one value
+/// where a single `SELECT` would unproject each into its own `sum(random())`.
 #[test]
 fn test_rename_beside_a_volatile_aggregate_output_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
@@ -21642,13 +21639,13 @@ fn test_rename_beside_a_volatile_aggregate_output_is_not_folded() -> Result<()> 
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT r, r AS s FROM (SELECT sum(random()) AS r FROM t ORDER BY sum(random()) ASC NULLS LAST)"#
+        @"SELECT derived_sort.r, derived_sort.r AS s FROM (SELECT sum(random()) AS r FROM t) AS derived_sort ORDER BY derived_sort.r ASC NULLS LAST"
     );
     Ok(())
 }
 
-/// A window output renamed: the sort key reads it by its own name, which only
-/// the projection the fold removes defines. The fold is declined.
+/// A window output renamed: the sort key reads it by its own name, which the
+/// derived table defines, so the key reads `derived_sort.w`.
 #[test]
 fn test_rename_of_a_window_output_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
@@ -21666,14 +21663,13 @@ fn test_rename_of_a_window_output_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT w AS s FROM (SELECT row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM t ORDER BY w DESC NULLS LAST)"#
+        @"SELECT derived_sort.w AS s FROM (SELECT row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS w FROM t) AS derived_sort ORDER BY derived_sort.w DESC NULLS LAST"
     );
     Ok(())
 }
 
-/// The limit fold drops no computed inner output either: a sort key reading
-/// `t.k + 1` by its display name would read a column the folded `SELECT` does
-/// not have. The fold is declined.
+/// A sort key reading `t.k + 1` by its display name under a limit reads the
+/// derived table's column of that name, which the derived table defines.
 #[test]
 fn test_limit_fold_dropping_a_computed_output_is_not_folded() -> Result<()> {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
@@ -21685,7 +21681,7 @@ fn test_limit_fold_dropping_a_computed_output_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT k FROM (SELECT t.k, (t.k + 1) AS "t.k + Int32(1)" FROM t ORDER BY "t.k + Int32(1)" ASC NULLS LAST LIMIT 1)"#
+        @r#"SELECT derived_limit.k FROM (SELECT t.k, (t.k + 1) AS "t.k + Int32(1)" FROM t) AS derived_limit ORDER BY derived_limit."t.k + Int32(1)" ASC NULLS LAST LIMIT 1"#
     );
     Ok(())
 }
@@ -22200,5 +22196,148 @@ fn test_unparse_volatile_filter_on_a_join_input_is_refused() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// A sort, with or without a fetch, over a row limit or another fetched sort
+/// (spiceai/spiceai#14733): the inner bound runs first, which one `SELECT`
+/// cannot state. The limited rows become a derived table under the scan's own
+/// name, and the outer `ORDER BY` and `LIMIT`, already written against that
+/// name, read it.
+#[test]
+fn test_sort_over_a_row_limit_reads_the_limited_rows_as_a_derived_table() -> Result<()> {
+    let u = || table_scan(Some("u"), &int32_schema(&["a", "b"]), None);
+    let plan = u()?
+        .limit(0, Some(2))?
+        .sort_with_limit(vec![col("u.a").sort(true, true)], Some(1))?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT u.a, u.b FROM (SELECT * FROM u LIMIT 2) AS u ORDER BY u.a ASC NULLS FIRST LIMIT 1");
+    let plan = u()?
+        .sort_with_limit(vec![col("u.b").sort(true, true)], Some(3))?
+        .sort_with_limit(vec![col("u.a").sort(true, true)], Some(2))?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT u.a, u.b FROM (SELECT * FROM u ORDER BY u.b ASC NULLS FIRST LIMIT 3) AS u ORDER BY u.a ASC NULLS FIRST LIMIT 2");
+    Ok(())
+}
+
+/// Under a row limit with no `ORDER BY` above it, a derived table would lose the
+/// order an inner sort gives the rows that outer limit keeps, so an ordered inner
+/// bound is still refused. An inner bound with no order to lose is derived.
+#[test]
+fn test_ordered_row_limit_under_an_unordered_row_limit_is_refused() -> Result<()> {
+    let u = || table_scan(Some("u"), &int32_schema(&["a", "b"]), None);
+    let outer = || {
+        Some(Expr::Placeholder(
+            datafusion_expr::expr::Placeholder::new_with_field("$1".to_string(), None),
+        ))
+    };
+    let plan = u()?
+        .sort_with_limit(vec![col("u.a").sort(true, true)], Some(5))?
+        .limit_by_expr(None, outer())?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan).unwrap_err(), @"This feature is not implemented: Unparsing a sort's fetch below another row limit in the same query is not supported");
+    let plan = u()?
+        .sort(vec![col("u.a").sort(true, true)])?
+        .limit(0, Some(5))?
+        .limit_by_expr(None, outer())?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan).unwrap_err(), @"This feature is not implemented: Unparsing an ordered row limit below another row limit in the same query is not supported");
+    let plan = u()?
+        .limit(0, Some(5))?
+        .limit_by_expr(None, outer())?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT u.a, u.b FROM (SELECT * FROM u LIMIT 5) AS u LIMIT $1");
+    Ok(())
+}
+
+/// A projection over a limit over a scan reads the scan under the derived
+/// table's alias, so its references are in scope; before, they named a relation
+/// inside an unnamed derived table.
+#[test]
+fn test_projection_over_a_limited_scan_reads_the_scan_under_an_alias() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["a", "b"]), None)?
+        .limit(0, Some(1))?
+        .project(vec![col("t.b")])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT derived_limit.b FROM t AS derived_limit LIMIT 1");
+    Ok(())
+}
+
+/// A literal sort key orders nothing, and is dropped rather than written where
+/// `ORDER BY` would read it as an output ordinal: with the outputs reordered by
+/// the rename, `ORDER BY 1` would sort by `B`.
+#[test]
+fn test_literal_sort_key_under_a_rename_is_not_an_ordinal() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["a", "b"]), None)?
+        .project(vec![col("t.a"), col("t.b")])?
+        .sort(vec![lit(1).sort(true, true), col("t.a").sort(false, false)])?
+        .limit(0, Some(1))?
+        .project(vec![col("t.b").alias("B"), col("t.a").alias("A")])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @r#"SELECT derived_limit.b AS "B", derived_limit.a AS "A" FROM (SELECT t.a, t.b FROM t) AS derived_limit ORDER BY derived_limit.a DESC NULLS LAST LIMIT 1"#);
+    Ok(())
+}
+
+/// A rename taking the name of a grouping output cannot capture a key reading
+/// another grouping output: over `(k, v) = (1, 20), (2, 10)` the plan keeps
+/// `v = 20` (the row with the smallest `g`), and a key resolved to a bare `k`
+/// would read the renamed `v` and keep `10`.
+#[test]
+fn test_rename_to_a_grouping_output_name_does_not_capture_the_key() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["k", "v"]), None)?
+        .aggregate(vec![col("t.k"), col("t.v")], Vec::<Expr>::new())?
+        .project(vec![col("t.k").alias("g"), col("t.v").alias("h")])?
+        .sort(vec![col("g").sort(true, true)])?
+        .limit(0, Some(1))?
+        .project(vec![col("h").alias("k")])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT derived_limit.h AS k FROM (SELECT t.k AS g, t.v AS h FROM t GROUP BY t.k, t.v) AS derived_limit ORDER BY derived_limit.g ASC NULLS FIRST LIMIT 1");
+    Ok(())
+}
+
+/// PostgreSQL truncates identifiers to 63 bytes, so an output alias `n` plus a
+/// suffix becomes `n`. The key is qualified by the derived table, which reads its
+/// column whatever the outputs are called.
+#[test]
+fn test_truncated_alias_does_not_capture_a_qualified_key() -> Result<()> {
+    let n = "n".repeat(63);
+    let plan = table_scan(Some("t"), &int32_schema(&[n.as_str(), "v"]), None)?
+        .project(vec![col(format!("t.{n}")), col("t.v")])?
+        .sort(vec![col(format!("t.{n}")).sort(true, true)])?
+        .limit(0, Some(1))?
+        .project(vec![col("t.v").alias(format!("{n}x"))])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "derived_limit"."v" AS "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnx" FROM (SELECT "t"."nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "t"."v" FROM "t") AS "derived_limit" ORDER BY "derived_limit"."nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn" ASC NULLS FIRST LIMIT 1"#
+    );
+    Ok(())
+}
+
+/// A `HAVING` with a correlated reference stays inside the derived table, out of
+/// reach of the rename above: `HAVING s > 10` reads the enclosing query's `s`,
+/// not the `sum(u.a)` the rename calls `s`.
+#[test]
+fn test_rename_does_not_capture_a_correlated_having() -> Result<()> {
+    let outer_s = || out_ref_col(DataType::Int64, "s");
+    let inner = table_scan(Some("u"), &int32_schema(&["a"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![sum(col("u.a")).alias("r")])?
+        .filter(outer_s().gt(lit(10i64)))?
+        .project(vec![col("r")])?
+        .sort(vec![col("r").sort(true, true)])?
+        .project(vec![col("r").alias("s")])?
+        .build()?;
+    let plan = table_scan(Some("o"), &int32_schema(&["s"]), None)?
+        .project(vec![
+            col("o.s"),
+            Expr::ScalarSubquery(datafusion_expr::Subquery {
+                subquery: Arc::new(inner),
+                outer_ref_columns: vec![outer_s()],
+                spans: datafusion_common::Spans::new(),
+            })
+            .alias("pick"),
+        ])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT o.s, (SELECT derived_sort.r AS s FROM (SELECT sum(u.a) AS r FROM u HAVING (s > 10)) AS derived_sort ORDER BY derived_sort.r ASC NULLS FIRST) AS pick FROM o");
     Ok(())
 }

@@ -26,10 +26,8 @@ use super::{
         TableWithJoinsBuilder, is_numbered_alias,
     },
     rewrite::{
-        EmittedKey, TableAliasRewriter, inject_column_aliases_into_subquery,
-        normalize_union_schema, remove_dangling_qualifier,
-        requalify_column_onto_derived_table,
-        rewrite_plan_for_projection_over_limited_sort,
+        TableAliasRewriter, inject_column_aliases_into_subquery, normalize_union_schema,
+        remove_dangling_qualifier, requalify_column_onto_derived_table,
         rewrite_plan_for_sort_on_non_projected_fields,
         subquery_alias_inner_query_and_columns,
     },
@@ -2611,13 +2609,22 @@ impl Unparser<'_> {
     /// qualifier SQL cannot carry across the boundary; a join, union or
     /// aggregate has no single name for the alias to take. Those are refused,
     /// which costs the pushdown but never the rows.
+    ///
+    /// `order_restated_above` says the enclosing query has an `ORDER BY` of its
+    /// own, so a sort directly under the limit may move inside too.
     fn derive_row_limited_scope(
         &self,
         plan: &LogicalPlan,
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
+        order_restated_above: bool,
     ) -> Result<()> {
-        let Some(table_ref) = Self::limited_relation_of(plan) else {
+        let table_ref = if order_restated_above {
+            Self::limited_relation_through_sort_of(plan)
+        } else {
+            Self::limited_relation_of(plan)
+        };
+        let Some(table_ref) = table_ref else {
             return not_impl_err!(
                 "Unparsing a row limit in a scope of its own is only supported when the limited input is a single table scan"
             );
@@ -2764,6 +2771,20 @@ impl Unparser<'_> {
         }
     }
 
+    /// [`Self::limited_relation_of`], and also through a `Sort` that a `Limit`
+    /// directly above bounds: that limit is the sort's fetch, and both land in
+    /// the derived table's one `SELECT`. Only for a scope whose enclosing query
+    /// restates the order in an `ORDER BY` of its own, since the derived table
+    /// does not carry its order out.
+    fn limited_relation_through_sort_of(plan: &LogicalPlan) -> Option<TableReference> {
+        if let LogicalPlan::Limit(limit) = plan
+            && let LogicalPlan::Sort(sort) = limit.input.as_ref()
+        {
+            return Self::scanned_relation_of(sort.input.as_ref());
+        }
+        Self::limited_relation_of(plan)
+    }
+
     /// Derives a `Limit` that is a join input.
     ///
     /// Over one scan it takes the scan's own name, so the enclosing join's
@@ -2786,7 +2807,7 @@ impl Unparser<'_> {
         // (`SELECT 1 FROM b LIMIT n`) keeps its cardinality, as before.
         let projects_nothing = plan.schema().fields().is_empty();
         if Self::limited_relation_of(plan).is_some() && !projects_nothing {
-            return self.derive_row_limited_scope(plan, select, relation);
+            return self.derive_row_limited_scope(plan, select, relation, false);
         }
         if select.already_projected() {
             // The derived table hides every relation inside it, so an output
@@ -3400,35 +3421,7 @@ impl Unparser<'_> {
                 Ok(())
             }
             LogicalPlan::Projection(p) => {
-                // Folding a rename removes the inner name the rename reads, and a
-                // clause a node above put on this query may read it: a filter on
-                // an aliased output is inlined into the `WHERE` as the inner name.
-                // So renames are folded only where this projection opens its own
-                // query: no list taken, no clause (`DISTINCT`, `WHERE`, …) from a
-                // node above, no `ORDER BY` or row bound a limit moved up here
-                // would be reordered under or overwrite, and not a join input,
-                // whose limit needs a derived table of its own.
-                let opens_its_own_query = !select.already_projected()
-                    && select.holds_no_clause_before_limit()
-                    && !select.within_join_input()
-                    && query.as_ref().is_some_and(|query| {
-                        query.get_order_by().is_none() && !query.has_row_bound()
-                    });
-                let emitted_key = |name: &str| self.emitted_column_key(name);
-                let renames =
-                    opens_its_own_query.then_some(&emitted_key as EmittedKey<'_>);
-                if let Some(new_plan) =
-                    rewrite_plan_for_sort_on_non_projected_fields(p, renames, true)
-                {
-                    return self
-                        .select_to_sql_recursively(&new_plan, query, select, relation);
-                }
-                // The same fold, for a projection above the limit of the sorted
-                // projection, which only a fresh query can take.
-                if let Some(renames) = renames
-                    && let Some(new_plan) =
-                        rewrite_plan_for_projection_over_limited_sort(p, renames)
-                {
+                if let Some(new_plan) = rewrite_plan_for_sort_on_non_projected_fields(p) {
                     return self
                         .select_to_sql_recursively(&new_plan, query, select, relation);
                 }
@@ -3516,6 +3509,22 @@ impl Unparser<'_> {
                         columns,
                     );
                 }
+                // A projection over a row limit or sort (a Substrait root's
+                // renaming projection) reads what is below them as a named
+                // derived table, with the sort and the limit on this `SELECT`.
+                // Like the rescoped projection below, it replaces this one in
+                // place rather than through another recursive call.
+                let ordered = if unnest_input_type.is_none() {
+                    self.order_rows_of_derived_input(p, query, select)?
+                } else {
+                    None
+                };
+                let (plan, p) = match &ordered {
+                    Some(ordered @ LogicalPlan::Projection(ordered_projection)) => {
+                        (ordered, ordered_projection)
+                    }
+                    _ => (plan, p),
+                };
                 // A projection directly over another projection reads it as a
                 // derived table, so a reference qualified by a relation the
                 // inner projection reads is out of scope in this SELECT.
@@ -4181,7 +4190,7 @@ impl Unparser<'_> {
                 if (limit.fetch.is_some() || limit.skip.is_some())
                     && Self::row_limit_needs_own_scope(plan, select)?
                 {
-                    return self.derive_row_limited_scope(plan, select, relation);
+                    return self.derive_row_limited_scope(plan, select, relation, false);
                 }
                 // A row limit directly over another one shares this query's
                 // single `LIMIT`/`OFFSET`, so the two are combined into it.
@@ -4192,14 +4201,26 @@ impl Unparser<'_> {
                 // A row limit or `ORDER BY` already on this query came from a
                 // node above this one, so this limit runs first. One `SELECT`
                 // cannot state that: writing this limit would replace the
-                // outer one, or put the outer sort before it.
+                // outer one, or put the outer sort before it. The limited rows
+                // become a derived table under the name of the relation they
+                // scan, which the clauses already written still read. That
+                // table's order is lost, so it is taken only where the outer
+                // `ORDER BY` restates the order or the rows carry none.
                 if bounds_rows
-                    && query
-                        .as_ref()
-                        .is_some_and(|q| q.has_row_limit() || q.has_order_by())
+                    && let Some(q) = query.as_ref()
+                    && (q.has_row_limit() || q.has_order_by())
                 {
+                    let order_restated = q.has_order_by();
+                    if order_restated || !Self::carries_order(plan) {
+                        return self.derive_row_limited_scope(
+                            plan,
+                            select,
+                            relation,
+                            order_restated,
+                        );
+                    }
                     return not_impl_err!(
-                        "Unparsing a row limit below another row limit or sort in the same query is not supported"
+                        "Unparsing an ordered row limit below another row limit in the same query is not supported"
                     );
                 }
                 if let Some(fetch) = &limit.fetch {
@@ -4400,10 +4421,16 @@ impl Unparser<'_> {
                     // A row limit directly above this sort was merged with its
                     // fetch in the `Limit` arm, so a row limit or `ORDER BY`
                     // already on this query came from above another clause, and
-                    // this fetch runs first; see the `Limit` arm.
-                    if query_ref.has_row_limit() || query_ref.has_order_by() {
+                    // this fetch runs first. As in the `Limit` arm, the fetched
+                    // rows become a derived table named for the relation they
+                    // scan, where the outer `ORDER BY` restates their order.
+                    if query_ref.has_order_by() {
+                        return self
+                            .derive_row_limited_scope(plan, select, relation, true);
+                    }
+                    if query_ref.has_row_limit() {
                         return not_impl_err!(
-                            "Unparsing a sort's fetch below another row limit or sort in the same query is not supported"
+                            "Unparsing a sort's fetch below another row limit in the same query is not supported"
                         );
                     }
                     query_ref.limit(Some(ast::Expr::value(ast::Value::Number(
@@ -6099,6 +6126,274 @@ impl Unparser<'_> {
             other => Ok(Transformed::no(other)),
         })
         .data()
+    }
+
+    /// Aliases each unqualified column `plan`, a projection, passes through to
+    /// its own name. Returns `None` when there is nothing to alias.
+    ///
+    /// An unqualified column there names an output of a node below, such as an
+    /// aggregate's `sum(t.b)`, which the unparser writes as that node's
+    /// expression and leaves for the engine to name. A qualified one is written
+    /// as a column, under its own name.
+    fn alias_unqualified_columns(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+        let LogicalPlan::Projection(projection) = plan else {
+            return Ok(None);
+        };
+        let unqualified = |expr: &Expr| matches!(expr, Expr::Column(column) if column.relation.is_none());
+        if !projection.expr.iter().any(unqualified) {
+            return Ok(None);
+        }
+        let expr = projection
+            .expr
+            .iter()
+            .map(|expr| match expr {
+                Expr::Column(column) if column.relation.is_none() => {
+                    expr.clone().alias(column.name.clone())
+                }
+                expr => expr.clone(),
+            })
+            .collect();
+        Ok(Some(LogicalPlan::Projection(Projection::try_new(
+            expr,
+            Arc::clone(&projection.input),
+        )?)))
+    }
+
+    /// Whether `plan`'s rows come out in the order of a `Sort` below it: a sort
+    /// reached through nodes that keep their input's order.
+    fn carries_order(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::Sort(_) => true,
+            LogicalPlan::Projection(Projection { input, .. })
+            | LogicalPlan::Filter(datafusion_expr::Filter { input, .. })
+            | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
+            | LogicalPlan::Limit(datafusion_expr::Limit { input, .. }) => {
+                Self::carries_order(input)
+            }
+            _ => false,
+        }
+    }
+
+    /// Unparses a projection over a row limit, a sort, or a limit over a sort
+    /// (`Projection → Limit → Sort → X`, the shape a Substrait plan's root
+    /// projection takes over an `ORDER BY … LIMIT`) as one `SELECT` that reads
+    /// `X` as a named derived table, with the sort's `ORDER BY` and the limit's
+    /// `LIMIT`/`OFFSET` on that `SELECT`.
+    ///
+    /// Without this, the `Limit` and `Sort` arms derive the subtree under the
+    /// projection as a table with no name. The projection's references, still
+    /// qualified by a relation inside that table, then bind to nothing, and the
+    /// sort's order is lost: SQL does not carry a derived table's row order into
+    /// the query selecting from it.
+    ///
+    /// Every column the projection and the sort keys read is requalified onto
+    /// the derived table's alias. A qualified `ORDER BY` key names that table's
+    /// column, so no output alias of this `SELECT` can capture it, and every
+    /// output of `X` is computed once inside the derived table, so a key reading
+    /// a volatile output does not draw it again. A clause `X` carries (a
+    /// `HAVING`, a correlated predicate) stays inside the derived table, out of
+    /// reach of this `SELECT`'s aliases. A literal key orders nothing, and is
+    /// dropped rather than written where it would read as an output ordinal.
+    ///
+    /// Writes the clauses onto `query` and returns the projection to unparse in
+    /// place of `p`. Returns `None`, with nothing written, when the shape does
+    /// not apply or one of its parts is not addressable this way:
+    /// - the projection does not open this `SELECT`: a list is already taken, a
+    ///   node above put a clause on it that SQL evaluates before `LIMIT`, or
+    ///   an `ORDER BY` or row limit this one would have to replace or run
+    ///   under; or the `SELECT` is a join input, whose limit needs its own;
+    /// - `X` is not a projection or a scan, or carries an order a limit
+    ///   with no sort of its own keeps;
+    /// - `X` has no output, or two outputs of one name, which no qualified
+    ///   reference can tell apart;
+    /// - an expression holds a subquery, whose own references to `X` the
+    ///   requalification cannot reach;
+    /// - an outer reference is unqualified, or qualified by the alias, where a
+    ///   column of the derived table would capture it;
+    /// - the limit's bounds cannot be combined with the sort's fetch.
+    #[inline(never)]
+    fn order_rows_of_derived_input(
+        &self,
+        p: &Projection,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+    ) -> Result<Option<LogicalPlan>> {
+        let Some(query_ref) = query.as_mut() else {
+            return Ok(None);
+        };
+        if select.already_projected()
+            || select.within_join_input()
+            || !select.holds_no_clause_before_limit()
+            || query_ref.has_order_by()
+            || query_ref.has_row_limit()
+        {
+            return Ok(None);
+        }
+
+        let mut input = p.input.as_ref();
+        let limit = match input {
+            LogicalPlan::Limit(limit) => {
+                input = limit.input.as_ref();
+                Some(limit)
+            }
+            _ => None,
+        };
+        let sort = match input {
+            LogicalPlan::Sort(sort) => {
+                input = sort.input.as_ref();
+                Some(sort)
+            }
+            _ => None,
+        };
+        if limit.is_none() && sort.is_none() {
+            return Ok(None);
+        }
+        // Only a projection or a scan becomes the derived table: each is
+        // unparsed as one `SELECT` (or table) that keeps every clause below it
+        // inside the parentheses. A limit with no sort of its own keeps the
+        // rows in the order `input` already carries, which the derived table
+        // would lose.
+        if !matches!(
+            input,
+            LogicalPlan::Projection(_) | LogicalPlan::TableScan(_)
+        ) {
+            return Ok(None);
+        }
+        if (sort.is_none() && Self::carries_order(input)) || Self::contains_unnest(input)
+        {
+            return Ok(None);
+        }
+
+        // The rows the `SELECT` keeps: the limit's bounds, combined with the
+        // sort's fetch below them as the optimizer combines stacked limits.
+        let number =
+            |n: usize| ast::Expr::value(ast::Value::Number(n.to_string(), false));
+        let sort_fetch = sort.and_then(|sort| sort.fetch);
+        let (skip, fetch) = match limit {
+            Some(limit) => match (limit.get_skip_type()?, limit.get_fetch_type()?) {
+                (SkipType::Literal(skip), FetchType::Literal(fetch)) => {
+                    let (skip, fetch) = match sort_fetch {
+                        Some(sort_fetch) => {
+                            combine_limit(skip, fetch, 0, Some(sort_fetch))
+                        }
+                        None => (skip, fetch),
+                    };
+                    ((skip > 0).then(|| number(skip)), fetch.map(number))
+                }
+                _ if sort_fetch.is_some() => return Ok(None),
+                _ => (
+                    limit
+                        .skip
+                        .as_deref()
+                        .map(|skip| self.expr_to_sql(skip))
+                        .transpose()?,
+                    limit
+                        .fetch
+                        .as_deref()
+                        .map(|fetch| self.expr_to_sql(fetch))
+                        .transpose()?,
+                ),
+            },
+            None => (None, sort_fetch.map(number)),
+        };
+
+        let alias = if skip.is_some() || fetch.is_some() {
+            DERIVED_LIMIT_ALIAS
+        } else {
+            DERIVED_SORT_ALIAS
+        };
+        let keys: &[SortExpr] = sort.map_or(&[], |sort| sort.expr.as_slice());
+        for expr in p.expr.iter().chain(keys.iter().map(|key| &key.expr)) {
+            if expr_contains_subquery(expr) {
+                return Ok(None);
+            }
+            let mut capturable = false;
+            expr.apply(|e| {
+                if let Expr::OuterReferenceColumn(_, column) = e {
+                    capturable |= column
+                        .relation
+                        .as_ref()
+                        .is_none_or(|relation| relation.table() == alias);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            if capturable {
+                return Ok(None);
+            }
+        }
+
+        let input_schema = input.schema();
+        if input_schema.fields().is_empty() {
+            return Ok(None);
+        }
+        // The derived table is read by the names `input`'s schema reports, so
+        // its `SELECT` must give each column that name, not leave one for the
+        // engine to name (`sum(t.b)` is `sum` in PostgreSQL).
+        let named = name_derived_scope_outputs(input)?.unwrap_or_else(|| input.clone());
+        let named = Self::alias_unqualified_columns(&named)?.unwrap_or(named);
+        let Ok(derived) = SubqueryAlias::try_new(Arc::new(named), alias) else {
+            return Ok(None);
+        };
+        let derived_schema = Arc::clone(&derived.schema);
+        let requalify = |expr: Expr| {
+            expr.transform(|e| match e {
+                Expr::Column(column) => match input_schema.index_of_column(&column) {
+                    Ok(index) => Ok(Transformed::yes(Expr::Column(Column::from(
+                        derived_schema.qualified_field(index),
+                    )))),
+                    Err(_) => Ok(Transformed::no(Expr::Column(column))),
+                },
+                other => Ok(Transformed::no(other)),
+            })
+            .data()
+        };
+
+        let keys = keys
+            .iter()
+            .filter(|key| !matches!(key.expr, Expr::Literal(..)))
+            .map(|key| {
+                Ok(SortExpr {
+                    expr: requalify(key.expr.clone())?,
+                    ..key.clone()
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Keep each output under the name the enclosing scope refers to it by.
+        let exprs = p
+            .expr
+            .iter()
+            .zip(p.schema.fields())
+            .map(|(expr, field)| {
+                let expr = requalify(expr.clone())?;
+                let emitted_name = match &expr {
+                    Expr::Column(column) => column.name.clone(),
+                    Expr::Alias(alias) => alias.name.clone(),
+                    other => other.schema_name().to_string(),
+                };
+                Ok(if emitted_name == *field.name() {
+                    expr
+                } else {
+                    expr.alias(field.name())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let projection =
+            Projection::try_new(exprs, Arc::new(LogicalPlan::SubqueryAlias(derived)))?;
+
+        if !keys.is_empty() {
+            query_ref.order_by(self.sorts_to_sql(&keys)?);
+            for key in &keys {
+                select.note_clause_outer_references(&key.expr);
+            }
+        }
+        query_ref.limit(fetch);
+        if let Some(skip) = skip {
+            query_ref.offset(Some(ast::Offset {
+                rows: ast::OffsetRows::None,
+                value: skip,
+            }));
+        }
+        Ok(Some(LogicalPlan::Projection(projection)))
     }
 
     /// Rewrites `outer`, a projection whose input is another projection, so its
