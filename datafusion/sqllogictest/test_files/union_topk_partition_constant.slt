@@ -23,8 +23,8 @@
 # prunes the tag=1 rows that sort first, and the query returns only tag=2 rows.
 ##########
 
-statement ok
-set datafusion.execution.target_partitions = 4;
+# The test runner plans with 4 target partitions, so each branch of the union
+# below spans several partitions.
 
 statement ok
 set datafusion.explain.physical_plan_only = true;
@@ -60,6 +60,17 @@ EXPLAIN SELECT status, priority FROM (
   SELECT status, 2 AS priority FROM orders
 ) c ORDER BY priority, status LIMIT 3;
 ----
+physical_plan
+01)SortPreservingMergeExec: [priority@1 ASC NULLS LAST, status@0 ASC NULLS LAST], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[priority@1 ASC NULLS LAST, status@0 ASC NULLS LAST], preserve_partitioning=[true], sort_prefix=[priority@1 ASC NULLS LAST]
+03)----UnionExec
+04)------ProjectionExec: expr=[status@0 as status, 1 as priority]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[status@0 as status], aggr=[]
+06)----------RepartitionExec: partitioning=Hash([status@0], 4), input_partitions=4
+07)------------AggregateExec: mode=Partial, gby=[status@0 as status], aggr=[]
+08)--------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+09)----------------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/2.parquet]]}, projection=[status], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+10)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/2.parquet]]}, projection=[status, 2 as priority], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 
 query TI
 SELECT status, priority FROM (
@@ -129,6 +140,3 @@ DROP TABLE orders;
 
 statement ok
 reset datafusion.explain.physical_plan_only;
-
-statement ok
-reset datafusion.execution.target_partitions;
