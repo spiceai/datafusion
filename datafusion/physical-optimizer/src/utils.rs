@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use datafusion_common::Result;
 use datafusion_physical_expr::{
-    AcrossPartitions, Distribution, LexOrdering, LexRequirement, PhysicalSortRequirement,
+    AcrossPartitions, Distribution, LexOrdering, LexRequirement,
 };
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
@@ -31,29 +31,33 @@ use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
-/// Drops the sort keys that are the same constant in every partition of
-/// `node`, since they cannot change the order of any rows.
+/// Builds the ordering of a sort placed above `plan` from `sort_requirements`,
+/// leaving out the requirements whose expression is constant in `plan`'s
+/// output.
 ///
-/// A key that is constant only within each partition
-/// ([`AcrossPartitions::Heterogeneous`], for example a literal tag on each
-/// branch of a `UNION ALL`) is kept. A partition-preserving `SortExec` with
-/// a fetch shares one TopK threshold (and the dynamic filter it pushes down)
-/// across all its partitions. Without the key, a threshold learned in one
-/// partition would prune rows that another partition must return to the
-/// merge above, which still orders by that key.
-fn retain_non_uniform_constants<T>(
-    node: &PlanContext<T>,
+/// A constant with the same value in every partition
+/// ([`AcrossPartitions::Uniform`]) is always left out. A constant whose value
+/// differs between partitions ([`AcrossPartitions::Heterogeneous`]) is left out
+/// only when `keep_heterogeneous` is false. Callers set it when an operator
+/// compares rows from different partitions on this ordering, since there the
+/// constant still decides the order. `EquivalenceGroup::is_uniform_constant`
+/// makes the same distinction when it normalizes orderings (#23528).
+fn ordering_without_constants(
+    plan: &dyn ExecutionPlan,
     sort_requirements: LexRequirement,
-) -> Vec<PhysicalSortRequirement> {
-    let eq_properties = node.plan.equivalence_properties();
-    let mut sort_reqs: Vec<_> = sort_requirements.into();
-    sort_reqs.retain(|sort_expr| {
-        !matches!(
-            eq_properties.is_expr_constant(&sort_expr.expr),
-            Some(AcrossPartitions::Uniform(_))
-        )
-    });
-    sort_reqs
+    keep_heterogeneous: bool,
+) -> Option<LexOrdering> {
+    let eq_properties = plan.equivalence_properties();
+    let sort_exprs = sort_requirements
+        .into_iter()
+        .filter(|req| match eq_properties.is_expr_constant(&req.expr) {
+            None => true,
+            Some(AcrossPartitions::Heterogeneous) => keep_heterogeneous,
+            Some(AcrossPartitions::Uniform(_)) => false,
+        })
+        .map(Into::into)
+        .collect::<Vec<_>>();
+    LexOrdering::new(sort_exprs)
 }
 
 /// This utility function adds a `SortExec` above an operator according to the
@@ -67,13 +71,19 @@ pub fn add_sort_above<T: Clone + Default>(
     sort_requirements: LexRequirement,
     fetch: Option<usize>,
 ) -> PlanContext<T> {
-    let sort_reqs = retain_non_uniform_constants(&node, sort_requirements);
-    let sort_exprs = sort_reqs.into_iter().map(Into::into).collect::<Vec<_>>();
-    let Some(ordering) = LexOrdering::new(sort_exprs) else {
+    let preserve_partitioning = node.plan.output_partitioning().partition_count() > 1;
+    // The partitions of a `SortExec` with a fetch and `preserve_partitioning`
+    // share one TopK threshold, which compares rows across partitions.
+    let keep_heterogeneous = preserve_partitioning && fetch.is_some();
+    let Some(ordering) = ordering_without_constants(
+        node.plan.as_ref(),
+        sort_requirements,
+        keep_heterogeneous,
+    ) else {
         return node;
     };
     let mut new_sort = SortExec::new(ordering, Arc::clone(&node.plan)).with_fetch(fetch);
-    if node.plan.output_partitioning().partition_count() > 1 {
+    if preserve_partitioning {
         new_sort = new_sort.with_preserve_partitioning(true);
     }
     PlanContext::new(Arc::new(new_sort), T::default(), vec![node])
@@ -89,13 +99,22 @@ pub fn add_sort_above_with_distribution<T: Clone + Default>(
     fetch: Option<usize>,
     required_distribution: &Distribution,
 ) -> PlanContext<T> {
-    let sort_reqs = retain_non_uniform_constants(&node, sort_requirements);
-    let sort_exprs = sort_reqs.into_iter().map(Into::into).collect::<Vec<_>>();
-    let Some(ordering) = LexOrdering::new(sort_exprs) else {
-        return node;
-    };
     let input_has_multiple_partitions =
         node.plan.output_partitioning().partition_count() > 1;
+    let add_merge = matches!(required_distribution, Distribution::SinglePartition)
+        && input_has_multiple_partitions;
+    // A merge compares rows across partitions, and so do the partitions of a
+    // `SortExec` with a fetch and `preserve_partitioning`, which share one TopK
+    // threshold. Both use this ordering.
+    let keep_heterogeneous =
+        input_has_multiple_partitions && (fetch.is_some() || add_merge);
+    let Some(ordering) = ordering_without_constants(
+        node.plan.as_ref(),
+        sort_requirements,
+        keep_heterogeneous,
+    ) else {
+        return node;
+    };
 
     let mut new_sort =
         SortExec::new(ordering.clone(), Arc::clone(&node.plan)).with_fetch(fetch);
@@ -107,9 +126,7 @@ pub fn add_sort_above_with_distribution<T: Clone + Default>(
 
     // If the parent requires SinglePartition and the input has multiple partitions,
     // wrap the partition-preserving sort in SortPreservingMergeExec.
-    if matches!(required_distribution, Distribution::SinglePartition)
-        && input_has_multiple_partitions
-    {
+    if add_merge {
         PlanContext::new(
             Arc::new(
                 SortPreservingMergeExec::new(ordering, Arc::clone(&sort_node.plan))
@@ -177,4 +194,146 @@ pub fn is_repartition(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// i.e. either a [`LocalLimitExec`] or a [`GlobalLimitExec`].
 pub fn is_limit(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::ScalarValue;
+    use datafusion_physical_expr::PhysicalSortExpr;
+    use datafusion_physical_expr::expressions::{col, lit};
+    use datafusion_physical_plan::empty::EmptyExec;
+    use datafusion_physical_plan::projection::ProjectionExec;
+
+    /// `UnionExec` of one `SELECT <c> AS c0, id AS c1` arm per constant, so
+    /// `c0` is constant in every partition, and differs between them unless
+    /// the constants are equal.
+    fn union_of_constants(constants: &[i64]) -> Arc<dyn ExecutionPlan> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let arms = constants
+            .iter()
+            .map(|c| {
+                let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+                let exprs = vec![
+                    (lit(ScalarValue::Int64(Some(*c))), "c0".to_string()),
+                    (col("id", &schema).unwrap(), "c1".to_string()),
+                ];
+                Arc::new(ProjectionExec::try_new(exprs, input).unwrap())
+                    as Arc<dyn ExecutionPlan>
+            })
+            .collect();
+        UnionExec::try_new(arms).unwrap()
+    }
+
+    /// The requirement `c0 ASC, c1 ASC` on `plan`.
+    fn c0_c1(plan: &Arc<dyn ExecutionPlan>) -> LexRequirement {
+        let schema = plan.schema();
+        LexRequirement::new(["c0", "c1"].map(|name| {
+            PhysicalSortExpr::new_default(col(name, &schema).unwrap()).into()
+        }))
+        .unwrap()
+    }
+
+    fn columns(ordering: &LexOrdering) -> Vec<String> {
+        ordering.iter().map(|e| e.expr.to_string()).collect()
+    }
+
+    /// The ordering of the `SortExec` and of the `SortPreservingMergeExec`, if
+    /// any, at the top of `plan`.
+    fn orderings(plan: &Arc<dyn ExecutionPlan>) -> (Vec<String>, Option<Vec<String>>) {
+        if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
+            let (sort, _) = orderings(merge.input());
+            return (sort, Some(columns(merge.expr())));
+        }
+        let sort = plan.downcast_ref::<SortExec>().unwrap();
+        (columns(sort.expr()), None)
+    }
+
+    fn sort_above(
+        plan: Arc<dyn ExecutionPlan>,
+        fetch: Option<usize>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let reqs = c0_c1(&plan);
+        add_sort_above(PlanContext::<()>::new_default(plan), reqs, fetch).plan
+    }
+
+    fn sort_above_with_distribution(
+        plan: Arc<dyn ExecutionPlan>,
+        fetch: Option<usize>,
+        distribution: Distribution,
+    ) -> Arc<dyn ExecutionPlan> {
+        let reqs = c0_c1(&plan);
+        let node = PlanContext::<()>::new_default(plan);
+        add_sort_above_with_distribution(node, reqs, fetch, &distribution).plan
+    }
+
+    #[test]
+    fn partitioned_top_k_keeps_a_constant_that_differs_between_partitions() {
+        let c0_c1 = vec!["c0@0".to_string(), "c1@1".to_string()];
+        assert_eq!(
+            orderings(&sort_above(union_of_constants(&[5, 1]), Some(2))),
+            (c0_c1.clone(), None)
+        );
+        assert_eq!(
+            orderings(&sort_above_with_distribution(
+                union_of_constants(&[5, 1]),
+                Some(2),
+                Distribution::UnspecifiedDistribution,
+            )),
+            (c0_c1, None)
+        );
+    }
+
+    #[test]
+    fn merge_keeps_a_constant_that_differs_between_partitions() {
+        let c0_c1 = vec!["c0@0".to_string(), "c1@1".to_string()];
+        for fetch in [None, Some(2)] {
+            assert_eq!(
+                orderings(&sort_above_with_distribution(
+                    union_of_constants(&[5, 1]),
+                    fetch,
+                    Distribution::SinglePartition,
+                )),
+                (c0_c1.clone(), Some(c0_c1.clone())),
+                "fetch {fetch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sort_without_fetch_or_merge_drops_a_constant_that_differs_between_partitions() {
+        let c1 = vec!["c1@1".to_string()];
+        assert_eq!(
+            orderings(&sort_above(union_of_constants(&[5, 1]), None)),
+            (c1.clone(), None)
+        );
+        assert_eq!(
+            orderings(&sort_above_with_distribution(
+                union_of_constants(&[5, 1]),
+                None,
+                Distribution::UnspecifiedDistribution,
+            )),
+            (c1, None)
+        );
+    }
+
+    #[test]
+    fn sort_drops_a_constant_with_the_same_value_in_every_partition() {
+        let c1 = vec!["c1@1".to_string()];
+        assert_eq!(
+            orderings(&sort_above(union_of_constants(&[1, 1]), Some(2))),
+            (c1.clone(), None)
+        );
+        assert_eq!(
+            orderings(&sort_above_with_distribution(
+                union_of_constants(&[1, 1]),
+                Some(2),
+                Distribution::SinglePartition,
+            )),
+            (c1.clone(), Some(c1))
+        );
+    }
 }
