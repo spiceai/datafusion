@@ -343,6 +343,45 @@ pub trait Dialect: Send + Sync {
         Some(at_time_zone_to_ast(input, tz))
     }
 
+    /// [`Self::timestamp_at_time_zone_to_sql`], given the type the cast's input
+    /// resolves to.
+    ///
+    /// `CAST(expr AS Timestamp(_, Some(tz)))` means two different things. A
+    /// zone-less input is read as a wall-clock time in `tz`, which makes it an
+    /// instant. A timezone-aware input already is an instant, and the cast only
+    /// changes the zone it is shown in. `AT TIME ZONE` does not keep that split on
+    /// every engine: in PostgreSQL, `timestamptz AT TIME ZONE 'UTC'` turns the
+    /// instant into a zone-less wall-clock `timestamp`, and comparing that with a
+    /// `timestamptz` reads it back in the session `TimeZone`. A dialect that has
+    /// to render the two inputs differently overrides this method.
+    ///
+    /// `input_type` is the input's logical type: from the schema the unparser was
+    /// given, or provable from the expression itself. It is `None` when the type
+    /// is not provable, as for a column unparsed without a schema. It says what
+    /// the input means, not how the dialect wrote it: a nested cast and a zoned
+    /// literal both resolve to a timezone-aware type even when this dialect wrote
+    /// zone-less SQL for them. An override that relies on the type should also
+    /// look at `input`, the SQL already written for the input.
+    ///
+    /// Returning `None` falls back to the cast rendering of
+    /// [`Self::timestamp_cast_dtype`], as [`Self::timestamp_at_time_zone_to_sql`]
+    /// does. Only `tz` has been checked for characters a SQL string literal cannot
+    /// hold, so an override that writes a zone taken from `input_type` into the SQL
+    /// has to check that zone itself.
+    ///
+    /// The default ignores `input_type` and returns
+    /// [`Self::timestamp_at_time_zone_to_sql`], so a dialect that does not
+    /// override this method renders every cast as before.
+    fn timestamp_at_time_zone_to_sql_with_input_type(
+        &self,
+        input: ast::Expr,
+        input_type: Option<&DataType>,
+        tz: &str,
+    ) -> Option<ast::Expr> {
+        let _ = input_type;
+        self.timestamp_at_time_zone_to_sql(input, tz)
+    }
+
     /// The SQL type to use for Arrow Date32 unparsing
     /// Most dialects use Date, but some, like SQLite require TEXT
     fn date32_cast_dtype(&self) -> ast::DataType {

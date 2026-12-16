@@ -1759,9 +1759,12 @@ impl Unparser<'_> {
                     "A time zone that holds a quote or a backslash cannot be written as SQL"
                 );
             }
-            if let Some(at_tz) = self
-                .dialect
-                .timestamp_at_time_zone_to_sql(inner_expr.clone(), tz.as_ref())
+            if let Some(at_tz) =
+                self.dialect.timestamp_at_time_zone_to_sql_with_input_type(
+                    inner_expr.clone(),
+                    self.resolved_data_type(expr).as_ref(),
+                    tz.as_ref(),
+                )
             {
                 return Ok(at_tz);
             }
@@ -2660,7 +2663,7 @@ mod tests {
     use crate::unparser::dialect::{
         BigQueryDialect, CharacterLengthStyle, CustomDialect, CustomDialectBuilder,
         DateFieldExtractStyle, DefaultDialect, Dialect, DuckDBDialect, PostgreSqlDialect,
-        ScalarFnToSqlHandler, TimezoneCastStyle,
+        ScalarFnToSqlHandler, SnowflakeDialect, TimezoneCastStyle,
     };
 
     use super::*;
@@ -3286,6 +3289,161 @@ mod tests {
             "mql_at AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles'"
         );
         Ok(())
+    }
+
+    #[test]
+    fn at_time_zone_hook_receives_the_cast_input_type() -> Result<()> {
+        /// Records the input type of each call, and renders as the default does.
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<Vec<Option<DataType>>>);
+        impl Dialect for Recording {
+            fn identifier_quote_style(&self, _: &str) -> Option<char> {
+                None
+            }
+
+            fn timestamp_at_time_zone_to_sql_with_input_type(
+                &self,
+                input: ast::Expr,
+                input_type: Option<&DataType>,
+                tz: &str,
+            ) -> Option<ast::Expr> {
+                self.0.lock().unwrap().push(input_type.cloned());
+                self.timestamp_at_time_zone_to_sql(input, tz)
+            }
+        }
+
+        /// Writes a timezone-aware input as the plain cast, which keeps its
+        /// instant, and any other input with `AT TIME ZONE`.
+        struct PlainCastForTimezoneAware;
+        impl Dialect for PlainCastForTimezoneAware {
+            fn identifier_quote_style(&self, _: &str) -> Option<char> {
+                None
+            }
+
+            fn timestamp_at_time_zone_to_sql_with_input_type(
+                &self,
+                input: ast::Expr,
+                input_type: Option<&DataType>,
+                tz: &str,
+            ) -> Option<ast::Expr> {
+                match input_type {
+                    Some(DataType::Timestamp(_, Some(_))) => None,
+                    _ => self.timestamp_at_time_zone_to_sql(input, tz),
+                }
+            }
+        }
+
+        let to_utc = |column: &str| {
+            Expr::Cast(Cast::new(
+                Box::new(col(column)),
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            ))
+        };
+        let schema = Arc::new(datafusion_common::DFSchema::try_from(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new(
+                "nts",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+        ]))?);
+
+        // The hook receives each column's type from the schema, and `None` without one.
+        let recording = Recording::default();
+        let unparser = Unparser::new(&recording).with_schema(Arc::clone(&schema));
+        for column in ["ts", "nts"] {
+            assert_eq!(
+                unparser.expr_to_sql(&to_utc(column))?.to_string(),
+                format!("{column} AT TIME ZONE 'UTC'")
+            );
+        }
+        Unparser::new(&recording).expr_to_sql(&to_utc("ts"))?;
+        assert_eq!(
+            *recording.0.lock().unwrap(),
+            vec![
+                Some(DataType::Timestamp(
+                    TimeUnit::Microsecond,
+                    Some("UTC".into())
+                )),
+                Some(DataType::Timestamp(TimeUnit::Microsecond, None)),
+                None,
+            ]
+        );
+
+        // A dialect that opts in can write the two columns differently.
+        let opted_in = PlainCastForTimezoneAware;
+        let unparser = Unparser::new(&opted_in).with_schema(Arc::clone(&schema));
+        assert_eq!(
+            unparser.expr_to_sql(&to_utc("ts"))?.to_string(),
+            "CAST(ts AS TIMESTAMP WITH TIME ZONE)"
+        );
+        assert_eq!(
+            unparser.expr_to_sql(&to_utc("nts"))?.to_string(),
+            "nts AT TIME ZONE 'UTC'"
+        );
+
+        // A dialect that does not override the method writes both as before.
+        let unparser = Unparser::new(&DefaultDialect {}).with_schema(schema);
+        for column in ["ts", "nts"] {
+            assert_eq!(
+                unparser.expr_to_sql(&to_utc(column))?.to_string(),
+                format!("{column} AT TIME ZONE 'UTC'")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn at_time_zone_hook_with_input_type_defaults_to_the_hook_without_it() {
+        let dialects: Vec<Box<dyn Dialect>> = vec![
+            Box::new(DefaultDialect {}),
+            Box::new(PostgreSqlDialect {}),
+            Box::new(MySqlDialect {}),
+            Box::new(SqliteDialect {}),
+            Box::new(DuckDBDialect::new()),
+            Box::new(BigQueryDialect::new()),
+            Box::new(SnowflakeDialect::new()),
+            Box::new(CustomDialect::default()),
+            Box::new(
+                CustomDialectBuilder::new()
+                    .with_timezone_cast_style(TimezoneCastStyle::ConvertTimezone)
+                    .build(),
+            ),
+            Box::new(
+                CustomDialectBuilder::new()
+                    .with_timezone_cast_style(TimezoneCastStyle::Cast)
+                    .build(),
+            ),
+        ];
+        let input_types = [
+            None,
+            Some(DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            Some(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some("UTC".into()),
+            )),
+            Some(DataType::Utf8),
+        ];
+        let input = || ast::Expr::Identifier(Ident::new("a"));
+        for dialect in &dialects {
+            for tz in ["UTC", "+00:00", "America/Los_Angeles", "+05:30"] {
+                for input_type in &input_types {
+                    assert_eq!(
+                        dialect.timestamp_at_time_zone_to_sql_with_input_type(
+                            input(),
+                            input_type.as_ref(),
+                            tz
+                        ),
+                        dialect.timestamp_at_time_zone_to_sql(input(), tz),
+                        "{tz} {input_type:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
