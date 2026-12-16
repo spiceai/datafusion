@@ -22341,3 +22341,92 @@ fn test_rename_does_not_capture_a_correlated_having() -> Result<()> {
     assert_snapshot!(plan_to_sql(&plan)?, @"SELECT o.s, (SELECT derived_sort.r AS s FROM (SELECT sum(u.a) AS r FROM u HAVING (s > 10)) AS derived_sort ORDER BY derived_sort.r ASC NULLS FIRST) AS pick FROM o");
     Ok(())
 }
+
+/// The review's exact shapes for a key that a rename could capture once
+/// aggregate resolution strips its qualifier: grouping aliases over a derived
+/// input, an unqualified 63-byte name from a derived input under PostgreSQL, and
+/// a constant grouping output. Each key reads the derived table by its qualified
+/// name, so no output alias can stand in for it.
+#[test]
+fn test_keys_resolved_through_an_aggregate_are_read_from_the_derived_table() -> Result<()>
+{
+    let plan = table_scan(Some("t"), &int32_schema(&["k", "v"]), None)?
+        .project(vec![col("t.k"), col("t.v")])?
+        .aggregate(
+            vec![col("t.k").alias("g"), col("t.v").alias("h")],
+            Vec::<Expr>::new(),
+        )?
+        .project(vec![col("g"), col("h")])?
+        .sort(vec![col("g").sort(true, true)])?
+        .limit(0, Some(1))?
+        .project(vec![col("h").alias("k")])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT derived_limit.h AS k FROM (SELECT k AS g, v AS h FROM (SELECT t.k, t.v FROM t) GROUP BY k, v) AS derived_limit ORDER BY derived_limit.g ASC NULLS FIRST LIMIT 1");
+
+    let n = "n".repeat(63);
+    let plan = table_scan(Some("t"), &int32_schema(&["a", "b"]), None)?
+        .project(vec![col("t.a").alias(n.as_str()), col("t.b").alias("v")])?
+        .sort(vec![col(n.as_str()).sort(true, true)])?
+        .limit(0, Some(1))?
+        .project(vec![col("v").alias(format!("{n}x"))])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "derived_limit"."v" AS "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnx" FROM (SELECT "t"."a" AS "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "t"."b" AS "v" FROM "t") AS "derived_limit" ORDER BY "derived_limit"."nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn" ASC NULLS FIRST LIMIT 1"#
+    );
+
+    let plan = table_scan(Some("t"), &int32_schema(&["a", "b"]), None)?
+        .aggregate(vec![lit(1).alias("c")], vec![sum(col("t.a")).alias("s")])?
+        .project(vec![col("c"), col("s")])?
+        .sort(vec![col("c").sort(true, true), col("s").sort(false, false)])?
+        .limit(0, Some(1))?
+        .project(vec![col("s")])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT derived_limit.s FROM (SELECT 1 AS c, sum(t.a) AS s FROM t GROUP BY CAST(1 AS INTEGER)) AS derived_limit ORDER BY derived_limit.c ASC NULLS FIRST, derived_limit.s DESC NULLS LAST LIMIT 1");
+    Ok(())
+}
+
+/// The correlated `HAVING` stays inside the derived table under a row limit
+/// too, where the rename above cannot capture `s`.
+#[test]
+fn test_rename_does_not_capture_a_correlated_having_under_a_limit() -> Result<()> {
+    let outer_s = || out_ref_col(DataType::Int64, "s");
+    let inner = table_scan(Some("u"), &int32_schema(&["a"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![sum(col("u.a")).alias("r")])?
+        .filter(outer_s().gt(lit(10i64)))?
+        .project(vec![col("r")])?
+        .sort(vec![col("r").sort(true, true)])?
+        .limit(0, Some(1))?
+        .project(vec![col("r").alias("s")])?
+        .build()?;
+    let plan = table_scan(Some("o"), &int32_schema(&["s"]), None)?
+        .project(vec![
+            col("o.s"),
+            Expr::ScalarSubquery(datafusion_expr::Subquery {
+                subquery: Arc::new(inner),
+                outer_ref_columns: vec![outer_s()],
+                spans: datafusion_common::Spans::new(),
+            })
+            .alias("pick"),
+        ])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT o.s, (SELECT derived_limit.r AS s FROM (SELECT sum(u.a) AS r FROM u HAVING (s > 10)) AS derived_limit ORDER BY derived_limit.r ASC NULLS FIRST LIMIT 1) AS pick FROM o");
+    Ok(())
+}
+
+/// A constant grouping key that the projection above drops: written bare, both
+/// `GROUP BY 1` and `ORDER BY 1` read as an ordinal of `sum(t.a)`, which
+/// engines refuse in `GROUP BY` and sort by in `ORDER BY`. The aliased constant
+/// is cast in `GROUP BY` like a bare one, and the key that resolves to it is
+/// dropped, since it orders nothing.
+#[test]
+fn test_dropped_constant_grouping_key_is_not_an_ordinal() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["a", "b"]), None)?
+        .aggregate(vec![lit(1).alias("c")], vec![sum(col("t.a")).alias("s")])?
+        .sort(vec![col("c").sort(true, true), col("s").sort(false, false)])?
+        .limit(0, Some(1))?
+        .project(vec![col("s")])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT sum(t.a) AS s FROM t GROUP BY CAST(1 AS INTEGER) ORDER BY sum(t.a) DESC NULLS LAST LIMIT 1");
+    Ok(())
+}

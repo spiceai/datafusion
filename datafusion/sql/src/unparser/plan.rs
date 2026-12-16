@@ -3304,6 +3304,9 @@ impl Unparser<'_> {
     /// a grouped aggregate into a global one: over an empty input the first
     /// yields no rows and the second yields a row of zeros.
     ///
+    /// A literal under an alias (`1 AS c`) is the same constant key: the alias
+    /// names the output, not the grouping, and is not written in `GROUP BY`.
+    ///
     /// Each key is first normalized for `scope`, so a key whose input is a
     /// derived projection does not carry an out-of-scope qualifier.
     fn group_by_keys(
@@ -3315,15 +3318,15 @@ impl Unparser<'_> {
             .group_expr
             .iter()
             .cloned()
-            .map(|expr| match scope.normalize(expr)? {
+            .map(|expr| match Self::peel_aliases(&scope.normalize(expr)?) {
                 Expr::Literal(value, metadata) => {
                     let data_type = value.data_type();
                     self.expr_to_sql(&Expr::Cast(Cast::new(
-                        Box::new(Expr::Literal(value, metadata)),
+                        Box::new(Expr::Literal(value.clone(), metadata.clone())),
                         data_type,
                     )))
                 }
-                expr => self.expr_to_sql(&expr),
+                expr => self.expr_to_sql(expr),
             })
             .collect()
     }
@@ -3831,7 +3834,7 @@ impl Unparser<'_> {
                     } else {
                         sort.expr.clone()
                     };
-                    query_ref.order_by(self.sorts_to_sql(&sort_exprs)?);
+                    query_ref.order_by(self.order_by_to_sql(&sort_exprs)?);
                     for sort_expr in &sort_exprs {
                         select.note_clause_outer_references(&sort_expr.expr);
                     }
@@ -4476,7 +4479,7 @@ impl Unparser<'_> {
                 // the fetch check above refuse one), so it decides the order and
                 // this sort's is not written over it.
                 if !query_ref.has_order_by() {
-                    query_ref.order_by(self.sorts_to_sql(&sort_exprs)?);
+                    query_ref.order_by(self.order_by_to_sql(&sort_exprs)?);
                     for sort_expr in &sort_exprs {
                         select.note_clause_outer_references(&sort_expr.expr);
                     }
@@ -5791,7 +5794,7 @@ impl Unparser<'_> {
                 // check above and the `Limit` arm), so it decides the order and
                 // this sort's is not written over it.
                 if !query_ref.has_order_by() {
-                    query_ref.order_by(self.sorts_to_sql(&sort_exprs)?);
+                    query_ref.order_by(self.order_by_to_sql(&sort_exprs)?);
                 }
                 self.peel_to_unnest_with_modifiers(
                     sort.input.as_ref(),
@@ -6159,6 +6162,20 @@ impl Unparser<'_> {
         )?)))
     }
 
+    /// `expr` with any aliases around it removed.
+    fn peel_aliases(mut expr: &Expr) -> &Expr {
+        while let Expr::Alias(alias) = expr {
+            expr = alias.expr.as_ref();
+        }
+        expr
+    }
+
+    /// Whether a sort key is a constant, aliased or not: it orders nothing, and
+    /// a bare integer in `ORDER BY` reads as a select-list ordinal.
+    fn is_constant_key(expr: &Expr) -> bool {
+        matches!(Self::peel_aliases(expr), Expr::Literal(..))
+    }
+
     /// Whether `plan`'s rows come out in the order of a `Sort` below it: a sort
     /// reached through nodes that keep their input's order.
     fn carries_order(plan: &LogicalPlan) -> bool {
@@ -6350,7 +6367,6 @@ impl Unparser<'_> {
 
         let keys = keys
             .iter()
-            .filter(|key| !matches!(key.expr, Expr::Literal(..)))
             .map(|key| {
                 Ok(SortExpr {
                     expr: requalify(key.expr.clone())?,
@@ -6381,7 +6397,7 @@ impl Unparser<'_> {
             Projection::try_new(exprs, Arc::new(LogicalPlan::SubqueryAlias(derived)))?;
 
         if !keys.is_empty() {
-            query_ref.order_by(self.sorts_to_sql(&keys)?);
+            query_ref.order_by(self.order_by_to_sql(&keys)?);
             for key in &keys {
                 select.note_clause_outer_references(&key.expr);
             }
@@ -6888,6 +6904,25 @@ impl Unparser<'_> {
                 Ok(ast::SelectItem::UnnamedExpr(inner))
             }
         }
+    }
+
+    /// A query's `ORDER BY` keys, without the keys that resolve to a constant.
+    ///
+    /// A constant key orders nothing, and written as a bare integer it is a
+    /// select-list ordinal: with a grouping output `1 AS c` projected away,
+    /// `ORDER BY 1` sorts by whatever output comes first. Some engines also
+    /// refuse a constant `ORDER BY` expression outright, so the key is dropped
+    /// rather than cast. With every key dropped the list is empty, and
+    /// [`QueryBuilder::order_by`] writes no `ORDER BY`.
+    ///
+    /// Not for `DISTINCT ON`, whose `ORDER BY` must lead with its keys as written.
+    fn order_by_to_sql(&self, sort_exprs: &[SortExpr]) -> Result<OrderByKind> {
+        let keys: Vec<SortExpr> = sort_exprs
+            .iter()
+            .filter(|sort_expr| !Self::is_constant_key(&sort_expr.expr))
+            .cloned()
+            .collect();
+        self.sorts_to_sql(&keys)
     }
 
     fn sorts_to_sql(&self, sort_exprs: &[SortExpr]) -> Result<OrderByKind> {

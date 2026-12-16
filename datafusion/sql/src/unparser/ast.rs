@@ -75,8 +75,13 @@ impl QueryBuilder {
     pub fn take_body(&mut self) -> Option<Box<ast::SetExpr>> {
         self.body.take()
     }
+    /// Sets the `ORDER BY`. An empty key list is no `ORDER BY`: SQL has no
+    /// clause with zero keys.
     pub fn order_by(&mut self, value: OrderByKind) -> &mut Self {
-        self.order_by_kind = Some(value);
+        self.order_by_kind = match value {
+            OrderByKind::Expressions(keys) if keys.is_empty() => None,
+            value => Some(value),
+        };
         self
     }
     pub fn get_order_by(&self) -> Option<OrderByKind> {
