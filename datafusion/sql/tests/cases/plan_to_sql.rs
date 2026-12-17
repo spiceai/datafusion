@@ -21490,6 +21490,268 @@ fn test_rename_beside_a_volatile_output_is_not_folded() -> Result<()> {
     Ok(())
 }
 
+/// A projection that reads the volatile output of [`volatile_projection`] twice, and
+/// the plain column beside it, over the row bounds `bound` puts on that projection.
+fn volatile_output_read_twice(
+    bound: impl FnOnce(LogicalPlanBuilder) -> Result<LogicalPlanBuilder>,
+) -> Result<LogicalPlan> {
+    bound(volatile_projection("t")?)?
+        .project(vec![
+            col("t.a").alias("k"),
+            col("r").alias("s"),
+            col("r").alias("u"),
+        ])?
+        .build()
+}
+
+/// MySQL and SQLite flatten a derived table into the query selecting from it and
+/// evaluate a volatile output once per reference, so `s` and `u` below would differ.
+/// Neither flattens it while the row limit is beside the volatile call and on the
+/// query above, so the bounds stay inside and the `ORDER BY` and `LIMIT` are restated.
+#[test]
+fn test_row_limit_stays_beside_a_volatile_output_where_the_engine_flattens() -> Result<()>
+{
+    let plan = volatile_output_read_twice(|rows| {
+        rows.sort(vec![col("t.a").sort(true, false)])?
+            .limit(0, Some(10))
+    })?;
+    assert_snapshot!(
+        Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    assert_snapshot!(
+        Unparser::new(&SqliteDialect {}).plan_to_sql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC NULLS LAST LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC NULLS LAST LIMIT 10"
+    );
+    // A dialect opts in by answering for its engine, not by its name.
+    let flattening = CustomDialectBuilder::new()
+        .with_derived_table_evaluates_volatile_outputs_once(false)
+        .build();
+    assert_snapshot!(
+        Unparser::new(&flattening).plan_to_sql(&plan)?,
+        @"SELECT derived_limit.a AS k, derived_limit.r AS s, derived_limit.r AS u FROM (SELECT t.a, random() AS r FROM t ORDER BY t.a ASC NULLS LAST LIMIT 10) AS derived_limit ORDER BY derived_limit.a ASC NULLS LAST LIMIT 10"
+    );
+    // An engine that computes each output once needs no second set of bounds.
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "derived_limit"."a" AS "k", "derived_limit"."r" AS "s", "derived_limit"."r" AS "u" FROM (SELECT "derived_limit"."a", random() AS "r" FROM "t" AS "derived_limit") AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS LAST LIMIT 10"#
+    );
+    Ok(())
+}
+
+/// The derived table has already skipped the `OFFSET` rows, so the query above it
+/// restates the order and the row count and skips nothing.
+#[test]
+fn test_row_limit_beside_a_volatile_output_skips_rows_once() -> Result<()> {
+    let plan = volatile_output_read_twice(|rows| {
+        rows.sort(vec![col("t.a").sort(false, true)])?
+            .limit(2, Some(10))
+    })?;
+    assert_snapshot!(
+        Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` DESC LIMIT 10 OFFSET 2) AS `derived_limit` ORDER BY `derived_limit`.`a` DESC LIMIT 10"
+    );
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "derived_limit"."a" AS "k", "derived_limit"."r" AS "s", "derived_limit"."r" AS "u" FROM (SELECT "derived_limit"."a", random() AS "r" FROM "t" AS "derived_limit") AS "derived_limit" ORDER BY "derived_limit"."a" DESC NULLS FIRST LIMIT 10 OFFSET 2"#
+    );
+    Ok(())
+}
+
+/// Each way the plan states a row limit: a `Limit` with no sort, a `Sort` with a
+/// fetch, and a `Limit` over such a sort, whose bounds are combined.
+#[test]
+fn test_every_row_limit_stays_beside_a_volatile_output() -> Result<()> {
+    let by_a = || vec![col("t.a").sort(true, true)];
+    let mysql =
+        |plan: &LogicalPlan| Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(plan);
+
+    let plan = volatile_output_read_twice(|rows| rows.limit(0, Some(10)))?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` LIMIT 10) AS `derived_limit` LIMIT 10"
+    );
+    let plan = volatile_output_read_twice(|rows| rows.sort_with_limit(by_a(), Some(10)))?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    // Rows 4 to 10 of the ten the sort keeps.
+    let plan = volatile_output_read_twice(|rows| {
+        rows.sort_with_limit(by_a(), Some(10))?.limit(3, Some(20))
+    })?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 7 OFFSET 3) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 7"
+    );
+    // The derived table fetches a count only it draws.
+    let plan = volatile_output_read_twice(|rows| {
+        rows.limit_by_expr(None, Some(cast(random() * lit(10), DataType::Int64)))
+    })?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` LIMIT CAST((random() * 10) AS SIGNED)) AS `derived_limit` LIMIT 9223372036854775807"
+    );
+    // A sort with no row limit has no bounds to keep.
+    let plan = volatile_output_read_twice(|rows| rows.sort(by_a()))?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_sort`.`a` AS `k`, `derived_sort`.`r` AS `s`, `derived_sort`.`r` AS `u` FROM (SELECT `derived_sort`.`a`, random() AS `r` FROM `t` AS `derived_sort`) AS `derived_sort` ORDER BY `derived_sort`.`a` ASC"
+    );
+    Ok(())
+}
+
+/// The volatile call can be below the projection that becomes the derived table,
+/// which an engine flattens level by level, or inside a subquery, which
+/// `Expr::is_volatile` does not look into.
+#[test]
+fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
+    let mysql =
+        |plan: &LogicalPlan| Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(plan);
+    let read_twice = |rows: LogicalPlanBuilder| {
+        rows.sort(vec![col("a").sort(true, true)])?
+            .limit(0, Some(10))?
+            .project(vec![col("r").alias("s"), col("r").alias("u")])?
+            .build()
+    };
+
+    let plan = read_twice(volatile_projection("t")?.project(vec![col("a"), col("r")])?)?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t`) AS `derived_projection` ORDER BY `a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    let plan = read_twice(
+        volatile_projection("t")?
+            .project(vec![col("a"), (col("r") + lit(1)).alias("r")])?
+            .alias("q")?
+            .project(vec![col("q.a"), (col("q.r") * lit(2)).alias("r")])?,
+    )?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `q`.`a`, (`q`.`r` * 2) AS `r` FROM (SELECT `a`, (`r` + 1) AS `r` FROM (SELECT `q`.`a`, random() AS `r` FROM `t` AS `q`) AS `derived_projection`) AS `q` ORDER BY `q`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    let drawn = scalar_subquery(Arc::new(
+        LogicalPlanBuilder::empty(true)
+            .project(vec![random()])?
+            .build()?,
+    ));
+    let plan = read_twice(
+        table_scan(Some("t"), &int32_schema(&["a"]), None)?
+            .project(vec![col("t.a"), drawn.alias("r")])?,
+    )?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, (SELECT random()) AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    // The limit of 20 fixes the values, so only it stays beside the volatile call.
+    let plan = read_twice(
+        volatile_projection("t")?
+            .limit(0, Some(20))?
+            .project(vec![col("a"), col("r")])?,
+    )?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `derived_limit`.`a`, `derived_limit`.`r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` LIMIT 20) AS `derived_limit` LIMIT 20) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    Ok(())
+}
+
+/// The projection names its outputs before the bounds go back over it, so the query
+/// above can read an aggregate's output, which MySQL would name `sum(`t`.`b`)`.
+#[test]
+fn test_row_limit_stays_beside_a_volatile_output_over_an_aggregate() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["a", "b"]), None)?
+        .aggregate(vec![col("t.a")], vec![sum(col("t.b"))])?
+        .project(vec![col("t.a"), col("sum(t.b)"), random().alias("r")])?
+        .sort(vec![col("sum(t.b)").sort(true, true)])?
+        .limit(0, Some(10))?
+        .project(vec![
+            col("sum(t.b)").alias("k"),
+            col("r").alias("s"),
+            col("r").alias("u"),
+        ])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
+        @"SELECT `derived_limit`.`sum(t.b)` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, sum(`t`.`b`) AS `sum(t.b)`, random() AS `r` FROM `t` GROUP BY `t`.`a` ORDER BY `sum(t.b)` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`sum(t.b)` ASC LIMIT 10"
+    );
+    Ok(())
+}
+
+/// The bounds move to the query above as before where no reference can draw a value
+/// again: every output is repeatable, or the volatile call is below an aggregate or a
+/// `DISTINCT`, neither of which these engines flatten.
+#[test]
+fn test_row_limit_over_a_fixed_output_is_stated_once() -> Result<()> {
+    let mysql =
+        |plan: &LogicalPlan| Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(plan);
+    let read_twice = |rows: LogicalPlanBuilder| {
+        rows.sort(vec![col("a").sort(true, true)])?
+            .limit(0, Some(10))?
+            .project(vec![col("r").alias("s"), col("r").alias("u")])?
+            .build()
+    };
+    let scan = || table_scan(Some("t"), &int32_schema(&["a"]), None);
+
+    let plan =
+        read_twice(scan()?.project(vec![col("t.a"), (col("t.a") + lit(1)).alias("r")])?)?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, (`t`.`a` + 1) AS `r` FROM `t`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    let plan = read_twice(
+        scan()?
+            .aggregate(vec![col("t.a")], vec![sum(random())])?
+            .project(vec![col("t.a"), col("sum(random())").alias("r")])?,
+    )?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, sum(random()) AS `r` FROM `t` GROUP BY `t`.`a`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    let plan = read_twice(
+        volatile_projection("t")?
+            .distinct()?
+            .project(vec![col("a"), col("r")])?,
+    )?;
+    assert_snapshot!(
+        mysql(&plan)?,
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT DISTINCT `t`.`a`, random() AS `r` FROM `t`) AS `derived_distinct`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+    );
+    Ok(())
+}
+
+/// A sort key that is the volatile output orders by the value the `SELECT` list
+/// shows. A key computed from it would draw another, so the plan is refused, as it is
+/// wherever such a key is written beside the volatile call.
+#[test]
+fn test_row_limit_ordered_by_a_volatile_output_where_the_engine_flattens() -> Result<()> {
+    let plan = volatile_output_read_twice(|rows| {
+        rows.sort(vec![col("r").sort(true, true)])?
+            .limit(0, Some(10))
+    })?;
+    assert_snapshot!(
+        Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `r` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`r` ASC LIMIT 10"
+    );
+    let plan = volatile_output_read_twice(|rows| {
+        rows.sort(vec![(col("r") + lit(1)).sort(true, true)])?
+            .limit(0, Some(10))
+    })?;
+    for dialect in [
+        &UnparserMySqlDialect {} as &dyn UnparserDialect,
+        &SqliteDialect {},
+    ] {
+        let error = Unparser::new(dialect)
+            .plan_to_sql(&plan)
+            .expect_err("a key computed from a volatile output draws it again");
+        assert_contains!(
+            error.to_string(),
+            "a sort key reading a projection output that cannot be repeated"
+        );
+    }
+    Ok(())
+}
+
 /// A filter above a renaming projection reads the renamed output, and the
 /// `WHERE` it puts on the query reads the inner name the rename removes once
 /// folded. Over a table that has a column of that name the predicate would bind
