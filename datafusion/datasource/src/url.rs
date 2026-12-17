@@ -374,8 +374,12 @@ impl ListingTableUrl {
 /// - Filters results to match `table_base_path/prefix`
 /// - Returns filtered results without a storage call
 ///
-/// On cache miss, the full table is always listed and cached, ensuring
-/// subsequent prefix queries can be served from cache.
+/// On a cache miss without a prefix, the full table is listed and cached, so
+/// later prefix queries can be served from cache. On a cache miss with a
+/// prefix, only `table_base_path/prefix` is listed and nothing is cached: a
+/// partition-pruned query never pays for a listing of the whole table, which
+/// it would on every query wherever the cache entry is evicted or invalidated
+/// between scans.
 async fn list_with_cache<'b>(
     ctx: &'b dyn Session,
     store: &'b dyn ObjectStore,
@@ -411,9 +415,16 @@ async fn list_with_cache<'b>(
             let vec = if let Some(cached) = cache.get(&table_scoped_base_path) {
                 debug!("Hit list files cache");
                 cached.files_matching_prefix(&filter_prefix)
+            } else if prefix.is_some() {
+                // Cache miss on a prefix listing: list only the prefix. It is not
+                // cached, because invalidation removes only the table's base path.
+                return Ok(store
+                    .list(Some(&full_prefix))
+                    .map(|res| res.map_err(|e| DataFusionError::ObjectStore(Box::new(e))))
+                    .boxed());
             } else {
-                // Cache miss - always list and cache the full table
-                // This ensures we have complete data for future prefix queries
+                // Cache miss on the full table: list and cache it, so later
+                // prefix queries can be served from cache.
                 let mut vec = store
                     .list(Some(table_base_path))
                     .try_collect::<Vec<ObjectMeta>>()
