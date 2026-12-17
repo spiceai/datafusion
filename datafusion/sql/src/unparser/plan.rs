@@ -6191,6 +6191,35 @@ impl Unparser<'_> {
         }
     }
 
+    /// Whether a projection in `plan` computes an output that cannot be repeated
+    /// (see [`output_is_repeatable`]) where an engine that flattens derived tables
+    /// can reach it. An aggregate, a `DISTINCT` and a row limit each keep their
+    /// input from being flattened into the query above them.
+    fn projects_unrepeatable_output(plan: &LogicalPlan) -> Result<bool> {
+        let mut found = false;
+        plan.apply(|node| {
+            Ok(match node {
+                LogicalPlan::Projection(projection)
+                    if !projection.expr.iter().all(output_is_repeatable) =>
+                {
+                    found = true;
+                    TreeNodeRecursion::Stop
+                }
+                LogicalPlan::Aggregate(_) | LogicalPlan::Distinct(_) => {
+                    TreeNodeRecursion::Jump
+                }
+                LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
+                    TreeNodeRecursion::Jump
+                }
+                LogicalPlan::Limit(limit) if Self::limit_bounds_rows(limit)? => {
+                    TreeNodeRecursion::Jump
+                }
+                _ => TreeNodeRecursion::Continue,
+            })
+        })?;
+        Ok(found)
+    }
+
     /// Unparses a projection over a row limit, a sort, or a limit over a sort
     /// (`Projection → Limit → Sort → X`, the shape a Substrait plan's root
     /// projection takes over an `ORDER BY … LIMIT`) as one `SELECT` that reads
@@ -6211,6 +6240,17 @@ impl Unparser<'_> {
     /// `HAVING`, a correlated predicate) stays inside the derived table, out of
     /// reach of this `SELECT`'s aliases. A literal key orders nothing, and is
     /// dropped rather than written where it would read as an output ordinal.
+    ///
+    /// An engine that flattens the derived table evaluates an output again for each
+    /// reference to it ([`Dialect::derived_table_evaluates_volatile_outputs_once`](crate::unparser::dialect::Dialect::derived_table_evaluates_volatile_outputs_once)).
+    /// There, a row limit over an output that cannot be repeated also stays inside
+    /// the derived table, with its sort: MySQL does not flatten a derived table
+    /// that holds a `LIMIT`, and SQLite does not flatten one into a query that has
+    /// a `LIMIT` too. The `ORDER BY` and `LIMIT` on this `SELECT` then restate the
+    /// order and the row count, and the `OFFSET` is left out, as the derived table
+    /// has already skipped those rows. A key with a volatile call of its own
+    /// (`ORDER BY a + random()`) picks the rows with one draw and orders them with
+    /// another. No output shows such a key, and each order is one the plan allows.
     ///
     /// Writes the clauses onto `query` and returns the projection to unparse in
     /// place of `p`. Returns `None`, with nothing written, when the shape does
@@ -6347,7 +6387,35 @@ impl Unparser<'_> {
         // its `SELECT` must give each column that name, not leave one for the
         // engine to name (`sum(t.b)` is `sum` in PostgreSQL).
         let named = name_derived_scope_outputs(input)?.unwrap_or_else(|| input.clone());
-        let named = Self::alias_unqualified_columns(&named)?.unwrap_or(named);
+        let mut named = Self::alias_unqualified_columns(&named)?.unwrap_or(named);
+        let bounds_stay_inside = (skip.is_some() || fetch.is_some())
+            && !self.dialect.derived_table_evaluates_volatile_outputs_once()
+            && Self::projects_unrepeatable_output(input)?;
+        let (skip, fetch) = if bounds_stay_inside {
+            // Only a literal is sure to be the same count again. Any other fetch
+            // is bounded inside, and the row limit out here drops nothing more.
+            let restated = fetch.map(|fetch| match fetch {
+                ast::Expr::Value(_) => fetch,
+                _ => number(i64::MAX as usize),
+            });
+            (None, restated)
+        } else {
+            (skip, fetch)
+        };
+        if bounds_stay_inside {
+            if let Some(sort) = sort {
+                named = LogicalPlan::Sort(Sort {
+                    input: Arc::new(named),
+                    ..sort.clone()
+                });
+            }
+            if let Some(limit) = limit {
+                named = LogicalPlan::Limit(datafusion_expr::Limit {
+                    input: Arc::new(named),
+                    ..limit.clone()
+                });
+            }
+        }
         let Ok(derived) = SubqueryAlias::try_new(Arc::new(named), alias) else {
             return Ok(None);
         };
