@@ -299,6 +299,9 @@ pub struct SelectBuilder {
     ///
     /// Set with `mark_aggregated()` and read with `already_aggregated()`.
     aggregated: bool,
+    /// Whether `group_by()` was called, which is how a projection claims the
+    /// aggregate it reads. `group_by` itself starts out as an empty `GROUP BY`.
+    group_by_set: bool,
     /// How many joins' *right* inputs the walk is currently inside. A join
     /// reached there cannot append itself to this SELECT's `FROM`, whose
     /// last entry is the enclosing join's left side: it is a joined table of
@@ -894,7 +897,13 @@ impl SelectBuilder {
 
     pub fn group_by(&mut self, value: ast::GroupByExpr) -> &mut Self {
         self.group_by = Some(value);
+        self.group_by_set = true;
         self
+    }
+    /// Whether a `GROUP BY` is already on this SELECT: a projection claims the
+    /// aggregate it reads by setting one.
+    pub fn has_group_by(&self) -> bool {
+        self.group_by_set
     }
     pub fn cluster_by(&mut self, value: Vec<ast::Expr>) -> &mut Self {
         self.cluster_by = value;
@@ -991,6 +1000,7 @@ impl SelectBuilder {
             join_inputs_in_progress: 0,
             exists_body: false,
             aggregated: false,
+            group_by_set: false,
             right_join_inputs: 0,
             null_extended_join_inputs: 0,
             input_predicates_stay_scoped: false,

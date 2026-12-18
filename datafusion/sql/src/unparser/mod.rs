@@ -95,6 +95,16 @@ pub struct Unparser<'a> {
     /// statement that will drain the queue", which is what tells a bare
     /// `expr_to_sql` that nobody will.
     statements_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// The relations a correlated reference anywhere in the statement being
+    /// rendered names, or `None` when one names no relation at all.
+    ///
+    /// A derived table the unparser has to name takes the name of the one
+    /// relation it hides, so the enclosing scope's references keep binding. That
+    /// name would also capture a correlated reference to a relation of an
+    /// enclosing query spelled the same way, so the name is taken only when no
+    /// correlated reference in the statement could be spelled with it. Set by the
+    /// top-level render and shared with every render nested in it.
+    outer_referenced_relations: Arc<std::sync::OnceLock<Option<std::collections::HashSet<String>>>>,
 }
 
 impl<'a> Unparser<'a> {
@@ -107,6 +117,7 @@ impl<'a> Unparser<'a> {
             pending_recursive_ctes: Arc::new(std::sync::Mutex::new(Vec::new())),
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            outer_referenced_relations: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -127,6 +138,7 @@ impl<'a> Unparser<'a> {
             pending_recursive_ctes: Arc::new(std::sync::Mutex::new(Vec::new())),
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            outer_referenced_relations: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -148,6 +160,7 @@ impl<'a> Unparser<'a> {
             pending_recursive_ctes: Arc::clone(&self.pending_recursive_ctes),
             derived_depth: Arc::clone(&self.derived_depth),
             statements_in_flight: Arc::clone(&self.statements_in_flight),
+            outer_referenced_relations: Arc::clone(&self.outer_referenced_relations),
         }
     }
 
@@ -286,6 +299,7 @@ impl Default for Unparser<'_> {
             pending_recursive_ctes: Arc::new(std::sync::Mutex::new(Vec::new())),
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            outer_referenced_relations: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }

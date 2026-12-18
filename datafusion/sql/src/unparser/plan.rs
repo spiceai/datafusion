@@ -572,9 +572,51 @@ impl Unparser<'_> {
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
         {
-            return self.with_own_render_state().render_statement(plan);
+            let unparser = self.with_own_render_state();
+            let _ = unparser
+                .outer_referenced_relations
+                .set(outer_referenced_relations(plan)?);
+            return unparser.render_statement(plan);
         }
         self.render_statement(plan)
+    }
+
+    /// The name a derived table the unparser has to name can take so the
+    /// enclosing scope's references keep binding: the relation that qualifies
+    /// its outputs, when exactly one does.
+    ///
+    /// The enclosing scope reads `plan`'s outputs by the qualified names its
+    /// schema reports — `t.g`, or a bare `sum(t.v)` — and the unparser spells
+    /// those references as it found them, wherever it puts them: the `SELECT`
+    /// list, `ON`, or an `EXISTS` body a semi join becomes. A derived table named
+    /// after `t` answers all of them, and is what the relation was called before
+    /// it was wrapped. An invented name (`derived_projection`) answers none, and
+    /// the qualified ones are left naming a relation the derived table hides.
+    ///
+    /// `None` keeps the invented name: when no output is qualified (nothing reads
+    /// the derived table by a relation's name), when outputs come from two
+    /// relations (no one name answers both), or when a correlated reference in the
+    /// statement could be spelled with that name, and would bind to the derived
+    /// table instead of the enclosing query's relation.
+    fn derived_table_relation_name(&self, plan: &LogicalPlan) -> Option<String> {
+        let mut qualifiers = plan.schema().iter().filter_map(|(qualifier, _)| qualifier);
+        let first = qualifiers.next()?;
+        if qualifiers.any(|qualifier| qualifier != first) {
+            return None;
+        }
+        // Only the last component survives as an alias, so a reference spelled
+        // with the full path would point at a name that is gone.
+        if self.dialect.full_qualified_col() && first.to_vec().len() > 1 {
+            return None;
+        }
+        let name = first.table().to_string();
+        let captured = match self.outer_referenced_relations.get() {
+            Some(Some(names)) => names.contains(&name),
+            // A correlated reference names no relation, or the set was never
+            // computed: either way, which name it would bind to is unknown.
+            Some(None) | None => true,
+        };
+        (!captured).then_some(name)
     }
 
     fn render_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
@@ -2544,6 +2586,13 @@ impl Unparser<'_> {
         lateral: bool,
         columns: Vec<Ident>,
     ) -> Result<()> {
+        if !lateral
+            && columns.is_empty()
+            && self.dialect.requires_derived_table_alias()
+            && let Some(name) = self.derived_table_relation_name(plan)
+        {
+            return self.derive(plan, relation, Some(self.new_table_alias(name, vec![])), false);
+        }
         if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
             self.derive(
                 plan,
@@ -2818,8 +2867,18 @@ impl Unparser<'_> {
                 .iter()
                 .any(|(qualifier, _)| qualifier.is_some())
             {
-                return not_impl_err!(
-                    "Unparsing a row limit on a join input whose columns are qualified is not supported unless the input is a single table scan"
+                // Named after the one relation its outputs come from, the derived
+                // table still answers the qualified references above it.
+                let Some(name) = self.derived_table_relation_name(plan) else {
+                    return not_impl_err!(
+                        "Unparsing a row limit on a join input whose columns are qualified is not supported unless they all come from one relation"
+                    );
+                };
+                return self.derive(
+                    plan,
+                    relation,
+                    Some(self.new_table_alias(name, vec![])),
+                    false,
                 );
             }
             return self.derive_with_dialect_alias(
@@ -4541,6 +4600,22 @@ impl Unparser<'_> {
                     });
 
                     return Ok(());
+                }
+                // A projection claims the aggregate it reads by setting this
+                // SELECT's `GROUP BY`, and the search for that aggregate stops at
+                // a join. One reached here after the projection, with no
+                // `GROUP BY` set, was never claimed: it is a join input's, or sits
+                // below a projection that does not take it. Walking on into its
+                // input would drop the grouping and return its input's rows, so it
+                // becomes a derived table of its own.
+                if select.already_projected() && !select.has_group_by() {
+                    return self.derive_with_dialect_alias(
+                        "derived_aggregate",
+                        plan,
+                        relation,
+                        false,
+                        vec![],
+                    );
                 }
                 select.mark_aggregated();
 
@@ -9146,4 +9221,30 @@ fn join_key_match(left: &Expr, right: &Expr, null_equality: NullEquality) -> Exp
             Box::new(right.clone()),
         )),
     }
+}
+
+/// The relations the correlated references in `plan` name, through every
+/// subquery; `None` when one names no relation. See
+/// `Unparser::outer_referenced_relations`.
+fn outer_referenced_relations(
+    plan: &LogicalPlan,
+) -> Result<Option<HashSet<String>>> {
+    let mut names = HashSet::new();
+    let mut unqualified = false;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                if let Expr::OuterReferenceColumn(_, column) = e {
+                    match &column.relation {
+                        Some(relation) => {
+                            names.insert(relation.table().to_string());
+                        }
+                        None => unqualified = true,
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok((!unqualified).then_some(names))
 }
