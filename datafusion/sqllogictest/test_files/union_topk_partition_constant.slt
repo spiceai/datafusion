@@ -1,0 +1,142 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+
+#   http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+##########
+# ORDER BY <tag>, <col> LIMIT n over a UNION ALL whose branches tag their rows
+# with different literals. The tag is constant within each partition but not
+# across partitions, so the partition-preserving TopK below the merge must keep
+# it in its sort key. Without it, a TopK threshold learned in a tag=2 partition
+# prunes the tag=1 rows that sort first, and the query returns only tag=2 rows.
+##########
+
+# The test runner plans with 4 target partitions, so each branch of the union
+# below spans several partitions.
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+statement ok
+COPY (
+  SELECT CASE value % 5 WHEN 0 THEN 'cancelled' WHEN 1 THEN 'new' WHEN 2 THEN 'paid'
+         WHEN 3 THEN 'refunded' ELSE 'shipped' END AS status,
+         value AS qty
+  FROM generate_series(1, 20000)
+) TO 'test_files/scratch/union_topk_partition_constant/orders/1.parquet'
+STORED AS PARQUET;
+
+statement ok
+COPY (
+  SELECT CASE value % 5 WHEN 0 THEN 'cancelled' WHEN 1 THEN 'new' WHEN 2 THEN 'paid'
+         WHEN 3 THEN 'refunded' ELSE 'shipped' END AS status,
+         value AS qty
+  FROM generate_series(20001, 40000)
+) TO 'test_files/scratch/union_topk_partition_constant/orders/2.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE orders
+STORED AS PARQUET
+LOCATION 'test_files/scratch/union_topk_partition_constant/orders/';
+
+# The TopK below the merge keeps the per-branch tag in its sort key.
+query TT
+EXPLAIN SELECT status, priority FROM (
+  SELECT status, 1 AS priority FROM (SELECT DISTINCT status FROM orders)
+  UNION ALL
+  SELECT status, 2 AS priority FROM orders
+) c ORDER BY priority, status LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [priority@1 ASC NULLS LAST, status@0 ASC NULLS LAST], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[priority@1 ASC NULLS LAST, status@0 ASC NULLS LAST], preserve_partitioning=[true], sort_prefix=[priority@1 ASC NULLS LAST]
+03)----UnionExec
+04)------ProjectionExec: expr=[status@0 as status, 1 as priority]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[status@0 as status], aggr=[]
+06)----------RepartitionExec: partitioning=Hash([status@0], 4), input_partitions=4
+07)------------AggregateExec: mode=Partial, gby=[status@0 as status], aggr=[]
+08)--------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+09)----------------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/2.parquet]]}, projection=[status], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+10)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/2.parquet]]}, projection=[status, 2 as priority], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query TI
+SELECT status, priority FROM (
+  SELECT status, 1 AS priority FROM (SELECT DISTINCT status FROM orders)
+  UNION ALL
+  SELECT status, 2 AS priority FROM orders
+) c ORDER BY priority, status LIMIT 3;
+----
+cancelled 1
+new 1
+paid 1
+
+query TI
+SELECT status, priority FROM (
+  SELECT status, 1 AS priority FROM (SELECT DISTINCT status FROM orders)
+  UNION ALL
+  SELECT status, 2 AS priority FROM orders
+) c ORDER BY priority, status LIMIT 6;
+----
+cancelled 1
+new 1
+paid 1
+refunded 1
+shipped 1
+cancelled 2
+
+# A filter instead of DISTINCT in the first branch.
+query TI
+SELECT status, p FROM (
+  SELECT status, 1 AS p FROM orders WHERE qty <= 5
+  UNION ALL
+  SELECT status, 2 AS p FROM orders
+) c ORDER BY p, status LIMIT 6;
+----
+cancelled 1
+new 1
+paid 1
+refunded 1
+shipped 1
+cancelled 2
+
+# The tag after the column: ties on status must still put tag 1 first.
+query TI
+SELECT status, p FROM (
+  SELECT status, 1 AS p FROM orders WHERE qty <= 5
+  UNION ALL
+  SELECT status, 2 AS p FROM orders
+) c ORDER BY status, p LIMIT 2;
+----
+cancelled 1
+cancelled 2
+
+# Descending tag order.
+query TI
+SELECT status, p FROM (
+  SELECT status, 1 AS p FROM orders
+  UNION ALL
+  SELECT status, 2 AS p FROM (SELECT DISTINCT status FROM orders)
+) c ORDER BY p DESC, status LIMIT 3;
+----
+cancelled 2
+new 2
+paid 2
+
+statement ok
+DROP TABLE orders;
+
+statement ok
+reset datafusion.explain.physical_plan_only;
