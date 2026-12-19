@@ -2627,6 +2627,51 @@ impl Unparser<'_> {
         )
     }
 
+    /// Unparses `plan`, which ends in an aggregate this SELECT does not compute (a
+    /// join input's), as a derived table of its own, so the grouping is kept.
+    ///
+    /// The derived table's name and outputs are in scope for every clause of this
+    /// SELECT — including a join's `ON`, which is built after its inputs are
+    /// walked — and for the subqueries inside them. A correlated reference reads
+    /// them instead of the enclosing query if it is spelled like either, so the
+    /// name is one no relation and no correlated reference in the statement uses:
+    /// the relation the outputs come from, where [`Self::derived_table_relation_name`]
+    /// finds it safe, otherwise the first free numbered name. A correlated
+    /// reference that names no relation could bind to an output, so with one in
+    /// the statement (or none known) the derived table is refused.
+    fn derive_unclaimed_aggregate(
+        &self,
+        plan: &LogicalPlan,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        // Outputs the engine would read as one name are ambiguous to the SELECT
+        // reading them.
+        self.scope_output_keys(plan.schema(), unclaimed_aggregate_refusal)?;
+        let Some(names) = self.statement_names.get() else {
+            return unclaimed_aggregate_refusal(
+                "outside a statement whose correlated references are known",
+            );
+        };
+        let Some(outer_referenced) = names.outer_referenced.as_ref() else {
+            return unclaimed_aggregate_refusal(
+                "when a correlated reference in the statement names no relation, and could bind to one of its outputs",
+            );
+        };
+        let alias = match self.derived_table_relation_name(plan) {
+            Some(name) => name,
+            None => loop {
+                let alias = select.next_derived_aggregate_alias();
+                let key = self.relation_name_key(&alias);
+                if !outer_referenced.contains(&key) && !names.relations.contains_key(&key)
+                {
+                    break alias;
+                }
+            },
+        };
+        self.derive_with_dialect_alias(&alias, plan, relation, false, vec![])
+    }
+
     fn derive_with_dialect_alias(
         &self,
         alias: &str,
@@ -3994,6 +4039,17 @@ impl Unparser<'_> {
                 self.select_to_sql_recursively(cur, query, select, relation)
             }
             LogicalPlan::Filter(filter) => {
+                // A predicate over an aggregate this SELECT does not compute is
+                // that aggregate's `HAVING`. Put here, it would filter this
+                // SELECT's rows instead, after the join a join input's aggregate
+                // feeds: the derived table that keeps the grouping keeps it too.
+                if (select.already_aggregated()
+                    || (select.already_projected() && !select.has_group_by()))
+                    && find_agg_node_within_select(plan, select.already_projected())
+                        .is_some()
+                {
+                    return self.derive_unclaimed_aggregate(plan, select, relation);
+                }
                 // Below a FULL JOIN, a predicate the join walk did not fold into
                 // a scan's own derived table has no clause left: `WHERE`,
                 // `HAVING` and `QUALIFY` are all evaluated after the join and
@@ -4663,23 +4719,7 @@ impl Unparser<'_> {
                 // input would drop the grouping and return its input's rows, so it
                 // becomes a derived table of its own.
                 if select.already_projected() && !select.has_group_by() {
-                    // The clauses already on this SELECT stay above the derived
-                    // table, where a correlated reference spelled with its name or
-                    // an output's would bind to it instead.
-                    self.ensure_scope_captures_no_outer_reference(
-                        std::iter::empty(),
-                        select,
-                        plan.schema(),
-                        unclaimed_aggregate_refusal,
-                    )?;
-                    let alias = select.next_derived_aggregate_alias();
-                    return self.derive_with_dialect_alias(
-                        &alias,
-                        plan,
-                        relation,
-                        false,
-                        vec![],
-                    );
+                    return self.derive_unclaimed_aggregate(plan, select, relation);
                 }
                 select.mark_aggregated();
 

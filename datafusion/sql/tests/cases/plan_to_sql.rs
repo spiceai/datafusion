@@ -22835,38 +22835,35 @@ fn invented_derived_table_name_never_captures_a_correlated_reference() -> Result
     Ok(())
 }
 
-/// The aggregate join input's derived table takes a numbered name, and a
-/// correlated reference spelled with that name, or bare with the name of one
-/// of its outputs, would bind to it instead of the enclosing relation: refused.
+/// A correlated reference that names no relation, spelled like an output of an
+/// aggregate join input's derived table, would bind to that output instead of the
+/// enclosing relation: refused.
 #[test]
 fn aggregate_join_input_refuses_a_correlation_it_would_capture() -> Result<()> {
-    for outer_reference in [
-        out_ref_col(DataType::Int32, "derived_aggregate_1.a"),
-        Expr::OuterReferenceColumn(
-            Arc::new(Field::new("a", DataType::Int32, false)),
-            Column::from_name("a"),
-        ),
-    ] {
-        let count_t = table_scan(Some("t"), &int32_schema(&["x"]), None)?
-            .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("a")])?
-            .build()?;
-        let correlated = LogicalPlanBuilder::from(count_t)
-            .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
-            .filter(outer_reference.eq(lit(7)))?
-            .project(vec![col("u.id")])?
-            .build()?;
-        let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
-            .alias("derived_aggregate_1")?
-            .filter(exists(Arc::new(correlated)))?
-            .build()?;
-        let error = Unparser::new(&UnparserPostgreSqlDialect {})
-            .plan_to_sql(&plan)
-            .expect_err("the aggregate's derived table would capture the correlation");
-        assert_contains!(
-            error.strip_backtrace(),
-            "Unparsing an aggregate as a derived table of its own is not supported"
-        );
-    }
+    let count_t = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("a")])?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(count_t)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(
+            Expr::OuterReferenceColumn(
+                Arc::new(Field::new("a", DataType::Int32, false)),
+                Column::from_name("a"),
+            )
+            .eq(lit(7)),
+        )?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let error = Unparser::new(&UnparserPostgreSqlDialect {})
+        .plan_to_sql(&plan)
+        .expect_err("the aggregate's derived table would capture the correlation");
+    assert_contains!(
+        error.strip_backtrace(),
+        "Unparsing an aggregate as a derived table of its own is not supported"
+    );
     Ok(())
 }
 
@@ -22891,7 +22888,117 @@ fn derived_table_over_a_relation_named_like_an_invented_alias_keeps_an_invented_
         .build()?;
     assert_snapshot!(
         Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
-        @r#"SELECT "k" FROM (SELECT "derived_aggregate_1"."a", ("derived_aggregate_1"."a" + 1) AS "k" FROM "derived_aggregate_1") AS "derived_projection" CROSS JOIN (SELECT COUNT(1) AS "n" FROM "u") AS "derived_aggregate_1""#
+        @r#"SELECT "k" FROM (SELECT "derived_aggregate_1"."a", ("derived_aggregate_1"."a" + 1) AS "k" FROM "derived_aggregate_1") AS "derived_projection" CROSS JOIN (SELECT COUNT(1) AS "n" FROM "u") AS "derived_aggregate_2""#
+    );
+    Ok(())
+}
+
+/// A correlated reference in the join condition beside an aggregate join input
+/// is spelled with the name the unparser numbers for derived tables. The
+/// aggregate's derived table takes another number, so the condition still reads
+/// the enclosing relation.
+#[test]
+fn aggregate_join_input_beside_a_join_condition_correlation_takes_another_name()
+-> Result<()> {
+    use datafusion_expr::JoinType::Inner;
+    let grouped = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(vec![(col("t.x") + lit(0)).alias("a")], Vec::<Expr>::new())?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(grouped)
+        .join_on(
+            table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?,
+            Inner,
+            vec![out_ref_col(DataType::Int32, "derived_aggregate_1.a").eq(lit(7))],
+        )?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_aggregate_1")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "v" AS "derived_aggregate_1" WHERE EXISTS (SELECT "u"."id" FROM (SELECT ("t"."x" + 0) AS "a" FROM "t" GROUP BY ("t"."x" + 0)) AS "derived_aggregate_2" INNER JOIN "u" ON ("derived_aggregate_1"."a" = 7))"#
+    );
+    Ok(())
+}
+
+/// A filter over an aggregate join input is that aggregate's `HAVING`, inside
+/// its derived table: applied to the joined rows, it would count them instead.
+#[test]
+fn filter_over_an_aggregate_join_input_stays_in_its_derived_table() -> Result<()> {
+    let counted = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("n")])?
+        .filter(col("n").gt(lit(2)))?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(counted)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .project(vec![lit(1).alias("z")])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT 1 AS "z" FROM (SELECT COUNT(1) AS "n" FROM "t" HAVING (COUNT(1) > 2)) AS "derived_aggregate_1" CROSS JOIN "u""#
+    );
+    Ok(())
+}
+
+/// A correlated reference that names no relation could bind to an output of the
+/// aggregate's derived table, here once PostgreSQL shortens both names to 63
+/// bytes: refused.
+#[test]
+fn aggregate_join_input_refuses_an_unqualified_correlation_its_output_could_capture()
+-> Result<()> {
+    let prefix = "a".repeat(63);
+    let (inner, outer) = (format!("{prefix}i"), format!("{prefix}o"));
+    let grouped = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(
+            vec![(col("t.x") + lit(0)).alias(inner.as_str())],
+            Vec::<Expr>::new(),
+        )?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(grouped)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(
+            Expr::OuterReferenceColumn(
+                Arc::new(Field::new(outer.as_str(), DataType::Int32, false)),
+                Column::from_name(outer.as_str()),
+            )
+            .eq(lit(7)),
+        )?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&[outer.as_str()]), None)?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when a correlated reference in the statement names no relation, and could bind to one of its outputs"
+    );
+    Ok(())
+}
+
+/// An aggregate join input whose outputs all come from `t` takes that name, which
+/// nothing else in the statement uses, even though a correlated reference uses a
+/// name the unparser numbers for derived tables.
+#[test]
+fn aggregate_join_input_takes_its_relation_name_beside_a_numbered_correlation()
+-> Result<()> {
+    let grouped = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(vec![col("t.x")], Vec::<Expr>::new())?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(grouped)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(out_ref_col(DataType::Int32, "derived_aggregate_2.a").eq(lit(7)))?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_aggregate_2")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "v" AS "derived_aggregate_2" WHERE EXISTS (SELECT "u"."id" FROM (SELECT "t"."x" FROM "t" GROUP BY "t"."x") AS "t" CROSS JOIN "u" WHERE ("derived_aggregate_2"."a" = 7))"#
     );
     Ok(())
 }
