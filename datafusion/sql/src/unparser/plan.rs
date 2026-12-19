@@ -663,24 +663,6 @@ impl Unparser<'_> {
         })
     }
 
-    /// Refuses a derived table named `alias`, a name the unparser invents, when a
-    /// correlated reference in the statement is spelled with it: the derived table
-    /// would capture the reference, which means a relation of the enclosing query.
-    fn ensure_invented_name_captures_nothing(&self, alias: &str) -> Result<()> {
-        let key = self.relation_name_key(alias);
-        if let Some(StatementNames {
-            outer_referenced: Some(names),
-            ..
-        }) = self.statement_names.get()
-            && names.contains(&key)
-        {
-            return not_impl_err!(
-                "Unparsing a derived table is not supported when a correlated reference names a relation {alias}, the name the derived table takes"
-            );
-        }
-        Ok(())
-    }
-
     fn render_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
         self.render_statement_as(plan, false)
     }
@@ -2661,7 +2643,6 @@ impl Unparser<'_> {
             );
         }
         if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
-            self.ensure_invented_name_captures_nothing(alias)?;
             self.derive(
                 plan,
                 relation,
