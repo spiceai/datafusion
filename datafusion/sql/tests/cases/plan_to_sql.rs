@@ -23071,3 +23071,33 @@ fn aggregate_join_input_beside_an_unqualified_correlation_on_another_name() -> R
     );
     Ok(())
 }
+
+/// A derived table the unparser gives a fixed name, here the `DISTINCT` inside a
+/// row-limited join input, would capture a correlated reference that names a
+/// relation of that name: refused.
+#[test]
+fn invented_derived_table_name_a_correlation_uses_is_refused() -> Result<()> {
+    let limited = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .project(vec![col("t.x").alias("a")])?
+        .distinct()?
+        .filter(col("a").not_eq(out_ref_col(DataType::Int32, "derived_distinct.a")))?
+        .project(vec![col("a")])?
+        .sort(vec![col("a").sort(true, false)])?
+        .alias("s")?
+        .limit(0, Some(1))?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(limited)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_distinct")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing a derived table is not supported when a correlated reference names a relation derived_distinct, the name the unparser gives the derived table"
+    );
+    Ok(())
+}

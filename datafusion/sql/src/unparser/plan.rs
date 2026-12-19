@@ -1858,6 +1858,7 @@ impl Unparser<'_> {
             .collect();
         let rows =
             LogicalPlan::Projection(Projection::try_new(expr, Arc::clone(&p.input))?);
+        self.ensure_no_correlation_names_invented_alias(DERIVED_UNNEST_ROWS_ALIAS)?;
         self.derive(
             &rows,
             relation,
@@ -2698,6 +2699,23 @@ impl Unparser<'_> {
         self.derive_with_dialect_alias(&alias, plan, relation, false, vec![])
     }
 
+    /// Refuses a derived table the name `alias` the unparser invents for it when a
+    /// correlated reference in the statement names a relation spelled the same, as
+    /// the dialect's engine keeps names: inside the derived table's scope, the
+    /// reference would read the derived table instead.
+    fn ensure_no_correlation_names_invented_alias(&self, alias: &str) -> Result<()> {
+        if self.statement_names.get().is_some_and(|names| {
+            names
+                .outer_qualifiers
+                .contains(&self.relation_name_key(alias))
+        }) {
+            return not_impl_err!(
+                "Unparsing a derived table is not supported when a correlated reference names a relation {alias}, the name the unparser gives the derived table"
+            );
+        }
+        Ok(())
+    }
+
     fn derive_with_dialect_alias(
         &self,
         alias: &str,
@@ -2719,6 +2737,7 @@ impl Unparser<'_> {
             );
         }
         if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
+            self.ensure_no_correlation_names_invented_alias(alias)?;
             self.derive(
                 plan,
                 relation,
@@ -3454,6 +3473,7 @@ impl Unparser<'_> {
         relation: &mut RelationBuilder,
     ) -> Result<()> {
         let input_alias = DERIVED_WINDOW_INPUT_ALIAS;
+        self.ensure_no_correlation_names_invented_alias(input_alias)?;
         self.derive(
             window.input.as_ref(),
             relation,
