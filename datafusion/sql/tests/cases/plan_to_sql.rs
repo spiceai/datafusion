@@ -23579,3 +23579,94 @@ fn test_identity_alias_normalization_keeps_an_ambiguous_derived_name() -> Result
     );
     Ok(())
 }
+
+/// A numbered alias skips a struct column's name: `derived_aggregate_1.a` reads
+/// field `a` of the group key named `derived_aggregate_1`, which a derived table
+/// of that name would answer with its column `a`.
+#[test]
+fn test_numbered_alias_skips_a_struct_column_name() -> Result<()> {
+    let struct_type = DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
+        "a",
+        DataType::Int32,
+        false,
+    )]));
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("s", struct_type, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .aggregate(
+            vec![
+                col("t.a").alias("a"),
+                col("t.s").alias("derived_aggregate_1"),
+            ],
+            Vec::<Expr>::new(),
+        )?
+        .aggregate(
+            Vec::<Expr>::new(),
+            vec![
+                sum(datafusion_functions::core::expr_fn::get_field(
+                    col("derived_aggregate_1"),
+                    "a",
+                ))
+                .alias("n"),
+            ],
+        )?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&plan)?.to_string(),
+        "SELECT sum(derived_aggregate_1.a) AS n FROM (SELECT t.a AS a, t.s AS derived_aggregate_1 FROM t GROUP BY t.a, t.s) AS derived_aggregate_2"
+    );
+    Ok(())
+}
+
+/// Where the dialect keeps too few bytes of an identifier for any numbered
+/// aggregate alias to differ from a relation the statement already has, the
+/// derived table is refused rather than looped on.
+#[test]
+fn test_numbered_alias_truncated_to_a_taken_name_is_refused() -> Result<()> {
+    let plan = table_scan(Some("derived_aggregate"), &int32_schema(&["a"]), None)?
+        .aggregate(
+            vec![col("derived_aggregate.a").alias("g")],
+            Vec::<Expr>::new(),
+        )?
+        .filter(lit(true))?
+        .aggregate(Vec::<Expr>::new(), vec![sum(col("g")).alias("n")])?
+        .project(vec![col("n")])?
+        .build()?;
+    let short = CustomDialectBuilder::default()
+        .with_identifier_max_length(Some("derived_aggregate".len()))
+        .build();
+    assert_eq!(
+        Unparser::new(&short)
+            .plan_to_sql(&plan)
+            .expect_err("every numbered name truncates to the taken one")
+            .strip_backtrace(),
+        "This feature is not implemented: Unparsing a derived table is not supported when the dialect's identifier length leaves no room for a numbered name the statement does not already use"
+    );
+    Ok(())
+}
+
+/// A struct column pruned below a derived table cannot meet a reference above
+/// it, so it does not keep the derived table from its relation's name.
+#[test]
+fn test_struct_column_pruned_below_a_derived_table_leaves_its_name() -> Result<()> {
+    let struct_type = DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
+        "a",
+        DataType::Int32,
+        false,
+    )]));
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("t", struct_type, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .project(vec![col("t.a")])?
+        .project(vec![(col("t.a") + lit(0)).alias("result")])?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&plan)?.to_string(),
+        r#"SELECT (a + 0) AS "result" FROM (SELECT t.a FROM t) AS t"#
+    );
+    Ok(())
+}

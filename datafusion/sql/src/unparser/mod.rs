@@ -125,7 +125,10 @@ pub(crate) struct StatementNames {
     /// a reference can read (structs and maps). A field of one is written
     /// `s.f`, which an engine reads as column `f` of a relation `s` where one is
     /// in scope, and as the field where none is.
-    pub(crate) field_columns: std::collections::HashSet<String>,
+    ///
+    /// Counted once per node whose output holds one, like `relations`, so the
+    /// ones a derived table hides can be told from the ones beside it.
+    pub(crate) field_columns: std::collections::HashMap<String, usize>,
 }
 
 impl<'a> Unparser<'a> {

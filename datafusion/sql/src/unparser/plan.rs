@@ -622,7 +622,8 @@ impl Unparser<'_> {
             return None;
         }
         let key = self.relation_name_key(&name);
-        if names.outer_qualifiers.contains_key(&key) || names.field_columns.contains(&key)
+        if names.outer_qualifiers.contains_key(&key)
+            || self.field_column_meets_derived_table(&name, plan).ok()?
         {
             return None;
         }
@@ -657,15 +658,7 @@ impl Unparser<'_> {
             unqualified_outer_columns.insert(self.emitted_output_name_key(&column.name)?);
             Ok(())
         })?;
-        let mut field_columns = HashSet::new();
-        plan.apply_with_subqueries(|node| {
-            for field in node.schema().fields() {
-                if has_fields(field.data_type()) {
-                    field_columns.insert(self.relation_name_key(field.name()));
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        let field_columns = self.field_column_counts(plan)?;
         Ok(StatementNames {
             outer_qualifiers,
             unqualified_outer_columns,
@@ -676,6 +669,48 @@ impl Unparser<'_> {
             )?,
             field_columns,
         })
+    }
+
+    /// How many nodes of `plan`, through every subquery, output a struct or map
+    /// column of each name ([`Self::relation_name_key`]).
+    fn field_column_counts(&self, plan: &LogicalPlan) -> Result<HashMap<String, usize>> {
+        let mut counts = HashMap::new();
+        plan.apply_with_subqueries(|node| {
+            for field in node.schema().fields() {
+                if has_fields(field.data_type()) {
+                    *counts
+                        .entry(self.relation_name_key(field.name()))
+                        .or_insert(0) += 1;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(counts)
+    }
+
+    /// Whether a struct or map column named `name` can meet a derived table
+    /// over `plan` in the emitted SQL: the derived table outputs one, or a node
+    /// outside it does. One only inside, pruned before the derived table's
+    /// outputs, is out of reach of every reference above.
+    fn field_column_meets_derived_table(
+        &self,
+        name: &str,
+        plan: &LogicalPlan,
+    ) -> Result<bool> {
+        let Some(names) = self.statement_names.get() else {
+            return Ok(false);
+        };
+        let key = self.relation_name_key(name);
+        let Some(&in_statement) = names.field_columns.get(&key) else {
+            return Ok(false);
+        };
+        if plan.schema().fields().iter().any(|field| {
+            has_fields(field.data_type()) && self.relation_name_key(field.name()) == key
+        }) {
+            return Ok(true);
+        }
+        let inside = self.field_column_counts(plan)?.remove(&key).unwrap_or(0);
+        Ok(in_statement > inside)
     }
 
     /// Whether a derived table over `plan` named `name` would share that name
@@ -690,10 +725,10 @@ impl Unparser<'_> {
         let Some(names) = self.statement_names.get() else {
             return Ok(false);
         };
-        let key = self.relation_name_key(name);
-        if names.field_columns.contains(&key) {
+        if self.field_column_meets_derived_table(name, plan)? {
             return Ok(true);
         }
+        let key = self.relation_name_key(name);
         let inside =
             relation_name_counts(plan, self.dialect.full_qualified_col(), |name| {
                 self.relation_name_key(name)
@@ -741,38 +776,57 @@ impl Unparser<'_> {
     /// [`SelectBuilder::next_flatten_alias`]) that no relation and no correlated
     /// reference in the statement uses, so a correlated reference cannot read the
     /// FLATTEN's columns instead of the relation it names.
-    fn next_free_flatten_alias(&self, select: &mut SelectBuilder) -> String {
-        loop {
-            let alias = select.next_flatten_alias();
-            let Some(names) = self.statement_names.get() else {
-                return alias;
-            };
-            let key = self.relation_name_key(&alias);
-            if !names.outer_qualifiers.contains_key(&key)
-                && !names.relations.contains_key(&key)
-            {
-                return alias;
-            }
-        }
+    fn next_free_flatten_alias(&self, select: &mut SelectBuilder) -> Result<String> {
+        self.next_free_numbered_alias(|| select.next_flatten_alias())
     }
 
     /// The next numbered alias for a derived aggregate (see
     /// [`SelectBuilder::next_derived_aggregate_alias`]) that no relation and no
     /// correlated reference in the statement uses. Every derived aggregate takes
     /// its number here, so a number skipped for one cannot be handed to another.
-    fn next_free_derived_aggregate_alias(&self, select: &mut SelectBuilder) -> String {
-        loop {
-            let alias = select.next_derived_aggregate_alias();
-            let Some(names) = self.statement_names.get() else {
-                return alias;
-            };
+    fn next_free_derived_aggregate_alias(
+        &self,
+        select: &mut SelectBuilder,
+    ) -> Result<String> {
+        self.next_free_numbered_alias(|| select.next_derived_aggregate_alias())
+    }
+
+    /// The first name `next` generates that no relation, no correlated
+    /// reference and no struct or map column of the statement uses: a field
+    /// of such a column is written `name.field`, which a relation of the name
+    /// would answer instead.
+    ///
+    /// Each taken candidate is a distinct name the statement holds, so one of
+    /// the first that many plus one is free, unless the dialect's identifier
+    /// length limit cuts the counter off and two candidates read as one name:
+    /// refused.
+    fn next_free_numbered_alias(
+        &self,
+        mut next: impl FnMut() -> String,
+    ) -> Result<String> {
+        let Some(names) = self.statement_names.get() else {
+            return Ok(next());
+        };
+        let taken = names.outer_qualifiers.len()
+            + names.relations.len()
+            + names.field_columns.len();
+        let mut tried = HashSet::new();
+        for _ in 0..=taken {
+            let alias = next();
             let key = self.relation_name_key(&alias);
+            if !tried.insert(key.clone()) {
+                break;
+            }
             if !names.outer_qualifiers.contains_key(&key)
                 && !names.relations.contains_key(&key)
+                && !names.field_columns.contains_key(&key)
             {
-                return alias;
+                return Ok(alias);
             }
         }
+        not_impl_err!(
+            "Unparsing a derived table is not supported when the dialect's identifier length leaves no room for a numbered name the statement does not already use"
+        )
     }
 
     fn render_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
@@ -1652,7 +1706,7 @@ impl Unparser<'_> {
             }
         }
         let alias_name = loop {
-            let candidate = self.next_free_derived_aggregate_alias(select);
+            let candidate = self.next_free_derived_aggregate_alias(select)?;
             if !outer_qualifiers.contains(&vec![self.emitted_column_key(&candidate)?]) {
                 break candidate;
             }
@@ -2754,7 +2808,7 @@ impl Unparser<'_> {
         // there, and since each side requalifies its own references onto
         // its own alias, the two sides' distinct columns would collapse
         // onto a single qualifier.
-        let alias_name = self.next_free_derived_aggregate_alias(select);
+        let alias_name = self.next_free_derived_aggregate_alias(select)?;
         let alias = self.new_ident_quoted_if_needs(alias_name.clone());
         self.derive(
             plan,
@@ -2853,7 +2907,7 @@ impl Unparser<'_> {
                 "when its output {qualified} is read by a relation's name the derived table cannot take"
             ));
         }
-        let alias = self.next_free_derived_aggregate_alias(select);
+        let alias = self.next_free_derived_aggregate_alias(select)?;
         self.derive_with_dialect_alias(&alias, plan, relation, false, vec![])
     }
 
@@ -2897,14 +2951,9 @@ impl Unparser<'_> {
         &self,
         plan: &LogicalPlan,
     ) -> Result<()> {
-        let Some(names) = self.statement_names.get() else {
-            return Ok(());
-        };
         for (qualifier, _) in plan.schema().iter() {
             if let Some(qualifier) = qualifier
-                && names
-                    .field_columns
-                    .contains(&self.relation_name_key(qualifier.table()))
+                && self.field_column_meets_derived_table(qualifier.table(), plan)?
             {
                 return not_impl_err!(
                     "Unparsing a derived table is not supported when its outputs come from a relation {qualifier} and a struct or map column of the statement has that name"
@@ -3595,12 +3644,9 @@ impl Unparser<'_> {
         // Generate the alias up front so that peel_to_unnest_with_modifiers
         // can rewrite ORDER BY placeholder columns to alias.VALUE.
         if self.dialect.unnest_as_lateral_flatten() && unnest_input_type.is_some() {
-            let flatten_alias_name = if !select.already_projected() {
-                self.next_free_flatten_alias(select)
-            } else {
-                select
-                    .current_flatten_alias()
-                    .unwrap_or_else(|| self.next_free_flatten_alias(select))
+            let flatten_alias_name = match select.current_flatten_alias() {
+                Some(alias) if select.already_projected() => alias,
+                _ => self.next_free_flatten_alias(select)?,
             };
 
             // As in the table-factor path, the peeled clauses are kept only
@@ -4041,7 +4087,7 @@ impl Unparser<'_> {
                 if self.dialect.unnest_as_lateral_flatten()
                     && p.expr.iter().any(Self::has_internal_unnest_alias)
                 {
-                    self.next_free_flatten_alias(select);
+                    self.next_free_flatten_alias(select)?;
                 }
                 // Pre-register FLATTEN table aliases from SubqueryAlias
                 // nodes in the plan tree so that
@@ -5032,7 +5078,7 @@ impl Unparser<'_> {
                     // between the two aggregates (a filter, sort, limit, ...) needs
                     // its input derived here, since that node would otherwise fold
                     // into this SELECT against the wrong aggregate.
-                    let alias = self.next_free_derived_aggregate_alias(select);
+                    let alias = self.next_free_derived_aggregate_alias(select)?;
                     return self.derive_with_dialect_alias(
                         &alias,
                         agg.input.as_ref(),
