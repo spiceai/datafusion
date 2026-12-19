@@ -671,27 +671,32 @@ impl Unparser<'_> {
         })
     }
 
-    /// How many nodes of `plan`, through every subquery, output a struct or map
-    /// column of each name ([`Self::relation_name_key`]).
+    /// How many field accesses in `plan`, through every subquery, read a field
+    /// of a column of each name ([`Self::relation_name_key`]): `get_field` on a
+    /// column, which the unparser writes `column.field`.
     fn field_column_counts(&self, plan: &LogicalPlan) -> Result<HashMap<String, usize>> {
         let mut counts = HashMap::new();
         plan.apply_with_subqueries(|node| {
-            for field in node.schema().fields() {
-                if has_fields(field.data_type()) {
-                    *counts
-                        .entry(self.relation_name_key(field.name()))
-                        .or_insert(0) += 1;
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    if let Expr::ScalarFunction(function) = e
+                        && function.name() == "get_field"
+                        && let Some(Expr::Column(column)) = function.args.first()
+                    {
+                        *counts
+                            .entry(self.relation_name_key(&column.name))
+                            .or_insert(0) += 1;
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
         })?;
         Ok(counts)
     }
 
-    /// Whether a struct or map column named `name` can meet a derived table
-    /// over `plan` in the emitted SQL: the derived table outputs one, or a node
-    /// outside it does. One only inside, pruned before the derived table's
-    /// outputs, is out of reach of every reference above.
+    /// Whether a field access written `name.field` sits outside a derived table
+    /// over `plan`, where a relation named `name` would answer it. One inside
+    /// is written in the derived table's own `SELECT`, out of the name's reach.
     fn field_column_meets_derived_table(
         &self,
         name: &str,
@@ -704,11 +709,7 @@ impl Unparser<'_> {
         let Some(&in_statement) = names.field_columns.get(&key) else {
             return Ok(false);
         };
-        if plan.schema().fields().iter().any(|field| {
-            has_fields(field.data_type()) && self.relation_name_key(field.name()) == key
-        }) {
-            return Ok(true);
-        }
+
         let inside = self.field_column_counts(plan)?.remove(&key).unwrap_or(0);
         Ok(in_statement > inside)
     }
@@ -1927,6 +1928,8 @@ impl Unparser<'_> {
         scope: &DFSchema,
         refuse: fn(&str) -> Result<()>,
     ) -> Result<()> {
+        let names_derived_table = self.dialect.requires_derived_table_alias()
+            || scope.iter().any(|(qualifier, _)| qualifier.is_some());
         let outputs = self.scope_output_keys(scope, refuse)?;
         for expr in exprs.into_iter().chain(select.clause_outer_references()) {
             let mut captured = None;
@@ -1939,9 +1942,10 @@ impl Unparser<'_> {
                             Some("the name of an output the derived table exposes")
                         }
                         Some(relation)
-                            if Self::is_unparser_derived_alias(
-                                &self.emitted_qualifier_key(relation),
-                            ) =>
+                            if names_derived_table
+                                && Self::is_unparser_derived_alias(
+                                    &self.emitted_qualifier_key(relation),
+                                ) =>
                         {
                             Some("a name the unparser gives a derived table")
                         }
@@ -2204,6 +2208,8 @@ impl Unparser<'_> {
                 "when a HAVING or QUALIFY above it reads an aggregate or window the derived table would hide",
             );
         }
+        let names_derived_table =
+            self.dialect.requires_derived_table_alias() || !hidden_qualifiers.is_empty();
         let mut captured = None;
         let mut repoint = |expr: &mut ast::Expr| {
             if let ast::Expr::CompoundIdentifier(idents) = expr {
@@ -2213,7 +2219,8 @@ impl Unparser<'_> {
                     None,
                     &|ident| self.ident_name(ident).into_owned(),
                 );
-                if captured.is_none()
+                if names_derived_table
+                    && captured.is_none()
                     && let Some((_, qualifier)) = idents.split_last()
                     && Self::is_unparser_derived_alias(
                         &self.qualifier_key(
@@ -2940,12 +2947,12 @@ impl Unparser<'_> {
         Ok(())
     }
 
-    /// Refuses a derived table over `plan` whose outputs a relation qualifies
-    /// that shares its name with a struct or map column of the statement.
+    /// Refuses a derived table over `plan` whose outputs a relation `t`
+    /// qualifies when a field access above it reads a field of a column `t`.
     ///
-    /// References above read those outputs as `t.a`, and a field of column `t`
-    /// is written `t.a` too. Named `t`, the derived table answers the field
-    /// path with its column `a`; named anything else, it leaves the qualified
+    /// References above read those outputs as `t.a`, and the field access is
+    /// written `t.a` too. Named `t`, the derived table answers the field path
+    /// with its column `a`; named anything else, it leaves the qualified
     /// references to bind to the field. Neither keeps both.
     fn ensure_no_output_relation_is_named_like_a_field_column(
         &self,
@@ -2956,7 +2963,7 @@ impl Unparser<'_> {
                 && self.field_column_meets_derived_table(qualifier.table(), plan)?
             {
                 return not_impl_err!(
-                    "Unparsing a derived table is not supported when its outputs come from a relation {qualifier} and a struct or map column of the statement has that name"
+                    "Unparsing a derived table is not supported when its outputs come from a relation {qualifier} and a field access above it reads a column of that name"
                 );
             }
         }
@@ -3020,6 +3027,27 @@ impl Unparser<'_> {
         lateral: bool,
         columns: Vec<Ident>,
     ) -> Result<()> {
+        self.derive_with_alias_when_named(
+            || Ok(alias.to_string()),
+            plan,
+            relation,
+            lateral,
+            columns,
+        )
+    }
+
+    /// [`Self::derive_with_dialect_alias`], taking the invented alias from
+    /// `alias` only once the derived table is to carry one, so a generator
+    /// whose names a statement can exhaust is not asked for a name the derived
+    /// table never takes.
+    fn derive_with_alias_when_named(
+        &self,
+        alias: impl FnOnce() -> Result<String>,
+        plan: &LogicalPlan,
+        relation: &mut RelationBuilder,
+        lateral: bool,
+        columns: Vec<Ident>,
+    ) -> Result<()> {
         self.ensure_no_output_relation_is_named_like_a_field_column(plan)?;
         if !lateral
             && columns.is_empty()
@@ -3040,7 +3068,7 @@ impl Unparser<'_> {
             || !columns.is_empty()
             || read_by_a_relation_name
         {
-            let alias = self.free_derived_table_alias(alias, plan)?;
+            let alias = self.free_derived_table_alias(&alias()?, plan)?;
             self.ensure_no_correlation_names_invented_alias(&alias, plan)?;
             self.derive(
                 plan,
@@ -5078,9 +5106,8 @@ impl Unparser<'_> {
                     // between the two aggregates (a filter, sort, limit, ...) needs
                     // its input derived here, since that node would otherwise fold
                     // into this SELECT against the wrong aggregate.
-                    let alias = self.next_free_derived_aggregate_alias(select)?;
-                    return self.derive_with_dialect_alias(
-                        &alias,
+                    return self.derive_with_alias_when_named(
+                        || self.next_free_derived_aggregate_alias(select),
                         agg.input.as_ref(),
                         relation,
                         false,
@@ -9672,17 +9699,6 @@ fn relation_name_counts(
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(counts)
-}
-
-/// Whether a reference can read fields of a column of `data_type`, writing them
-/// as `column.field`: a struct, a map, or a dictionary of either.
-fn has_fields(data_type: &arrow::datatypes::DataType) -> bool {
-    use arrow::datatypes::DataType;
-    match data_type {
-        DataType::Struct(_) | DataType::Map(_, _) => true,
-        DataType::Dictionary(_, values) => has_fields(values),
-        _ => false,
-    }
 }
 
 /// The names a column qualified by `reference` is written with: its table, or,

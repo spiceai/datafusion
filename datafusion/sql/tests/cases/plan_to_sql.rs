@@ -18385,7 +18385,10 @@ fn test_scope_refuses_an_outer_reference_its_alias_would_capture() -> Result<()>
     // `derived_projection` on a dialect that names every derived table, and the
     // outer reference `derived_projection.r`, to the enclosing query's relation of
     // that name, would bind to it: `r * r`. That scope is refused, for a sort key
-    // and for a filter, on every dialect, since every dialect names it.
+    // and for a filter, while a dialect that leaves the table unnamed keeps it:
+    // the default dialect names a derived table only when a relation's name
+    // qualifies its outputs, so it keeps the first two, and refuses the third,
+    // whose outputs `t` qualifies.
     let outer_r = || out_ref_col(DataType::Float64, "derived_projection.r");
     let pick = |inner: LogicalPlan| -> Result<LogicalPlan> {
         table_scan(
@@ -18438,17 +18441,13 @@ fn test_scope_refuses_an_outer_reference_its_alias_would_capture() -> Result<()>
         "This feature is not implemented: Unparsing a filter on a projection output that cannot be repeated is not supported when the outer reference derived_projection.r carries a name the unparser gives a derived table"
     );
 
-    assert_eq!(
-        plan_to_sql(&sorted)
-            .expect_err("the sort scope must refuse on the default dialect too")
-            .to_string(),
-        "This feature is not implemented: Unparsing a sort key reading a projection output that cannot be repeated is not supported when the outer reference derived_projection.r carries a name the unparser gives a derived table"
+    assert_snapshot!(
+        plan_to_sql(&sorted)?,
+        @r#"SELECT derived_projection.r, (SELECT r FROM (SELECT random() AS r FROM t) ORDER BY (r * derived_projection.r) DESC NULLS LAST LIMIT 1) AS pick FROM derived_projection"#
     );
-    assert_eq!(
-        plan_to_sql(&filtered)
-            .expect_err("the filter scope must refuse on the default dialect too")
-            .to_string(),
-        "This feature is not implemented: Unparsing a filter on a projection output that cannot be repeated is not supported when the outer reference derived_projection.r carries a name the unparser gives a derived table"
+    assert_snapshot!(
+        plan_to_sql(&filtered)?,
+        @r#"SELECT derived_projection.r, (SELECT r FROM (SELECT random() AS r FROM t) WHERE (r > derived_projection.r) LIMIT 1) AS pick FROM derived_projection"#
     );
 
     // The same reference in a clause above the scope, an ORDER BY the filter scope
@@ -23434,10 +23433,11 @@ fn rollup_aggregate_join_input_is_refused() -> Result<()> {
 }
 
 /// A derived table whose outputs a relation `t` qualifies is refused when a
-/// struct or map column of the statement is also called `t`. The references
-/// above it read its outputs as `t.a`, and a field of column `t` is written
-/// `t.a` too: named `t`, the derived table answers the field path with its
-/// column `a`; named anything else, the qualified references bind to the field.
+/// field access above it reads a field of a column `t`, a struct or a map. The
+/// references above read the derived table's outputs as `t.a`, and the field
+/// access is written `t.a` too: named `t`, the derived table answers the field
+/// path with its column `a`; named anything else, the qualified references
+/// bind to the field. Without such a field access, it takes the name `t`.
 #[test]
 fn test_derived_table_over_a_relation_named_like_a_field_column_is_refused() -> Result<()>
 {
@@ -23470,7 +23470,7 @@ fn test_derived_table_over_a_relation_named_like_a_field_column_is_refused() -> 
                 "a",
             )])?
             .build()?;
-        // The column `t.a` above a derived join input.
+        // The column `t.a` above a derived join input, and no field access.
         let qualified = table_scan(Some("t"), &schema, None)?
             .project(vec![
                 col("t.a"),
@@ -23480,21 +23480,33 @@ fn test_derived_table_over_a_relation_named_like_a_field_column_is_refused() -> 
             .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
             .project(vec![(col("t.a") + lit(0)).alias("result")])?
             .build()?;
-        for plan in [&field_path, &qualified] {
-            for dialect in [
+        for (dialect, expected) in [
+            (
                 &DefaultDialect {} as &dyn UnparserDialect,
+                r#"SELECT (t.a + 0) AS "result" FROM (SELECT t.a, t.t, (t.a + 1) AS k FROM t) AS t CROSS JOIN u"#,
+            ),
+            (
                 &SqliteDialect {},
+                "SELECT (`t`.`a` + 0) AS `result` FROM (SELECT `t`.`a`, `t`.`t`, (`t`.`a` + 1) AS `k` FROM `t`) AS `t` CROSS JOIN `u`",
+            ),
+            (
                 &UnparserPostgreSqlDialect {},
-            ] {
-                assert_eq!(
-                    Unparser::new(dialect)
-                        .plan_to_sql(plan)
-                        .expect_err("no name keeps both spellings bound")
-                        .strip_backtrace(),
-                    "This feature is not implemented: Unparsing a derived table is not supported when its outputs come from a relation t and a struct or map column of the statement has that name",
-                    "{column_type}: {plan}"
-                );
-            }
+                r#"SELECT ("t"."a" + 0) AS "result" FROM (SELECT "t"."a", "t"."t", ("t"."a" + 1) AS "k" FROM "t") AS "t" CROSS JOIN "u""#,
+            ),
+        ] {
+            assert_eq!(
+                Unparser::new(dialect)
+                    .plan_to_sql(&field_path)
+                    .expect_err("no name keeps both spellings bound")
+                    .strip_backtrace(),
+                "This feature is not implemented: Unparsing a derived table is not supported when its outputs come from a relation t and a field access above it reads a column of that name",
+                "{column_type}"
+            );
+            assert_eq!(
+                Unparser::new(dialect).plan_to_sql(&qualified)?.to_string(),
+                expected,
+                "{column_type}"
+            );
         }
     }
     Ok(())
@@ -23621,8 +23633,9 @@ fn test_numbered_alias_skips_a_struct_column_name() -> Result<()> {
 }
 
 /// Where the dialect keeps too few bytes of an identifier for any numbered
-/// aggregate alias to differ from a relation the statement already has, the
-/// derived table is refused rather than looped on.
+/// aggregate alias to differ from a relation the statement already has, a
+/// derived table that has to be named is refused rather than looped on, and one
+/// the dialect leaves unnamed is not asked for a name at all.
 #[test]
 fn test_numbered_alias_truncated_to_a_taken_name_is_refused() -> Result<()> {
     let plan = table_scan(Some("derived_aggregate"), &int32_schema(&["a"]), None)?
@@ -23634,11 +23647,18 @@ fn test_numbered_alias_truncated_to_a_taken_name_is_refused() -> Result<()> {
         .aggregate(Vec::<Expr>::new(), vec![sum(col("g")).alias("n")])?
         .project(vec![col("n")])?
         .build()?;
-    let short = CustomDialectBuilder::default()
-        .with_identifier_max_length(Some("derived_aggregate".len()))
-        .build();
+    let short = || {
+        CustomDialectBuilder::default()
+            .with_identifier_max_length(Some("derived_aggregate".len()))
+    };
     assert_eq!(
-        Unparser::new(&short)
+        Unparser::new(&short().build())
+            .plan_to_sql(&plan)?
+            .to_string(),
+        "SELECT sum(g) AS n FROM (SELECT derived_aggregate.a AS g FROM derived_aggregate GROUP BY derived_aggregate.a HAVING true)"
+    );
+    assert_eq!(
+        Unparser::new(&short().with_requires_derived_table_alias(true).build())
             .plan_to_sql(&plan)
             .expect_err("every numbered name truncates to the taken one")
             .strip_backtrace(),
