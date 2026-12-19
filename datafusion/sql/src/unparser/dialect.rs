@@ -938,23 +938,26 @@ impl PostgreSqlDialect {
     ) -> Result<ast::Expr> {
         let mut args = unparser.function_args_to_sql(args)?;
 
-        // Enforce the first argument to be Numeric
+        // PostgreSQL's `round` of a `numeric` breaks a tie away from zero, as
+        // DataFusion's does; its `round` of a `double precision` breaks it to
+        // even. So the first argument is rounded as a `numeric`: an argument
+        // already cast to one is left as written, and any other is cast to one.
+        // A cast the argument already has stays inside the new one, because it
+        // is part of the value: `round(CAST(x AS DECIMAL(10, 1)), 0)` rounds
+        // `x` to one place first, and a `double precision` cast first rounds a
+        // value with more digits than a double holds.
         if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))) =
             args.first_mut()
+            && !is_cast_to_numeric(expr)
         {
-            if let ast::Expr::Cast { data_type, .. } = expr {
-                // Don't create an additional cast wrapper if we can update the existing one
-                *data_type = ast::DataType::Numeric(ast::ExactNumberInfo::None);
-            } else {
-                // Wrap the expression in a new cast
-                *expr = ast::Expr::Cast {
-                    kind: ast::CastKind::Cast,
-                    expr: Box::new(expr.clone()),
-                    data_type: ast::DataType::Numeric(ast::ExactNumberInfo::None),
-                    array: false,
-                    format: None,
-                };
-            }
+            let argument = std::mem::replace(expr, ast::Expr::value(ast::Value::Null));
+            *expr = ast::Expr::Cast {
+                kind: ast::CastKind::Cast,
+                expr: Box::new(argument),
+                data_type: ast::DataType::Numeric(ast::ExactNumberInfo::None),
+                array: false,
+                format: None,
+            };
         }
 
         Ok(ast::Expr::Function(Function {
@@ -976,6 +979,20 @@ impl PostgreSqlDialect {
             uses_odbc_syntax: false,
         }))
     }
+}
+
+/// Whether `expr` is a cast to PostgreSQL's `numeric`, under any of its names.
+fn is_cast_to_numeric(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::Cast {
+            kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+            data_type: ast::DataType::Numeric(_)
+                | ast::DataType::Decimal(_)
+                | ast::DataType::Dec(_),
+            ..
+        }
+    )
 }
 
 #[derive(Default)]
