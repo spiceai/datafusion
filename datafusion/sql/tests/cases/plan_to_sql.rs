@@ -23234,3 +23234,41 @@ fn aggregate_join_input_beside_a_relation_of_its_name_is_refused() -> Result<()>
     );
     Ok(())
 }
+
+/// A filter over an aggregate stacked below the SELECT's own, as a FULL JOIN
+/// input: its derived table's name would have to replace `t` in the join
+/// condition too, which is built after the input is walked. Refused, as the
+/// FULL JOIN input's predicate is.
+#[test]
+fn filter_over_a_stacked_aggregate_full_join_input_is_refused() -> Result<()> {
+    use datafusion_expr::JoinType::Full;
+    let grouped = table_scan(Some("t"), &int32_schema(&["g"]), None)?
+        .aggregate(vec![col("t.g")], Vec::<Expr>::new())?
+        .filter(lit(true))?
+        .build()?;
+    let counted = LogicalPlanBuilder::from(grouped)
+        .join_on(
+            table_scan(Some("u"), &int32_schema(&["g"]), None)?.build()?,
+            Full,
+            vec![col("t.g").eq(col("u.g"))],
+        )?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("n")])?
+        .build()?;
+    let plan = table_scan(Some("t"), &int32_schema(&["g"]), None)?
+        .project(vec![
+            col("t.g"),
+            Expr::ScalarSubquery(datafusion_expr::Subquery {
+                subquery: Arc::new(counted),
+                outer_ref_columns: vec![],
+                spans: datafusion_common::Spans::new(),
+            })
+            .alias("n"),
+        ])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing a predicate on a FULL JOIN input that is not applied by one of its table scans is not supported"
+    );
+    Ok(())
+}

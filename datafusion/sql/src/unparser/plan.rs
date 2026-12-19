@@ -4206,7 +4206,12 @@ impl Unparser<'_> {
                 // that keeps the aggregate's grouping keeps it too.
                 if find_agg_node_within_select(plan, select.already_projected()).is_some()
                 {
-                    if select.already_aggregated() {
+                    // Below a FULL JOIN the derived table's name has to replace
+                    // the hidden relation's in the join's own condition too,
+                    // which is built after this input is walked: refused below.
+                    if select.already_aggregated()
+                        && !select.input_predicates_stay_scoped()
+                    {
                         return self.derive_stacked_aggregate(plan, select, relation);
                     }
                     if select.already_projected() && !select.has_group_by() {
