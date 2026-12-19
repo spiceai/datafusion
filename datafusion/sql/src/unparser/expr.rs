@@ -4422,9 +4422,13 @@ mod tests {
         );
         let postgres_dialect: Arc<dyn Dialect> = Arc::new(PostgreSqlDialect {});
 
-        for (dialect, identifier) in
-            [(default_dialect, "DOUBLE"), (postgres_dialect, "NUMERIC")]
-        {
+        for (dialect, expected) in [
+            (default_dialect, r#"round(CAST("a" AS DOUBLE), 2)"#),
+            (
+                postgres_dialect,
+                r#"round(CAST(CAST("a" AS DOUBLE PRECISION) AS NUMERIC), 2)"#,
+            ),
+        ] {
             let unparser = Unparser::new(dialect.as_ref());
             let expr = Expr::ScalarFunction(ScalarFunction {
                 func: Arc::new(ScalarUDF::from(
@@ -4437,10 +4441,52 @@ mod tests {
             });
             let ast = unparser.expr_to_sql(&expr)?;
 
-            let actual = format!("{ast}");
-            let expected = format!(r#"round(CAST("a" AS {identifier}), 2)"#);
+            assert_eq!(ast.to_string(), expected);
+        }
+        Ok(())
+    }
 
-            assert_eq!(actual, expected);
+    /// PostgreSQL rounds the first argument of `round` as a `numeric`, which
+    /// breaks a tie away from zero as DataFusion does. A cast to a `numeric`
+    /// stays: `round(CAST(x AS DECIMAL(10, 1)), 0)` of 1.45 is 2, as in
+    /// DataFusion, and rounding 1.45 itself to no places gives 1. A cast to a
+    /// float stays inside the cast to `numeric`. Any other cast, such as one to
+    /// an unsigned type PostgreSQL has no name for, becomes the cast to
+    /// `numeric`.
+    #[test]
+    fn test_postgres_round_keeps_the_cast_of_its_argument() -> Result<()> {
+        let unparser = Unparser::new(&PostgreSqlDialect {});
+        let round = |argument: Expr| {
+            Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(ScalarUDF::from(
+                    datafusion_functions::math::round::RoundFunc::new(),
+                )),
+                args: vec![argument, Expr::Literal(ScalarValue::Int64(Some(0)), None)],
+            })
+        };
+        let cast = |data_type| Expr::Cast(Cast::new(Box::new(col("a")), data_type));
+
+        for (argument, expected) in [
+            (
+                cast(DataType::Decimal128(10, 1)),
+                r#"round(CAST("a" AS DECIMAL(10,1)), 0)"#,
+            ),
+            (
+                cast(DataType::Decimal128(38, 0)),
+                r#"round(CAST("a" AS DECIMAL(38,0)), 0)"#,
+            ),
+            (
+                cast(DataType::Float64),
+                r#"round(CAST(CAST("a" AS DOUBLE PRECISION) AS NUMERIC), 0)"#,
+            ),
+            (cast(DataType::Int64), r#"round(CAST("a" AS NUMERIC), 0)"#),
+            (cast(DataType::UInt8), r#"round(CAST("a" AS NUMERIC), 0)"#),
+            (cast(DataType::UInt64), r#"round(CAST("a" AS NUMERIC), 0)"#),
+            (cast(DataType::Utf8), r#"round(CAST("a" AS NUMERIC), 0)"#),
+            (col("a"), r#"round(CAST("a" AS NUMERIC), 0)"#),
+        ] {
+            let actual = unparser.expr_to_sql(&round(argument.clone()))?.to_string();
+            assert_eq!(actual, expected, "{argument}");
         }
         Ok(())
     }
