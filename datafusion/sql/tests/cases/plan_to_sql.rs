@@ -23172,3 +23172,65 @@ fn invented_derived_table_name_a_correlation_inside_it_uses_is_kept() -> Result<
     );
     Ok(())
 }
+
+/// A filter over an aggregate stacked below the one a SELECT carries is derived
+/// with it, and the SELECT's references to the relation it encloses are
+/// requalified onto the derived table's name: left as `t.a`, the count would
+/// read the outer query's `t`.
+#[test]
+fn filter_over_a_stacked_aggregate_join_input_requalifies_its_references() -> Result<()> {
+    let grouped = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .aggregate(vec![col("t.a")], Vec::<Expr>::new())?
+        .filter(lit(true))?
+        .build()?;
+    let counted = LogicalPlanBuilder::from(grouped)
+        .cross_join(table_scan(Some("v"), &int32_schema(&["z"]), None)?.build()?)?
+        .aggregate(
+            Vec::<Expr>::new(),
+            vec![count(col("t.a") + col("v.z")).alias("c")],
+        )?
+        .build()?;
+    let plan = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .project(vec![
+            col("t.a"),
+            Expr::ScalarSubquery(datafusion_expr::Subquery {
+                subquery: Arc::new(counted),
+                outer_ref_columns: vec![],
+                spans: datafusion_common::Spans::new(),
+            })
+            .alias("n"),
+        ])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT "t"."a", (SELECT COUNT(("derived_aggregate_1"."a" + "v"."z")) AS "c" FROM (SELECT "t"."a" FROM "t" GROUP BY "t"."a" HAVING true) AS "derived_aggregate_1" CROSS JOIN "v") AS "n" FROM "t""#
+    );
+    Ok(())
+}
+
+/// An aggregate join input whose qualified outputs the SELECT reads by `t`,
+/// beside another relation named `t`, cannot take that name, and under any other
+/// the references would bind to the other `t`: refused.
+#[test]
+fn aggregate_join_input_beside_a_relation_of_its_name_is_refused() -> Result<()> {
+    use datafusion_expr::JoinType::Inner;
+    let schema = int32_schema(&["g", "c"]);
+    let grouped = table_scan(Some("t"), &schema, Some(vec![0]))?
+        .aggregate(vec![col("t.g")], Vec::<Expr>::new())?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(grouped)
+        .join_on(
+            table_scan(Some("t"), &schema, Some(vec![1]))?.build()?,
+            Inner,
+            vec![col("t.g").eq(col("t.c"))],
+        )?
+        .project(vec![col("t.g"), col("t.c")])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when its output t.g is read by a relation's name the derived table cannot take"
+    );
+    Ok(())
+}

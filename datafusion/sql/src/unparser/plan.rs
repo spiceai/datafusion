@@ -2689,6 +2689,55 @@ impl Unparser<'_> {
         )
     }
 
+    /// Unparses `plan`, which ends in an aggregate stacked below the one this
+    /// SELECT already carries, as a derived table, and rewrites this SELECT's
+    /// references to the relations it encloses onto its name.
+    fn derive_stacked_aggregate(
+        &self,
+        plan: &LogicalPlan,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        // The derived table always carries an alias, even for a dialect that
+        // would not require one, so this SELECT has a name to address its
+        // columns through. A bare column name would do only where the derived
+        // table is the SELECT's sole relation, which is not true under a join.
+        //
+        // The alias is numbered per SELECT because a join walks both of
+        // its sides with this one builder, so both sides can derive an
+        // aggregate into the same FROM clause. A fixed name would repeat
+        // there, and since each side requalifies its own references onto
+        // its own alias, the two sides' distinct columns would collapse
+        // onto a single qualifier.
+        let alias_name = self.next_free_derived_aggregate_alias(select);
+        let alias = self.new_ident_quoted_if_needs(alias_name.clone());
+        self.derive(
+            plan,
+            relation,
+            Some(self.new_table_alias(alias_name, vec![])),
+            false,
+        )?;
+
+        // This SELECT now reads those columns from the derived table, so a
+        // reference still qualified by a relation the derived table encloses
+        // binds to nothing. DataFusion re-plans such SQL, but a stricter remote
+        // binder rejects it, which is what breaks a federated pushdown.
+        let derived_qualifiers =
+            enclosed_qualifiers(plan.schema(), |name| self.emitted_column_name(name))?;
+        select.visit_expressions_in_clauses_mut(|expr| {
+            if let ast::Expr::CompoundIdentifier(idents) = expr {
+                requalify_column_onto_derived_table(
+                    idents,
+                    &derived_qualifiers,
+                    Some(&alias),
+                    &|ident| self.ident_name(ident).into_owned(),
+                );
+            }
+        });
+
+        Ok(())
+    }
+
     /// Unparses `plan`, which ends in an aggregate this SELECT does not compute (a
     /// join input's), as a derived table of its own, so the grouping is kept.
     ///
@@ -2727,10 +2776,25 @@ impl Unparser<'_> {
                 ));
             }
         }
-        let alias = match self.derived_table_relation_name(plan) {
-            Some(name) => name,
-            None => self.next_free_derived_aggregate_alias(select),
-        };
+        // This SELECT reads a qualified output by its relation's name, which the
+        // derived table keeps only when it takes that name; under another, the
+        // reference would bind to nothing, or to another relation of the name.
+        if let Some(name) = self.derived_table_relation_name(plan) {
+            return self.derive(
+                plan,
+                relation,
+                Some(self.new_table_alias(name, vec![])),
+                false,
+            );
+        }
+        if let Some(qualified) = plan.schema().iter().find_map(|(qualifier, field)| {
+            qualifier.map(|q| format!("{q}.{}", field.name()))
+        }) {
+            return unclaimed_aggregate_refusal(&format!(
+                "when its output {qualified} is read by a relation's name the derived table cannot take"
+            ));
+        }
+        let alias = self.next_free_derived_aggregate_alias(select);
         self.derive_with_dialect_alias(&alias, plan, relation, false, vec![])
     }
 
@@ -4137,14 +4201,17 @@ impl Unparser<'_> {
             LogicalPlan::Filter(filter) => {
                 // A predicate over an aggregate this SELECT does not compute is
                 // that aggregate's `HAVING`. Put here, it would filter this
-                // SELECT's rows instead, after the join a join input's aggregate
-                // feeds: the derived table that keeps the grouping keeps it too.
-                if (select.already_aggregated()
-                    || (select.already_projected() && !select.has_group_by()))
-                    && find_agg_node_within_select(plan, select.already_projected())
-                        .is_some()
+                // SELECT's rows instead (after the join a join input's aggregate
+                // feeds, or by this SELECT's own grouping): the derived table
+                // that keeps the aggregate's grouping keeps it too.
+                if find_agg_node_within_select(plan, select.already_projected()).is_some()
                 {
-                    return self.derive_unclaimed_aggregate(plan, select, relation);
+                    if select.already_aggregated() {
+                        return self.derive_stacked_aggregate(plan, select, relation);
+                    }
+                    if select.already_projected() && !select.has_group_by() {
+                        return self.derive_unclaimed_aggregate(plan, select, relation);
+                    }
                 }
                 // Below a FULL JOIN, a predicate the join walk did not fold into
                 // a scan's own derived table has no clause left: `WHERE`,
@@ -4766,46 +4833,7 @@ impl Unparser<'_> {
                 // `count(alias1)` against the base table — `alias1` does not exist there,
                 // and where it happens to, the DISTINCT is silently gone.
                 if select.already_aggregated() {
-                    // The derived table always carries an alias, even for a dialect that
-                    // would not require one, so this SELECT has a name to address its
-                    // columns through. A bare column name would do only where the derived
-                    // table is the SELECT's sole relation, which is not true under a join.
-                    //
-                    // The alias is numbered per SELECT because a join walks both of
-                    // its sides with this one builder, so both sides can derive an
-                    // aggregate into the same FROM clause. A fixed name would repeat
-                    // there, and since each side requalifies its own references onto
-                    // its own alias, the two sides' distinct columns would collapse
-                    // onto a single qualifier.
-                    let alias_name = self.next_free_derived_aggregate_alias(select);
-                    let alias = self.new_ident_quoted_if_needs(alias_name.clone());
-                    self.derive(
-                        plan,
-                        relation,
-                        Some(self.new_table_alias(alias_name, vec![])),
-                        false,
-                    )?;
-
-                    // This SELECT now reads those columns from the derived table, so a
-                    // reference still qualified by a relation the derived table encloses
-                    // binds to nothing. DataFusion re-plans such SQL, but a stricter remote
-                    // binder rejects it, which is what breaks a federated pushdown.
-                    let derived_qualifiers =
-                        enclosed_qualifiers(plan.schema(), |name| {
-                            self.emitted_column_name(name)
-                        })?;
-                    select.visit_expressions_in_clauses_mut(|expr| {
-                        if let ast::Expr::CompoundIdentifier(idents) = expr {
-                            requalify_column_onto_derived_table(
-                                idents,
-                                &derived_qualifiers,
-                                Some(&alias),
-                                &|ident| self.ident_name(ident).into_owned(),
-                            );
-                        }
-                    });
-
-                    return Ok(());
+                    return self.derive_stacked_aggregate(plan, select, relation);
                 }
                 // A projection claims the aggregate it reads by setting this
                 // SELECT's `GROUP BY`, and the search for that aggregate stops at
