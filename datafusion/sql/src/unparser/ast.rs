@@ -377,7 +377,7 @@ const NUMBERED_ALIAS_PREFIXES: [&str; 2] =
 ///
 /// They pre-increment a counter starting at zero, so no name they build ends in
 /// `_0`. Read by [`is_numbered_alias`], which cannot derive it from the name.
-const FIRST_ALIAS_COUNTER: usize = 1;
+pub(crate) const FIRST_ALIAS_COUNTER: usize = 1;
 
 /// Aliases the unparser gives verbatim to a derived table it introduces, one
 /// per kind of node that has to be wrapped.
@@ -427,6 +427,12 @@ fn numbered_alias(prefix: &str, counter: usize) -> String {
     format!("{prefix}_{counter}")
 }
 
+/// One of [`DERIVED_TABLE_ALIASES`], numbered for a statement where the alias
+/// itself is taken. [`is_numbered_alias`] recognises it.
+pub(crate) fn renumbered_derived_table_alias(alias: &str, counter: usize) -> String {
+    numbered_alias(alias, counter)
+}
+
 /// Whether `name` is one this module's counter-numbered generators can produce.
 ///
 /// The inverse of [`numbered_alias`], and exactly it: the counters start at 1 and
@@ -445,7 +451,7 @@ pub(crate) fn is_numbered_alias(name: &str) -> bool {
     let Some((prefix, counter)) = name.rsplit_once('_') else {
         return false;
     };
-    NUMBERED_ALIAS_PREFIXES.contains(&prefix)
+    (NUMBERED_ALIAS_PREFIXES.contains(&prefix) || DERIVED_TABLE_ALIASES.contains(&prefix))
         && counter.parse::<usize>().is_ok_and(|value| {
             value >= FIRST_ALIAS_COUNTER && numbered_alias(prefix, value) == name
         })
@@ -1632,6 +1638,15 @@ mod tests {
                 "the aggregate generator produced {aggregate}, which is not recognised"
             );
         }
+        for alias in DERIVED_TABLE_ALIASES {
+            for counter in FIRST_ALIAS_COUNTER..FIRST_ALIAS_COUNTER + 3 {
+                let renumbered = renumbered_derived_table_alias(alias, counter);
+                assert!(
+                    is_numbered_alias(&renumbered),
+                    "{renumbered}, the renumbered {alias}, is not recognised"
+                );
+            }
+        }
     }
 
     /// A name no generator can build is not one, however much it looks like one.
@@ -1642,7 +1657,10 @@ mod tests {
     /// covering anything. Why each form is unbuildable is on [`is_numbered_alias`].
     #[test]
     fn numbered_alias_lookalikes_are_not_recognised() {
-        for prefix in NUMBERED_ALIAS_PREFIXES {
+        for prefix in NUMBERED_ALIAS_PREFIXES
+            .into_iter()
+            .chain(DERIVED_TABLE_ALIASES)
+        {
             for suffix in [
                 "_0",  // the counters pre-increment, so they never reach zero
                 "_01", // parses to 1, but 1 is not spelled this way

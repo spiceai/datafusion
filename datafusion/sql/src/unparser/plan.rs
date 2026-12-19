@@ -22,8 +22,9 @@ use super::{
         DERIVED_PROJECTION_ALIAS, DERIVED_SORT_ALIAS, DERIVED_TABLE_ALIASES,
         DERIVED_UNION_ALIAS, DERIVED_UNION_INPUT_ALIAS, DERIVED_UNNEST_ALIAS,
         DERIVED_UNNEST_ROWS_ALIAS, DERIVED_WINDOW_INPUT_ALIAS, DerivedRelationBuilder,
-        QueryBuilder, RelationBuilder, SelectBuilder, TableRelationBuilder,
-        TableWithJoinsBuilder, is_numbered_alias,
+        FIRST_ALIAS_COUNTER, QueryBuilder, RelationBuilder, SelectBuilder,
+        TableRelationBuilder, TableWithJoinsBuilder, is_numbered_alias,
+        renumbered_derived_table_alias,
     },
     rewrite::{
         TableAliasRewriter, inject_column_aliases_into_subquery, normalize_union_schema,
@@ -621,7 +622,9 @@ impl Unparser<'_> {
             return None;
         }
         let key = self.relation_name_key(&name);
-        if names.outer_qualifiers.contains_key(&key) {
+        if names.outer_qualifiers.contains_key(&key)
+            || names.struct_columns.contains(&key)
+        {
             return None;
         }
         // Every relation of this name has to be inside the derived table, where
@@ -655,6 +658,15 @@ impl Unparser<'_> {
             unqualified_outer_columns.insert(self.emitted_output_name_key(&column.name)?);
             Ok(())
         })?;
+        let mut struct_columns = HashSet::new();
+        plan.apply_with_subqueries(|node| {
+            for field in node.schema().fields() {
+                if matches!(field.data_type(), arrow::datatypes::DataType::Struct(_)) {
+                    struct_columns.insert(self.relation_name_key(field.name()));
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
         Ok(StatementNames {
             outer_qualifiers,
             unqualified_outer_columns,
@@ -663,7 +675,33 @@ impl Unparser<'_> {
                 self.dialect.full_qualified_col(),
                 |name| self.relation_name_key(name),
             )?,
+            struct_columns,
         })
+    }
+
+    /// Whether a derived table over `plan` named `name` would share that name
+    /// with a relation the statement introduces outside `plan`, or with a struct
+    /// column whose fields a reference could reach as `name.field`. Inside
+    /// `plan`, a relation of the name is hidden by the derived table's own.
+    fn derived_table_name_is_taken(
+        &self,
+        name: &str,
+        plan: &LogicalPlan,
+    ) -> Result<bool> {
+        let Some(names) = self.statement_names.get() else {
+            return Ok(false);
+        };
+        let key = self.relation_name_key(name);
+        if names.struct_columns.contains(&key) {
+            return Ok(true);
+        }
+        let inside =
+            relation_name_counts(plan, self.dialect.full_qualified_col(), |name| {
+                self.relation_name_key(name)
+            })?
+            .remove(&key)
+            .unwrap_or(0);
+        Ok(names.relations.get(&key).copied().unwrap_or(0) > inside)
     }
 
     /// How many correlated references in `plan`, through every subquery, name
@@ -2849,6 +2887,28 @@ impl Unparser<'_> {
         Ok(())
     }
 
+    /// `alias`, or where [`Self::derived_table_name_is_taken`] finds it taken,
+    /// the first of `alias_1`, `alias_2`, … that is not. Two relations of one
+    /// name in a `FROM` are an error, and a struct column of the name lets a
+    /// field path above read the derived table's column instead.
+    fn free_derived_table_alias(
+        &self,
+        alias: &str,
+        plan: &LogicalPlan,
+    ) -> Result<String> {
+        if !self.derived_table_name_is_taken(alias, plan)? {
+            return Ok(alias.to_string());
+        }
+        let mut counter = FIRST_ALIAS_COUNTER;
+        loop {
+            let candidate = renumbered_derived_table_alias(alias, counter);
+            if !self.derived_table_name_is_taken(&candidate, plan)? {
+                return Ok(candidate);
+            }
+            counter += 1;
+        }
+    }
+
     /// Unparses `plan` as a derived table the unparser names itself: after the
     /// relation its outputs come from where [`Self::derived_table_relation_name`]
     /// finds that safe, otherwise `alias`.
@@ -2889,11 +2949,12 @@ impl Unparser<'_> {
             || !columns.is_empty()
             || read_by_a_relation_name
         {
-            self.ensure_no_correlation_names_invented_alias(alias, plan)?;
+            let alias = self.free_derived_table_alias(alias, plan)?;
+            self.ensure_no_correlation_names_invented_alias(&alias, plan)?;
             self.derive(
                 plan,
                 relation,
-                Some(self.new_table_alias(alias.to_string(), columns)),
+                Some(self.new_table_alias(alias, columns)),
                 lateral,
             )
         } else {
@@ -4929,8 +4990,9 @@ impl Unparser<'_> {
                     // between the two aggregates (a filter, sort, limit, ...) needs
                     // its input derived here, since that node would otherwise fold
                     // into this SELECT against the wrong aggregate.
+                    let alias = self.next_free_derived_aggregate_alias(select);
                     return self.derive_with_dialect_alias(
-                        "derived_aggregate",
+                        &alias,
                         agg.input.as_ref(),
                         relation,
                         false,

@@ -259,13 +259,36 @@ fn roundtrip_statement() -> Result<()> {
             .sql_statement_to_plan(roundtrip_statement.clone())
             .unwrap();
 
+        let original_names = relation_names(&plan)?;
         assert_eq!(
-            without_identity_aliases(plan)?,
-            without_identity_aliases(plan_roundtrip)?
+            without_identity_aliases(plan, &original_names)?,
+            without_identity_aliases(plan_roundtrip, &original_names)?
         );
     }
 
     Ok(())
+}
+
+/// The names of the relations `plan` introduces: scans and subquery aliases,
+/// through every subquery.
+fn relation_names(
+    plan: &LogicalPlan,
+) -> Result<std::collections::HashSet<TableReference>> {
+    use datafusion_common::tree_node::TreeNodeRecursion;
+    let mut names = std::collections::HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::TableScan(scan) => {
+                names.insert(scan.table_name.clone());
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                names.insert(alias.alias.clone());
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(names)
 }
 
 /// `plan` with each alias that repeats the name of the column it wraps removed.
@@ -274,13 +297,53 @@ fn roundtrip_statement() -> Result<()> {
 /// AS "COUNT(*)"`), since engines other than DataFusion name it otherwise
 /// (PostgreSQL: `count`). Planned again, the name becomes an alias that renames
 /// nothing, so it is dropped before the plans are compared.
-fn without_identity_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
-    use datafusion_common::tree_node::{Transformed, TreeNode};
+///
+/// A derived table the unparser named only so its SQL parses (`derived_*`) is
+/// dropped too, and the columns read through its name are given back the
+/// qualifier each has inside it. Only a name `original_names` lacks, that one
+/// subquery alias in `plan` carries, over an input with no column name twice,
+/// is mapped: every reference spelled with it then binds to that alias, in
+/// whatever scope it sits. Any other keeps its alias, which the comparison sees.
+fn without_identity_aliases(
+    plan: LogicalPlan,
+    original_names: &std::collections::HashSet<TableReference>,
+) -> Result<LogicalPlan> {
+    use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
     use std::collections::HashMap;
     // Columns the unparser's invented derived-table names qualify, mapped back
-    // to the qualifier each column has inside that derived table.
-    let mut invented: HashMap<TableReference, HashMap<String, Option<TableReference>>> =
-        HashMap::new();
+    // to the qualifier each column has inside that derived table; `None` for a
+    // name that cannot be mapped.
+    let mut invented: HashMap<
+        TableReference,
+        Option<HashMap<String, Option<TableReference>>>,
+    > = HashMap::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::SubqueryAlias(subquery_alias) = node
+            && subquery_alias.alias.table().starts_with("derived_")
+            && !original_names.contains(&subquery_alias.alias)
+        {
+            let mut by_name = HashMap::new();
+            let mut unique = true;
+            for (qualifier, field) in subquery_alias.input.schema().iter() {
+                unique &= by_name
+                    .insert(field.name().clone(), qualifier.cloned())
+                    .is_none();
+            }
+            invented
+                .entry(subquery_alias.alias.clone())
+                .and_modify(|mapping| *mapping = None)
+                .or_insert_with(|| unique.then_some(by_name));
+        }
+        // A scan of the name makes a reference spelled with it ambiguous.
+        if let LogicalPlan::TableScan(scan) = node {
+            invented.insert(scan.table_name.clone(), None);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let invented: HashMap<_, _> = invented
+        .into_iter()
+        .filter_map(|(alias, mapping)| Some((alias, mapping?)))
+        .collect();
     plan.transform_up_with_subqueries(|node| {
         // A derived table named after the one relation its outputs come from,
         // which the unparser writes where the plan has no subquery alias:
@@ -294,25 +357,10 @@ fn without_identity_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
         {
             return Ok(Transformed::yes(subquery_alias.input.as_ref().clone()));
         }
-        // A derived table the unparser named only so its SQL parses: the
-        // columns read through that name are the input's own columns. A name
-        // the input schema holds twice cannot be mapped back, so that plan
-        // keeps its alias and the comparison still sees it.
         if let LogicalPlan::SubqueryAlias(subquery_alias) = &node
-            && subquery_alias.alias.table().starts_with("derived_")
+            && invented.contains_key(&subquery_alias.alias)
         {
-            let input_schema = subquery_alias.input.schema();
-            let mut by_name = HashMap::new();
-            let mut unique = true;
-            for (qualifier, field) in input_schema.iter() {
-                unique &= by_name
-                    .insert(field.name().clone(), qualifier.cloned())
-                    .is_none();
-            }
-            if unique {
-                invented.insert(subquery_alias.alias.clone(), by_name);
-                return Ok(Transformed::yes(subquery_alias.input.as_ref().clone()));
-            }
+            return Ok(Transformed::yes(subquery_alias.input.as_ref().clone()));
         }
         let rewritten = node.map_expressions(|expr| {
             expr.transform_up(|expr| match expr {
@@ -23153,9 +23201,11 @@ fn aggregate_join_input_beside_an_unqualified_correlation_on_another_name() -> R
 
 /// A derived table the unparser gives a fixed name, here the `DISTINCT` inside a
 /// row-limited join input, would capture a correlated reference that names a
-/// relation of that name: refused.
+/// relation of that name. The statement already has a relation of the name, so
+/// the derived table takes the next free numbered one, and the correlated
+/// `derived_distinct.a` still reads the enclosing relation.
 #[test]
-fn invented_derived_table_name_a_correlation_uses_is_refused() -> Result<()> {
+fn invented_derived_table_name_a_correlation_uses_is_renumbered() -> Result<()> {
     let limited = table_scan(Some("t"), &int32_schema(&["x"]), None)?
         .project(vec![col("t.x").alias("a")])?
         .distinct()?
@@ -23176,7 +23226,7 @@ fn invented_derived_table_name_a_correlation_uses_is_refused() -> Result<()> {
     let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
     assert_snapshot!(
         unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
-        @"This feature is not implemented: Unparsing a derived table is not supported when a correlated reference names a relation derived_distinct, the name the unparser gives the derived table"
+        @r#"SELECT * FROM "v" AS "derived_distinct" WHERE EXISTS (SELECT "u"."id" FROM (SELECT * FROM (SELECT "a" FROM (SELECT DISTINCT "t"."x" AS "a" FROM "t") AS "derived_distinct_1" WHERE ("a" <> "derived_distinct"."a") ORDER BY "a" ASC NULLS LAST) AS "s" LIMIT 1) AS "s" CROSS JOIN "u")"#
     );
     Ok(())
 }
@@ -23379,6 +23429,121 @@ fn rollup_aggregate_join_input_is_refused() -> Result<()> {
     assert_snapshot!(
         unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
         @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when it groups by grouping sets"
+    );
+    Ok(())
+}
+
+/// A derived table does not take the name of a struct column in the statement:
+/// the field path above it is written `t.a`, which an engine reads as column `a`
+/// of a relation `t` where one is in scope, and as field `a` of column `t` only
+/// where none is.
+#[test]
+fn test_derived_table_is_not_named_like_a_struct_column() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new(
+            "t",
+            DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
+                "a",
+                DataType::Int32,
+                false,
+            )])),
+            false,
+        ),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .project(vec![col("t.a"), col("t.t")])?
+        .project(vec![datafusion_functions::core::expr_fn::get_field(
+            col("t.t"),
+            "a",
+        )])?
+        .build()?;
+    for (dialect, expected) in [
+        (
+            &DefaultDialect {} as &dyn UnparserDialect,
+            r#"SELECT t.a AS "t.t[a]" FROM (SELECT t.a, t.t FROM t) AS derived_projection"#,
+        ),
+        (
+            &SqliteDialect {},
+            "SELECT `t`.`a` AS `t.t[a]` FROM (SELECT `t`.`a`, `t`.`t` FROM `t`) AS `derived_projection`",
+        ),
+        (
+            &UnparserPostgreSqlDialect {},
+            r#"SELECT "t"."a" AS "t.t[a]" FROM (SELECT "t"."a", "t"."t" FROM "t") AS "derived_projection""#,
+        ),
+    ] {
+        assert_eq!(
+            Unparser::new(dialect).plan_to_sql(&plan)?.to_string(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+/// A derived table the unparser names itself does not take a name a relation
+/// beside it already has: two relations of one name in a `FROM` are an error.
+#[test]
+fn test_invented_derived_table_name_skips_a_relation_of_that_name() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .cross_join(table_scan(Some("u"), &int32_schema(&["b"]), None)?.build()?)?
+        .project(vec![
+            col("t.a"),
+            col("u.b"),
+            (col("t.a") + lit(1)).alias("c"),
+        ])?
+        .join_on(
+            table_scan(Some("derived_projection"), &int32_schema(&["a"]), None)?
+                .build()?,
+            datafusion_common::JoinType::Inner,
+            vec![lit(true)],
+        )?
+        .project(vec![col("derived_projection.a")])?
+        .build()?;
+    for (dialect, expected) in [
+        (
+            &DefaultDialect {} as &dyn UnparserDialect,
+            "SELECT derived_projection.a FROM (SELECT t.a, u.b, (t.a + 1) AS c FROM t CROSS JOIN u) AS derived_projection_1 INNER JOIN derived_projection ON true",
+        ),
+        (
+            &UnparserPostgreSqlDialect {},
+            r#"SELECT "derived_projection"."a" FROM (SELECT "t"."a", "u"."b", ("t"."a" + 1) AS "c" FROM "t" CROSS JOIN "u") AS "derived_projection_1" INNER JOIN "derived_projection" ON true"#,
+        ),
+    ] {
+        assert_eq!(
+            Unparser::new(dialect).plan_to_sql(&plan)?.to_string(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+/// [`without_identity_aliases`] does not map a `derived_*` name a scan also
+/// carries, or one two subquery aliases carry: the references spelled with it
+/// could bind to either, and mapping them would equate plans that differ.
+#[test]
+fn test_identity_alias_normalization_keeps_an_ambiguous_derived_name() -> Result<()> {
+    let exists_over = |name: &str| -> Result<LogicalPlan> {
+        let inner = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+            .alias(name)?
+            .project(vec![lit(1)])?
+            .build()?;
+        table_scan(Some("t"), &int32_schema(&["a"]), None)?
+            .cross_join(
+                table_scan(Some("derived_projection"), &int32_schema(&["a"]), None)?
+                    .build()?,
+            )?
+            .filter(exists(Arc::new(inner)))?
+            .build()
+    };
+    let reads = |column: &str| -> Result<LogicalPlan> {
+        LogicalPlanBuilder::from(exists_over("derived_projection")?)
+            .project(vec![col(column)])?
+            .build()
+    };
+    let none = std::collections::HashSet::new();
+    assert_ne!(
+        without_identity_aliases(reads("derived_projection.a")?, &none)?,
+        without_identity_aliases(reads("t.a")?, &none)?
     );
     Ok(())
 }
