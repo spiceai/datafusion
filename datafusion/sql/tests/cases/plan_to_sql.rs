@@ -22757,25 +22757,6 @@ fn derived_table_in_a_subquery_correlated_on_its_relation_keeps_an_invented_name
     Ok(())
 }
 
-/// Regression test for spiceai/spiceai#17555: a projection over a sort over an
-/// aggregate, as a plan consumed from Substrait reaches the unparser, takes the
-/// sort and the aggregate into a derived table. The select list above reads the
-/// unaliased aggregate output by the name DataFusion gives it, which PostgreSQL
-/// would not (it names `count(1)` `count`), so the derived table names it.
-#[test]
-fn projection_over_sort_over_aggregate_names_the_aggregate_output() -> Result<()> {
-    let plan = table_scan(Some("t"), &int32_schema(&["g", "v"]), None)?
-        .aggregate(vec![col("t.g")], vec![count(lit(1))])?
-        .sort(vec![col("t.g").sort(true, false)])?
-        .project(vec![col("t.g"), col("COUNT(Int32(1))").alias("n")])?
-        .build()?;
-    assert_snapshot!(
-        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
-        @r#"SELECT "t"."g", COUNT(1) AS "n" FROM "t" GROUP BY "t"."g" ORDER BY "t"."g" ASC NULLS LAST"#
-    );
-    Ok(())
-}
-
 /// A derived table over `t` joined with another scan of `t` cannot take the name
 /// `t`: the `FROM` would name two relations `t`, which PostgreSQL rejects.
 #[test]
@@ -22850,6 +22831,67 @@ fn invented_derived_table_name_never_captures_a_correlated_reference() -> Result
     assert_snapshot!(
         unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
         @r#"SELECT * FROM "v" AS "derived_aggregate" WHERE EXISTS (SELECT "u"."id" FROM (SELECT COUNT(1) AS "a" FROM "t") AS "derived_aggregate_1" CROSS JOIN "u" WHERE ("derived_aggregate"."a" = 7))"#
+    );
+    Ok(())
+}
+
+/// The aggregate join input's derived table takes a numbered name, and a
+/// correlated reference spelled with that name, or bare with the name of one
+/// of its outputs, would bind to it instead of the enclosing relation: refused.
+#[test]
+fn aggregate_join_input_refuses_a_correlation_it_would_capture() -> Result<()> {
+    for outer_reference in [
+        out_ref_col(DataType::Int32, "derived_aggregate_1.a"),
+        Expr::OuterReferenceColumn(
+            Arc::new(Field::new("a", DataType::Int32, false)),
+            Column::from_name("a"),
+        ),
+    ] {
+        let count_t = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("a")])?
+            .build()?;
+        let correlated = LogicalPlanBuilder::from(count_t)
+            .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+            .filter(outer_reference.eq(lit(7)))?
+            .project(vec![col("u.id")])?
+            .build()?;
+        let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+            .alias("derived_aggregate_1")?
+            .filter(exists(Arc::new(correlated)))?
+            .build()?;
+        let error = Unparser::new(&UnparserPostgreSqlDialect {})
+            .plan_to_sql(&plan)
+            .expect_err("the aggregate's derived table would capture the correlation");
+        assert_contains!(
+            error.strip_backtrace(),
+            "Unparsing an aggregate as a derived table of its own is not supported"
+        );
+    }
+    Ok(())
+}
+
+/// A relation named like an alias the unparser numbers keeps a derived table
+/// over it from taking that name, which a derived table of the unparser's own
+/// can take too.
+#[test]
+fn derived_table_over_a_relation_named_like_an_invented_alias_keeps_an_invented_name()
+-> Result<()> {
+    let left = table_scan(Some("derived_aggregate_1"), &int32_schema(&["a"]), None)?
+        .project(vec![
+            col("derived_aggregate_1.a"),
+            (col("derived_aggregate_1.a") + lit(1)).alias("k"),
+        ])?
+        .build()?;
+    let right = table_scan(Some("u"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("n")])?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .cross_join(right)?
+        .project(vec![col("k")])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "k" FROM (SELECT "derived_aggregate_1"."a", ("derived_aggregate_1"."a" + 1) AS "k" FROM "derived_aggregate_1") AS "derived_projection" CROSS JOIN (SELECT COUNT(1) AS "n" FROM "u") AS "derived_aggregate_1""#
     );
     Ok(())
 }

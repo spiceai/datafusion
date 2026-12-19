@@ -924,6 +924,14 @@ pub(crate) fn unrepeatable_output_refusal<T>(detail: &str) -> Result<T> {
     )
 }
 
+/// Refuses an aggregate no projection claims, which becomes a derived table of
+/// its own, when a correlated reference above would bind to that derived table.
+pub(crate) fn unclaimed_aggregate_refusal<T>(detail: &str) -> Result<T> {
+    not_impl_err!(
+        "Unparsing an aggregate as a derived table of its own is not supported {detail}"
+    )
+}
+
 /// [`unrepeatable_output_refusal`] for a sort key: the same shapes, refused in the
 /// key's own words.
 pub(crate) fn unrepeatable_sort_key_refusal<T>(detail: &str) -> Result<T> {

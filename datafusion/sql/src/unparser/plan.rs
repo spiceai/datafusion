@@ -43,8 +43,8 @@ use super::{
         scope_sort_over_projection, select_list_wraps_a_grouping_expr,
         sort_keys_scope_their_distinct, sort_keys_scope_their_projection,
         stacked_filters_read_unrepeatable_output,
-        try_transform_to_simple_table_scan_with_filters, unproject_projection_exprs,
-        unproject_sort_expr, unproject_unnest_expr,
+        try_transform_to_simple_table_scan_with_filters, unclaimed_aggregate_refusal,
+        unproject_projection_exprs, unproject_sort_expr, unproject_unnest_expr,
         unproject_unnest_expr_as_flatten_value, unproject_window_exprs,
         unrepeatable_output_refusal, unrepeatable_sort_key_refusal,
     },
@@ -607,6 +607,11 @@ impl Unparser<'_> {
         // Only the last component survives as an alias, so a reference spelled
         // with the full path would point at a name that is gone.
         if self.dialect.full_qualified_col() && first.to_vec().len() > 1 {
+            return None;
+        }
+        // A name the unparser invents for derived tables of its own could also be
+        // invented for another derived table of this statement.
+        if Self::is_unparser_derived_alias(&self.emitted_qualifier_key(first)) {
             return None;
         }
         let name = first.table().to_string();
@@ -4658,6 +4663,15 @@ impl Unparser<'_> {
                 // input would drop the grouping and return its input's rows, so it
                 // becomes a derived table of its own.
                 if select.already_projected() && !select.has_group_by() {
+                    // The clauses already on this SELECT stay above the derived
+                    // table, where a correlated reference spelled with its name or
+                    // an output's would bind to it instead.
+                    self.ensure_scope_captures_no_outer_reference(
+                        std::iter::empty(),
+                        select,
+                        plan.schema(),
+                        unclaimed_aggregate_refusal,
+                    )?;
                     let alias = select.next_derived_aggregate_alias();
                     return self.derive_with_dialect_alias(
                         &alias,
