@@ -403,20 +403,46 @@ pub(crate) fn name_derived_scope_outputs(
 }
 
 /// A projection over `plan`, an [Aggregate](LogicalPlan::Aggregate), naming each
-/// output the schema leaves unqualified by that name; `None` when every output is
-/// a qualified grouping column, which the scope already names.
+/// output that would otherwise reach the `SELECT` list unnamed by the name the
+/// schema reports; `None` when every output is already named, either as a
+/// qualified grouping column or by an alias of its own.
 fn name_aggregate_outputs(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+    let LogicalPlan::Aggregate(agg) = plan else {
+        return Ok(None);
+    };
     let schema = plan.schema();
-    if schema.iter().all(|(qualifier, _)| qualifier.is_some()) {
+    // Grouping sets add an internal grouping id the expressions don't list, so
+    // the outputs are only matched to their expressions without them.
+    let output_exprs = (!matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
+        && agg.group_expr.len() + agg.aggr_expr.len() == schema.fields().len())
+    .then(|| {
+        agg.group_expr
+            .iter()
+            .chain(agg.aggr_expr.iter())
+            .collect::<Vec<_>>()
+    });
+    let needs_name = |index: usize, qualifier: Option<&TableReference>| {
+        qualifier.is_none()
+            && !output_exprs
+                .as_ref()
+                .is_some_and(|exprs| matches!(exprs[index], Expr::Alias(_)))
+    };
+    if !schema
+        .iter()
+        .enumerate()
+        .any(|(index, (qualifier, _))| needs_name(index, qualifier))
+    {
         return Ok(None);
     }
     let exprs = schema
         .iter()
-        .map(|(qualifier, field)| {
+        .enumerate()
+        .map(|(index, (qualifier, field))| {
             let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-            match qualifier {
-                Some(_) => column,
-                None => column.alias(field.name().clone()),
+            if needs_name(index, qualifier) {
+                column.alias(field.name().clone())
+            } else {
+                column
             }
         })
         .collect::<Vec<_>>();

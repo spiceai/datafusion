@@ -18,7 +18,7 @@
 mod aggregation_tests;
 mod builtin_expr_semantics_tests;
 mod consumer_integration;
-mod derived_scope_probe;
+mod derived_table_scope;
 mod emit_kind_tests;
 mod function_test;
 mod logical_plans;

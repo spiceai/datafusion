@@ -2591,7 +2591,12 @@ impl Unparser<'_> {
             && self.dialect.requires_derived_table_alias()
             && let Some(name) = self.derived_table_relation_name(plan)
         {
-            return self.derive(plan, relation, Some(self.new_table_alias(name, vec![])), false);
+            return self.derive(
+                plan,
+                relation,
+                Some(self.new_table_alias(name, vec![])),
+                false,
+            );
         }
         if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
             self.derive(
@@ -9226,9 +9231,7 @@ fn join_key_match(left: &Expr, right: &Expr, null_equality: NullEquality) -> Exp
 /// The relations the correlated references in `plan` name, through every
 /// subquery; `None` when one names no relation. See
 /// `Unparser::outer_referenced_relations`.
-fn outer_referenced_relations(
-    plan: &LogicalPlan,
-) -> Result<Option<HashSet<String>>> {
+fn outer_referenced_relations(plan: &LogicalPlan) -> Result<Option<HashSet<String>>> {
     let mut names = HashSet::new();
     let mut unqualified = false;
     plan.apply_with_subqueries(|node| {

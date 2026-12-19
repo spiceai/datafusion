@@ -104,7 +104,8 @@ pub struct Unparser<'a> {
     /// enclosing query spelled the same way, so the name is taken only when no
     /// correlated reference in the statement could be spelled with it. Set by the
     /// top-level render and shared with every render nested in it.
-    outer_referenced_relations: Arc<std::sync::OnceLock<Option<std::collections::HashSet<String>>>>,
+    outer_referenced_relations:
+        Arc<std::sync::OnceLock<Option<std::collections::HashSet<String>>>>,
 }
 
 impl<'a> Unparser<'a> {

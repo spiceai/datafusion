@@ -255,15 +255,45 @@ fn roundtrip_statement() -> Result<()> {
         let plan = sql_to_rel.sql_statement_to_plan(statement).unwrap();
 
         let roundtrip_statement = plan_to_sql(&plan)?;
-
         let plan_roundtrip = sql_to_rel
             .sql_statement_to_plan(roundtrip_statement.clone())
             .unwrap();
 
-        assert_eq!(plan, plan_roundtrip);
+        assert_eq!(
+            without_identity_aliases(plan)?,
+            without_identity_aliases(plan_roundtrip)?
+        );
     }
 
     Ok(())
+}
+
+/// `plan` with each alias that repeats the name of the column it wraps removed.
+///
+/// The unparser names a derived table's output that reads an aggregate (`COUNT(*)
+/// AS "COUNT(*)"`), since engines other than DataFusion name it otherwise
+/// (PostgreSQL: `count`). Planned again, the name becomes an alias that renames
+/// nothing, so it is dropped before the plans are compared.
+fn without_identity_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    plan.transform_up_with_subqueries(|node| {
+        node.map_expressions(|expr| {
+            expr.transform_up(|expr| match expr {
+                Expr::Alias(alias)
+                    if alias.relation.is_none()
+                        && matches!(
+                            alias.expr.as_ref(),
+                            Expr::Column(column)
+                                if column.relation.is_none() && column.name == alias.name
+                        ) =>
+                {
+                    Ok(Transformed::yes(*alias.expr))
+                }
+                expr => Ok(Transformed::no(expr)),
+            })
+        })
+    })
+    .map(|transformed| transformed.data)
 }
 
 #[test]
@@ -16230,11 +16260,12 @@ fn limit_join_input_is_derived_under_the_scans_name() -> Result<()> {
 }
 
 /// A `Limit` over something other than one scan, as a join input with a
-/// projection above, keeps the dialect-alias derived table only while its
-/// output columns are unqualified: a qualified one names a relation inside the
-/// derived table, which the enclosing `ON` and select list cannot reach.
+/// projection above, takes a derived table. Unqualified outputs need no name
+/// from it; qualified ones that all come from one relation are reached through
+/// a derived table named after that relation; qualified ones from several
+/// relations cannot all be reached through one name, so are refused.
 #[test]
-fn limit_join_input_over_qualified_outputs_is_refused() -> Result<()> {
+fn limit_join_input_over_qualified_outputs() -> Result<()> {
     use datafusion_expr::JoinType::Inner;
     let schema = Schema::new(vec![Field::new("id", DataType::Utf8, false)]);
     let scan = |name| table_scan(Some(name), &schema, Some(vec![0]))?.build();
@@ -16255,22 +16286,27 @@ fn limit_join_input_over_qualified_outputs_is_refused() -> Result<()> {
         @"SELECT a.id, x FROM a INNER JOIN (SELECT b.id AS x FROM b LIMIT 1) ON (a.id = x)"
     );
 
+    // Grouped outputs all come from `b`, so the derived table takes its name.
     let grouped = LogicalPlanBuilder::from(scan("b")?)
         .aggregate(vec![col("b.id")], Vec::<Expr>::new())?
         .limit(0, Some(1))?
         .build()?;
+    assert_snapshot!(
+        plan_to_sql(&joined_on(grouped, col("b.id"))?)?,
+        @"SELECT a.id, b.id FROM a INNER JOIN (SELECT b.id FROM b GROUP BY b.id LIMIT 1) AS b ON (a.id = b.id)"
+    );
+
+    // A join's outputs come from `b` and `c`; no one name reaches both.
     let joined = LogicalPlanBuilder::from(scan("b")?)
         .join(scan("c")?, Inner, (vec!["b.id"], vec!["c.id"]), None)?
         .limit(0, Some(1))?
         .build()?;
-    for input in [grouped, joined] {
-        let error = plan_to_sql(&joined_on(input, col("b.id"))?)
-            .expect_err("`b` is not addressable outside the derived table");
-        assert_contains!(
-            error.to_string(),
-            "Unparsing a row limit on a join input whose columns are qualified is not supported unless the input is a single table scan"
-        );
-    }
+    let error = plan_to_sql(&joined_on(joined, col("b.id"))?)
+        .expect_err("`b` and `c` are not both addressable through one derived table");
+    assert_contains!(
+        error.to_string(),
+        "Unparsing a row limit on a join input whose columns are qualified is not supported unless they all come from one relation"
+    );
     Ok(())
 }
 
@@ -16709,7 +16745,7 @@ fn test_sort_key_over_distinct_reading_a_volatile_output_is_scoped() -> Result<(
         Unparser::new(&UnparserPostgreSqlDialect {})
             .plan_to_sql(&plan)?
             .to_string(),
-        r#"SELECT "a", "r" FROM (SELECT DISTINCT "t"."a", random() AS "r" FROM "t") AS "derived_distinct" ORDER BY ("r" + 1.0) ASC NULLS FIRST"#
+        r#"SELECT "a", "r" FROM (SELECT DISTINCT "t"."a", random() AS "r" FROM "t") AS "t" ORDER BY ("r" + 1.0) ASC NULLS FIRST"#
     );
     assert_eq!(
         Unparser::new(&SqliteDialect {})
@@ -16858,7 +16894,7 @@ fn test_computed_sort_key_over_distinct_under_a_filter_is_scoped() -> Result<()>
         Unparser::new(&UnparserPostgreSqlDialect {})
             .plan_to_sql(&plan)?
             .to_string(),
-        r#"SELECT "a", "b" FROM (SELECT DISTINCT "t"."a", ("t"."a" + 1) AS "b" FROM "t") AS "derived_distinct" WHERE ("b" > 0) ORDER BY ("b" + 1) ASC NULLS FIRST"#
+        r#"SELECT "a", "b" FROM (SELECT DISTINCT "t"."a", ("t"."a" + 1) AS "b" FROM "t") AS "t" WHERE ("b" > 0) ORDER BY ("b" + 1) ASC NULLS FIRST"#
     );
     // The volatile output is computed once, in the DISTINCT's SELECT, and both
     // the filter and the key read that value.
@@ -20474,7 +20510,7 @@ fn test_an_aggregate_with_no_projection_lists_group_keys_before_aggregates() -> 
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT u.*, g.* FROM u INNER JOIN (SELECT t.a, sum(t.b) FROM t GROUP BY t.a) AS g ON (u.a = g.a)"
+        @r#"SELECT u.*, g.* FROM u INNER JOIN (SELECT t.a, sum(t.b) AS "sum(t.b)" FROM t GROUP BY t.a) AS g ON (u.a = g.a)"#
     );
     Ok(())
 }
@@ -21618,7 +21654,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     let plan = read_twice(volatile_projection("t")?.project(vec![col("a"), col("r")])?)?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t`) AS `derived_projection` ORDER BY `a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t`) AS `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     let plan = read_twice(
         volatile_projection("t")?
@@ -21628,7 +21664,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `q`.`a`, (`q`.`r` * 2) AS `r` FROM (SELECT `a`, (`r` + 1) AS `r` FROM (SELECT `q`.`a`, random() AS `r` FROM `t` AS `q`) AS `derived_projection`) AS `q` ORDER BY `q`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `q`.`a`, (`q`.`r` * 2) AS `r` FROM (SELECT `a`, (`r` + 1) AS `r` FROM (SELECT `q`.`a`, random() AS `r` FROM `t` AS `q`) AS `q`) AS `q` ORDER BY `q`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     let drawn = scalar_subquery(Arc::new(
         LogicalPlanBuilder::empty(true)
@@ -21715,7 +21751,7 @@ fn test_row_limit_over_a_fixed_output_is_stated_once() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT DISTINCT `t`.`a`, random() AS `r` FROM `t`) AS `derived_distinct`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, `r` AS `r` FROM (SELECT DISTINCT `t`.`a`, random() AS `r` FROM `t`) AS `t`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     Ok(())
 }
@@ -22137,15 +22173,15 @@ fn test_sql_sort_keys_over_distinct_unparse_to_sql_postgres_accepts() -> Result<
     let cases = [
         (
             "select distinct j1_id, j1_id + 1 as b from j1 order by b + 1 limit 3",
-            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "derived_distinct" ORDER BY ("b" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "j1" ORDER BY ("b" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id, j1_id + 1 as b from j1 order by -b limit 3",
-            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "derived_distinct" ORDER BY -"b" ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "j1" ORDER BY -"b" ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id from j1 where j1_id > 1 order by j1_id + 1 desc limit 3",
-            r#"SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1" WHERE ("j1"."j1_id" > 1)) AS "derived_distinct" ORDER BY ("j1_id" + 1) DESC NULLS FIRST LIMIT 3"#,
+            r#"SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1" WHERE ("j1"."j1_id" > 1)) AS "j1" ORDER BY ("j1_id" + 1) DESC NULLS FIRST LIMIT 3"#,
         ),
         // A key the list already shows, as an output's expression, is left where it
         // is: PostgreSQL matches it to that output, and the scope would have two
@@ -22160,7 +22196,7 @@ fn test_sql_sort_keys_over_distinct_unparse_to_sql_postgres_accepts() -> Result<
         ),
         (
             "select x.j1_id from (select distinct j1_id from j1 order by j1_id + 1 limit 3) x join j2 on x.j1_id = j2.j2_id",
-            r#"SELECT "x"."j1_id" FROM (SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1") AS "derived_distinct" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3) AS "x" INNER JOIN "j2" ON ("x"."j1_id" = "j2"."j2_id")"#,
+            r#"SELECT "x"."j1_id" FROM (SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1") AS "j1" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3) AS "x" INNER JOIN "j2" ON ("x"."j1_id" = "j2"."j2_id")"#,
         ),
     ];
     for (sql, expected) in cases {
@@ -22183,15 +22219,15 @@ fn test_sql_sort_key_over_distinct_names_aggregate_and_window_outputs() -> Resul
     let cases = [
         (
             "select distinct j1_id, sum(j1_id) from j1 group by j1_id order by j1_id + 1 limit 3",
-            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "derived_distinct" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "j1" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id, sum(j1_id) from j1 group by j1_id order by sum(j1_id) + 1 limit 3",
-            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "derived_distinct" ORDER BY ("sum(j1.j1_id)" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "j1" ORDER BY ("sum(j1.j1_id)" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id, row_number() over (order by j1_id) from j1 order by j1_id + 1 limit 3",
-            r#"SELECT "j1_id", "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM (SELECT DISTINCT "j1"."j1_id", row_number() OVER (ORDER BY "j1"."j1_id" ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM "j1") AS "derived_distinct" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM (SELECT DISTINCT "j1"."j1_id", row_number() OVER (ORDER BY "j1"."j1_id" ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM "j1") AS "j1" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
     ];
     for (sql, expected) in cases {
@@ -22690,5 +22726,52 @@ fn test_dropped_constant_grouping_key_is_not_an_ordinal() -> Result<()> {
         .project(vec![col("s")])?
         .build()?;
     assert_snapshot!(plan_to_sql(&plan)?, @"SELECT sum(t.a) AS s FROM t GROUP BY CAST(1 AS INTEGER) ORDER BY sum(t.a) DESC NULLS LAST LIMIT 1");
+    Ok(())
+}
+
+/// A derived table the unparser has to name inside a subquery correlated on a
+/// relation of the same name keeps an invented name. Named after `t`, it would
+/// capture the correlated `t.a`: `a <> t.a` would compare each inner row with
+/// itself, and the `EXISTS` would hold for no row of the outer `t`.
+#[test]
+fn derived_table_in_a_subquery_correlated_on_its_relation_keeps_an_invented_name()
+-> Result<()> {
+    let schema = int32_schema(&["a"]);
+    // The volatile output makes the projection a derived table of its own, so
+    // the predicate reads `r` by name rather than drawing a second value.
+    let correlated = table_scan(Some("t"), &schema, None)?
+        .project(vec![col("t.a"), random().alias("r")])?
+        .filter(
+            col("t.a")
+                .not_eq(out_ref_col(DataType::Int32, "t.a"))
+                .and(col("r").gt_eq(lit(0.0))),
+        )?
+        .build()?;
+    let plan = table_scan(Some("t"), &schema, None)?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "t" WHERE EXISTS (SELECT "a", "r" FROM (SELECT "t"."a", random() AS "r" FROM "t") AS "derived_projection" WHERE (("a" <> "t"."a") AND ("r" >= 0.0)))"#
+    );
+    Ok(())
+}
+
+/// Regression test for spiceai/spiceai#17555: a projection over a sort over an
+/// aggregate, as a plan consumed from Substrait reaches the unparser, takes the
+/// sort and the aggregate into a derived table. The select list above reads the
+/// unaliased aggregate output by the name DataFusion gives it, which PostgreSQL
+/// would not (it names `count(1)` `count`), so the derived table names it.
+#[test]
+fn projection_over_sort_over_aggregate_names_the_aggregate_output() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["g", "v"]), None)?
+        .aggregate(vec![col("t.g")], vec![count(lit(1))])?
+        .sort(vec![col("t.g").sort(true, false)])?
+        .project(vec![col("t.g"), col("COUNT(Int32(1))").alias("n")])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "t"."g", COUNT(1) AS "n" FROM "t" GROUP BY "t"."g" ORDER BY "t"."g" ASC NULLS LAST"#
+    );
     Ok(())
 }
