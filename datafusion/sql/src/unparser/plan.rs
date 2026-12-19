@@ -626,7 +626,10 @@ impl Unparser<'_> {
         }
         // Every relation of this name has to be inside the derived table, where
         // the name replaces them; one outside would share the name with it.
-        let inside = relation_name_counts(plan, |name| self.relation_name_key(name))
+        let inside =
+            relation_name_counts(plan, self.dialect.full_qualified_col(), |name| {
+                self.relation_name_key(name)
+            })
             .ok()?
             .remove(&key)
             .unwrap_or(0);
@@ -655,7 +658,11 @@ impl Unparser<'_> {
         Ok(StatementNames {
             outer_qualifiers,
             unqualified_outer_columns,
-            relations: relation_name_counts(plan, |name| self.relation_name_key(name))?,
+            relations: relation_name_counts(
+                plan,
+                self.dialect.full_qualified_col(),
+                |name| self.relation_name_key(name),
+            )?,
         })
     }
 
@@ -674,9 +681,14 @@ impl Unparser<'_> {
                     if let Expr::OuterReferenceColumn(_, column) = e {
                         match &column.relation {
                             Some(relation) => {
-                                *counts
-                                    .entry(self.relation_name_key(relation.table()))
-                                    .or_insert(0) += 1;
+                                for name in written_name_parts(
+                                    relation,
+                                    self.dialect.full_qualified_col(),
+                                ) {
+                                    *counts
+                                        .entry(self.relation_name_key(name))
+                                        .or_insert(0) += 1;
+                                }
                             }
                             None => unqualified(column)?,
                         }
@@ -1824,7 +1836,6 @@ impl Unparser<'_> {
         scope: &DFSchema,
         refuse: fn(&str) -> Result<()>,
     ) -> Result<()> {
-        let names_derived_table = self.dialect.requires_derived_table_alias();
         let outputs = self.scope_output_keys(scope, refuse)?;
         for expr in exprs.into_iter().chain(select.clause_outer_references()) {
             let mut captured = None;
@@ -1837,10 +1848,9 @@ impl Unparser<'_> {
                             Some("the name of an output the derived table exposes")
                         }
                         Some(relation)
-                            if names_derived_table
-                                && Self::is_unparser_derived_alias(
-                                    &self.emitted_qualifier_key(relation),
-                                ) =>
+                            if Self::is_unparser_derived_alias(
+                                &self.emitted_qualifier_key(relation),
+                            ) =>
                         {
                             Some("a name the unparser gives a derived table")
                         }
@@ -2103,7 +2113,6 @@ impl Unparser<'_> {
                 "when a HAVING or QUALIFY above it reads an aggregate or window the derived table would hide",
             );
         }
-        let names_derived_table = self.dialect.requires_derived_table_alias();
         let mut captured = None;
         let mut repoint = |expr: &mut ast::Expr| {
             if let ast::Expr::CompoundIdentifier(idents) = expr {
@@ -2113,8 +2122,7 @@ impl Unparser<'_> {
                     None,
                     &|ident| self.ident_name(ident).into_owned(),
                 );
-                if names_derived_table
-                    && captured.is_none()
+                if captured.is_none()
                     && let Some((_, qualifier)) = idents.split_last()
                     && Self::is_unparser_derived_alias(
                         &self.qualifier_key(
@@ -2841,6 +2849,19 @@ impl Unparser<'_> {
         Ok(())
     }
 
+    /// Unparses `plan` as a derived table the unparser names itself: after the
+    /// relation its outputs come from where [`Self::derived_table_relation_name`]
+    /// finds that safe, otherwise `alias`.
+    ///
+    /// A derived table whose outputs carry a relation's name is named on every
+    /// dialect, also one whose engine accepts a derived table without a name. A
+    /// plan decoded from Substrait, which has no subquery alias, reaches here with
+    /// references above the derived table that still name the relation inside it,
+    /// in the `SELECT` list, a join's `ON`, and the `EXISTS` a semi join becomes.
+    /// Only a name keeps all of them bound; stripping their qualifiers would let
+    /// one inside an `EXISTS` bind to the subquery's own relation. A derived table
+    /// whose outputs carry no relation's name cannot be read by one, and stays
+    /// unnamed where the dialect allows it.
     fn derive_with_dialect_alias(
         &self,
         alias: &str,
@@ -2851,7 +2872,6 @@ impl Unparser<'_> {
     ) -> Result<()> {
         if !lateral
             && columns.is_empty()
-            && self.dialect.requires_derived_table_alias()
             && let Some(name) = self.derived_table_relation_name(plan)
         {
             return self.derive(
@@ -2861,7 +2881,14 @@ impl Unparser<'_> {
                 false,
             );
         }
-        if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
+        let read_by_a_relation_name = plan
+            .schema()
+            .iter()
+            .any(|(qualifier, _)| qualifier.is_some());
+        if self.dialect.requires_derived_table_alias()
+            || !columns.is_empty()
+            || read_by_a_relation_name
+        {
             self.ensure_no_correlation_names_invented_alias(alias, plan)?;
             self.derive(
                 plan,
@@ -9474,6 +9501,7 @@ fn join_key_match(left: &Expr, right: &Expr, null_equality: NullEquality) -> Exp
 /// and subquery aliases, through every subquery.
 fn relation_name_counts(
     plan: &LogicalPlan,
+    full_paths: bool,
     key: impl Fn(&str) -> String,
 ) -> Result<HashMap<String, usize>> {
     let mut counts = HashMap::new();
@@ -9481,15 +9509,36 @@ fn relation_name_counts(
     // can see takes the scopes the emitted SQL ends up with, and counting them
     // costs only a name the derived table could have taken.
     plan.apply_with_subqueries(|node| {
-        let name = match node {
-            LogicalPlan::TableScan(scan) => Some(scan.table_name.table()),
-            LogicalPlan::SubqueryAlias(alias) => Some(alias.alias.table()),
+        let reference = match node {
+            LogicalPlan::TableScan(scan) => Some(&scan.table_name),
+            LogicalPlan::SubqueryAlias(alias) => Some(&alias.alias),
             _ => None,
         };
-        if let Some(name) = name {
-            *counts.entry(key(name)).or_insert(0) += 1;
+        if let Some(reference) = reference {
+            for name in written_name_parts(reference, full_paths) {
+                *counts.entry(key(name)).or_insert(0) += 1;
+            }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(counts)
+}
+
+/// The names a column qualified by `reference` is written with: its table, or,
+/// where the dialect writes full paths, its catalog and schema too. A derived
+/// table named like any of them could read such a column: `t.s.a`, column `a`
+/// of relation `t.s`, is also field `a` of column `s` of a relation `t`.
+fn written_name_parts(reference: &TableReference, full_paths: bool) -> Vec<&str> {
+    if !full_paths {
+        return vec![reference.table()];
+    }
+    match reference {
+        TableReference::Bare { table } => vec![table],
+        TableReference::Partial { schema, table } => vec![schema, table],
+        TableReference::Full {
+            catalog,
+            schema,
+            table,
+        } => vec![catalog, schema, table],
+    }
 }
