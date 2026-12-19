@@ -402,6 +402,58 @@ pub(crate) fn name_derived_scope_outputs(
     Ok(Some(named))
 }
 
+/// A projection over `plan`, an [Aggregate](LogicalPlan::Aggregate), naming each
+/// output that would otherwise reach the `SELECT` list unnamed by the name the
+/// schema reports; `None` when every output is already named, either as a
+/// qualified grouping column or by an alias of its own.
+fn name_aggregate_outputs(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+    let LogicalPlan::Aggregate(agg) = plan else {
+        return Ok(None);
+    };
+    // Grouping sets add an internal grouping id that no query can name: a
+    // projection naming every output would have to name it too. The aggregate's
+    // own SELECT list leaves it out.
+    if matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
+        return Ok(None);
+    }
+    let schema = plan.schema();
+    let output_exprs = (agg.group_expr.len() + agg.aggr_expr.len()
+        == schema.fields().len())
+    .then(|| {
+        agg.group_expr
+            .iter()
+            .chain(agg.aggr_expr.iter())
+            .collect::<Vec<_>>()
+    });
+    let needs_name = |index: usize, qualifier: Option<&TableReference>| {
+        qualifier.is_none()
+            && !output_exprs
+                .as_ref()
+                .is_some_and(|exprs| matches!(exprs[index], Expr::Alias(_)))
+    };
+    if !schema
+        .iter()
+        .enumerate()
+        .any(|(index, (qualifier, _))| needs_name(index, qualifier))
+    {
+        return Ok(None);
+    }
+    let exprs = schema
+        .iter()
+        .enumerate()
+        .map(|(index, (qualifier, field))| {
+            let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+            if needs_name(index, qualifier) {
+                column.alias(field.name().clone())
+            } else {
+                column
+            }
+        })
+        .collect::<Vec<_>>();
+    Projection::try_new(exprs, Arc::new(plan.clone()))
+        .map(|projection| Some(LogicalPlan::Projection(projection)))
+}
+
 /// Aliases the unnamed outputs of the [Projection] that becomes this scope's `SELECT`
 /// list, rebuilding the nodes walked through on the way down to it.
 ///
@@ -460,6 +512,12 @@ fn name_scope_projection_outputs(plan: &LogicalPlan) -> Result<Option<LogicalPla
             }
             Ok(Some(LogicalPlan::Distinct(Distinct::On(distinct_on))))
         }
+        // An aggregate that becomes the scope's `SELECT` list emits its
+        // aggregate expressions, and any grouping expression that is not a bare
+        // column, for the engine to name. A projection over it names each by the
+        // name the schema reports and leaves the qualified grouping columns as
+        // they are.
+        LogicalPlan::Aggregate(_) => name_aggregate_outputs(plan),
         LogicalPlan::SubqueryAlias(subquery_alias) => {
             with_named_input(&subquery_alias.input, |input| {
                 let mut subquery_alias = subquery_alias.clone();
@@ -488,7 +546,10 @@ fn with_named_input(
 /// enclosing scope refers to it by.
 fn name_projection_outputs(projection: &Projection) -> Result<Option<LogicalPlan>> {
     let named = name_unnamed_outputs(&projection.expr, &projection.schema, |_| false);
-    let window_columns = window_columns_within_select(projection);
+    // A bare column reading a window's or an aggregate's output is unparsed as
+    // the expression that computes it, which the engine names itself.
+    let mut window_columns = window_columns_within_select(projection);
+    window_columns.extend(aggregate_columns_within_select(projection));
     let mut renamed_windows = false;
     let expr = named
         .unwrap_or_else(|| projection.expr.clone())
@@ -510,6 +571,22 @@ fn name_projection_outputs(projection: &Projection) -> Result<Option<LogicalPlan
     }
     Projection::try_new(expr, Arc::clone(&projection.input))
         .map(|projection| Some(LogicalPlan::Projection(projection)))
+}
+
+/// The names of the unqualified columns the aggregate of `projection`'s own
+/// `SELECT` computes: its aggregate expressions, and grouping expressions that
+/// are not bare columns.
+fn aggregate_columns_within_select(projection: &Projection) -> HashSet<String> {
+    let plan = LogicalPlan::Projection(projection.clone());
+    find_agg_node_within_select(&plan, true)
+        .map(|agg| {
+            agg.schema
+                .iter()
+                .filter(|(qualifier, _)| qualifier.is_none())
+                .map(|(_, field)| field.name().clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The names of the columns the window nodes of `projection`'s own `SELECT` compute.
@@ -848,6 +925,14 @@ pub(crate) fn hoist_unfetched_sort_above_filters(
 pub(crate) fn unrepeatable_output_refusal<T>(detail: &str) -> Result<T> {
     not_impl_err!(
         "Unparsing a filter on a projection output that cannot be repeated is not supported {detail}"
+    )
+}
+
+/// Refuses an aggregate no projection claims, which becomes a derived table of
+/// its own, when a correlated reference above would bind to that derived table.
+pub(crate) fn unclaimed_aggregate_refusal<T>(detail: &str) -> Result<T> {
+    not_impl_err!(
+        "Unparsing an aggregate as a derived table of its own is not supported {detail}"
     )
 }
 

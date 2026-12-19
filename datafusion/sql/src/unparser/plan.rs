@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{
-    Unparser,
+    StatementNames, Unparser,
     ast::{
         BuilderError, DERIVED_DISTINCT_ALIAS, DERIVED_LIMIT_ALIAS,
         DERIVED_PROJECTION_ALIAS, DERIVED_SORT_ALIAS, DERIVED_TABLE_ALIASES,
@@ -43,8 +43,8 @@ use super::{
         scope_sort_over_projection, select_list_wraps_a_grouping_expr,
         sort_keys_scope_their_distinct, sort_keys_scope_their_projection,
         stacked_filters_read_unrepeatable_output,
-        try_transform_to_simple_table_scan_with_filters, unproject_projection_exprs,
-        unproject_sort_expr, unproject_unnest_expr,
+        try_transform_to_simple_table_scan_with_filters, unclaimed_aggregate_refusal,
+        unproject_projection_exprs, unproject_sort_expr, unproject_unnest_expr,
         unproject_unnest_expr_as_flatten_value, unproject_window_exprs,
         unrepeatable_output_refusal, unrepeatable_sort_key_refusal,
     },
@@ -572,9 +572,158 @@ impl Unparser<'_> {
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
         {
-            return self.with_own_render_state().render_statement(plan);
+            let unparser = self.with_own_render_state();
+            let _ = unparser
+                .statement_names
+                .set(unparser.statement_names_of(plan)?);
+            return unparser.render_statement(plan);
         }
         self.render_statement(plan)
+    }
+
+    /// The name a derived table the unparser has to name can take so the
+    /// enclosing scope's references keep binding: the relation that qualifies
+    /// its outputs, when exactly one does.
+    ///
+    /// The enclosing scope reads `plan`'s outputs by the qualified names its
+    /// schema reports — `t.g`, or a bare `sum(t.v)` — and the unparser spells
+    /// those references as it found them, wherever it puts them: the `SELECT`
+    /// list, `ON`, or an `EXISTS` body a semi join becomes. A derived table named
+    /// after `t` answers all of them, and is what the relation was called before
+    /// it was wrapped. An invented name (`derived_projection`) answers none, and
+    /// the qualified ones are left naming a relation the derived table hides.
+    ///
+    /// `None` keeps the invented name: when no output is qualified (nothing reads
+    /// the derived table by a relation's name), when outputs come from two
+    /// relations (no one name answers both), or when a correlated reference in the
+    /// statement could be spelled with that name, and would bind to the derived
+    /// table instead of the enclosing query's relation.
+    fn derived_table_relation_name(&self, plan: &LogicalPlan) -> Option<String> {
+        let mut qualifiers = plan.schema().iter().filter_map(|(qualifier, _)| qualifier);
+        let first = qualifiers.next()?;
+        if qualifiers.any(|qualifier| qualifier != first) {
+            return None;
+        }
+        // Only the last component survives as an alias, so a reference spelled
+        // with the full path would point at a name that is gone.
+        if self.dialect.full_qualified_col() && first.to_vec().len() > 1 {
+            return None;
+        }
+        // A name the unparser invents for derived tables of its own could also be
+        // invented for another derived table of this statement.
+        if Self::is_unparser_derived_alias(&self.emitted_qualifier_key(first)) {
+            return None;
+        }
+        let name = first.table().to_string();
+        let names = self.statement_names.get()?;
+        // A correlated reference that names no relation could bind to any.
+        if !names.unqualified_outer_columns.is_empty() {
+            return None;
+        }
+        let key = self.relation_name_key(&name);
+        if names.outer_qualifiers.contains_key(&key) {
+            return None;
+        }
+        // Every relation of this name has to be inside the derived table, where
+        // the name replaces them; one outside would share the name with it.
+        let inside = relation_name_counts(plan, |name| self.relation_name_key(name))
+            .ok()?
+            .remove(&key)
+            .unwrap_or(0);
+        (names.relations.get(&key).copied().unwrap_or(0) == inside).then_some(name)
+    }
+
+    /// `name` as the dialect's engine keeps it, for comparing relation names: only
+    /// the bytes it retains ([`Dialect::identifier_max_length`]), with case folded
+    /// ([`Self::identifier_comparison_key`]). Two names with the same key are one
+    /// name to the engine.
+    fn relation_name_key(&self, name: &str) -> String {
+        let kept = match self.dialect.identifier_max_length() {
+            Some(max) if name.len() > max => &name[..name.floor_char_boundary(max)],
+            _ => name,
+        };
+        self.identifier_comparison_key(kept)
+    }
+
+    /// The [`StatementNames`] of the statement `plan` renders.
+    fn statement_names_of(&self, plan: &LogicalPlan) -> Result<StatementNames> {
+        let mut unqualified_outer_columns = HashSet::new();
+        let outer_qualifiers = self.outer_qualifier_counts(plan, |column| {
+            unqualified_outer_columns.insert(self.emitted_output_name_key(&column.name)?);
+            Ok(())
+        })?;
+        Ok(StatementNames {
+            outer_qualifiers,
+            unqualified_outer_columns,
+            relations: relation_name_counts(plan, |name| self.relation_name_key(name))?,
+        })
+    }
+
+    /// How many correlated references in `plan`, through every subquery, name
+    /// each relation ([`Self::relation_name_key`]); `unqualified` sees each one
+    /// that names none.
+    fn outer_qualifier_counts(
+        &self,
+        plan: &LogicalPlan,
+        mut unqualified: impl FnMut(&Column) -> Result<()>,
+    ) -> Result<HashMap<String, usize>> {
+        let mut counts = HashMap::new();
+        plan.apply_with_subqueries(|node| {
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    if let Expr::OuterReferenceColumn(_, column) = e {
+                        match &column.relation {
+                            Some(relation) => {
+                                *counts
+                                    .entry(self.relation_name_key(relation.table()))
+                                    .or_insert(0) += 1;
+                            }
+                            None => unqualified(column)?,
+                        }
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        Ok(counts)
+    }
+
+    /// The next numbered alias for a LATERAL FLATTEN (see
+    /// [`SelectBuilder::next_flatten_alias`]) that no relation and no correlated
+    /// reference in the statement uses, so a correlated reference cannot read the
+    /// FLATTEN's columns instead of the relation it names.
+    fn next_free_flatten_alias(&self, select: &mut SelectBuilder) -> String {
+        loop {
+            let alias = select.next_flatten_alias();
+            let Some(names) = self.statement_names.get() else {
+                return alias;
+            };
+            let key = self.relation_name_key(&alias);
+            if !names.outer_qualifiers.contains_key(&key)
+                && !names.relations.contains_key(&key)
+            {
+                return alias;
+            }
+        }
+    }
+
+    /// The next numbered alias for a derived aggregate (see
+    /// [`SelectBuilder::next_derived_aggregate_alias`]) that no relation and no
+    /// correlated reference in the statement uses. Every derived aggregate takes
+    /// its number here, so a number skipped for one cannot be handed to another.
+    fn next_free_derived_aggregate_alias(&self, select: &mut SelectBuilder) -> String {
+        loop {
+            let alias = select.next_derived_aggregate_alias();
+            let Some(names) = self.statement_names.get() else {
+                return alias;
+            };
+            let key = self.relation_name_key(&alias);
+            if !names.outer_qualifiers.contains_key(&key)
+                && !names.relations.contains_key(&key)
+            {
+                return alias;
+            }
+        }
     }
 
     fn render_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
@@ -1454,7 +1603,7 @@ impl Unparser<'_> {
             }
         }
         let alias_name = loop {
-            let candidate = select.next_derived_aggregate_alias();
+            let candidate = self.next_free_derived_aggregate_alias(select);
             if !outer_qualifiers.contains(&vec![self.emitted_column_key(&candidate)?]) {
                 break candidate;
             }
@@ -1741,6 +1890,10 @@ impl Unparser<'_> {
             .collect();
         let rows =
             LogicalPlan::Projection(Projection::try_new(expr, Arc::clone(&p.input))?);
+        self.ensure_no_correlation_names_invented_alias(
+            DERIVED_UNNEST_ROWS_ALIAS,
+            &rows,
+        )?;
         self.derive(
             &rows,
             relation,
@@ -2536,6 +2689,158 @@ impl Unparser<'_> {
         )
     }
 
+    /// Unparses `plan`, which ends in an aggregate stacked below the one this
+    /// SELECT already carries, as a derived table, and rewrites this SELECT's
+    /// references to the relations it encloses onto its name.
+    fn derive_stacked_aggregate(
+        &self,
+        plan: &LogicalPlan,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        // The derived table always carries an alias, even for a dialect that
+        // would not require one, so this SELECT has a name to address its
+        // columns through. A bare column name would do only where the derived
+        // table is the SELECT's sole relation, which is not true under a join.
+        //
+        // The alias is numbered per SELECT because a join walks both of
+        // its sides with this one builder, so both sides can derive an
+        // aggregate into the same FROM clause. A fixed name would repeat
+        // there, and since each side requalifies its own references onto
+        // its own alias, the two sides' distinct columns would collapse
+        // onto a single qualifier.
+        let alias_name = self.next_free_derived_aggregate_alias(select);
+        let alias = self.new_ident_quoted_if_needs(alias_name.clone());
+        self.derive(
+            plan,
+            relation,
+            Some(self.new_table_alias(alias_name, vec![])),
+            false,
+        )?;
+
+        // This SELECT now reads those columns from the derived table, so a
+        // reference still qualified by a relation the derived table encloses
+        // binds to nothing. DataFusion re-plans such SQL, but a stricter remote
+        // binder rejects it, which is what breaks a federated pushdown.
+        let derived_qualifiers =
+            enclosed_qualifiers(plan.schema(), |name| self.emitted_column_name(name))?;
+        select.visit_expressions_in_clauses_mut(|expr| {
+            if let ast::Expr::CompoundIdentifier(idents) = expr {
+                requalify_column_onto_derived_table(
+                    idents,
+                    &derived_qualifiers,
+                    Some(&alias),
+                    &|ident| self.ident_name(ident).into_owned(),
+                );
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Unparses `plan`, which ends in an aggregate this SELECT does not compute (a
+    /// join input's), as a derived table of its own, so the grouping is kept.
+    ///
+    /// The derived table's name and outputs are in scope for every clause of this
+    /// SELECT — including a join's `ON`, which is built after its inputs are
+    /// walked — and for the subqueries inside them. A correlated reference reads
+    /// them instead of the enclosing query if it is spelled like either, so the
+    /// name is one no relation and no correlated reference in the statement uses:
+    /// the relation the outputs come from, where [`Self::derived_table_relation_name`]
+    /// finds it safe, otherwise the first free numbered name. A correlated
+    /// reference that names no relation and is spelled like an output, as the
+    /// dialect's engine keeps names, would bind to it: the derived table is
+    /// refused then, and when the statement's correlated references are unknown.
+    fn derive_unclaimed_aggregate(
+        &self,
+        plan: &LogicalPlan,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        // Outputs the engine would read as one name are ambiguous to the SELECT
+        // reading them.
+        // A grouping set's derived table would have to list its grouping columns
+        // without the internal grouping id, which its SELECT list cannot do.
+        let mut node = plan;
+        while !matches!(node, LogicalPlan::Aggregate(_)) {
+            match node.inputs().as_slice() {
+                [input] => node = input,
+                _ => break,
+            }
+        }
+        if let LogicalPlan::Aggregate(agg) = node
+            && matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
+        {
+            return unclaimed_aggregate_refusal("when it groups by grouping sets");
+        }
+        self.scope_output_keys(plan.schema(), unclaimed_aggregate_refusal)?;
+        let Some(names) = self.statement_names.get() else {
+            return unclaimed_aggregate_refusal(
+                "outside a statement whose correlated references are known",
+            );
+        };
+        for field in plan.schema().fields() {
+            if names
+                .unqualified_outer_columns
+                .contains(&self.emitted_output_name_key(field.name())?)
+            {
+                return unclaimed_aggregate_refusal(&format!(
+                    "when a correlated reference that names no relation is spelled like its output {}",
+                    self.emitted_column_name(field.name())?
+                ));
+            }
+        }
+        // This SELECT reads a qualified output by its relation's name, which the
+        // derived table keeps only when it takes that name; under another, the
+        // reference would bind to nothing, or to another relation of the name.
+        if let Some(name) = self.derived_table_relation_name(plan) {
+            return self.derive(
+                plan,
+                relation,
+                Some(self.new_table_alias(name, vec![])),
+                false,
+            );
+        }
+        if let Some(qualified) = plan.schema().iter().find_map(|(qualifier, field)| {
+            qualifier.map(|q| format!("{q}.{}", field.name()))
+        }) {
+            return unclaimed_aggregate_refusal(&format!(
+                "when its output {qualified} is read by a relation's name the derived table cannot take"
+            ));
+        }
+        let alias = self.next_free_derived_aggregate_alias(select);
+        self.derive_with_dialect_alias(&alias, plan, relation, false, vec![])
+    }
+
+    /// Refuses a derived table over `plan` the name `alias` the unparser invents
+    /// for it when a correlated reference outside `plan` names a relation spelled
+    /// the same, as the dialect's engine keeps names: in the derived table's
+    /// scope, the reference would read the derived table instead. One inside
+    /// `plan` cannot see the derived table's own name.
+    fn ensure_no_correlation_names_invented_alias(
+        &self,
+        alias: &str,
+        plan: &LogicalPlan,
+    ) -> Result<()> {
+        let Some(names) = self.statement_names.get() else {
+            return Ok(());
+        };
+        let key = self.relation_name_key(alias);
+        let Some(&in_statement) = names.outer_qualifiers.get(&key) else {
+            return Ok(());
+        };
+        let inside = self
+            .outer_qualifier_counts(plan, |_| Ok(()))?
+            .remove(&key)
+            .unwrap_or(0);
+        if in_statement > inside {
+            return not_impl_err!(
+                "Unparsing a derived table is not supported when a correlated reference names a relation {alias}, the name the unparser gives the derived table"
+            );
+        }
+        Ok(())
+    }
+
     fn derive_with_dialect_alias(
         &self,
         alias: &str,
@@ -2544,7 +2849,20 @@ impl Unparser<'_> {
         lateral: bool,
         columns: Vec<Ident>,
     ) -> Result<()> {
+        if !lateral
+            && columns.is_empty()
+            && self.dialect.requires_derived_table_alias()
+            && let Some(name) = self.derived_table_relation_name(plan)
+        {
+            return self.derive(
+                plan,
+                relation,
+                Some(self.new_table_alias(name, vec![])),
+                false,
+            );
+        }
         if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
+            self.ensure_no_correlation_names_invented_alias(alias, plan)?;
             self.derive(
                 plan,
                 relation,
@@ -2818,8 +3136,18 @@ impl Unparser<'_> {
                 .iter()
                 .any(|(qualifier, _)| qualifier.is_some())
             {
-                return not_impl_err!(
-                    "Unparsing a row limit on a join input whose columns are qualified is not supported unless the input is a single table scan"
+                // Named after the one relation its outputs come from, the derived
+                // table still answers the qualified references above it.
+                let Some(name) = self.derived_table_relation_name(plan) else {
+                    return not_impl_err!(
+                        "Unparsing a row limit on a join input whose columns are qualified is not supported unless they all come from one relation"
+                    );
+                };
+                return self.derive(
+                    plan,
+                    relation,
+                    Some(self.new_table_alias(name, vec![])),
+                    false,
                 );
             }
             return self.derive_with_dialect_alias(
@@ -3138,11 +3466,11 @@ impl Unparser<'_> {
         // can rewrite ORDER BY placeholder columns to alias.VALUE.
         if self.dialect.unnest_as_lateral_flatten() && unnest_input_type.is_some() {
             let flatten_alias_name = if !select.already_projected() {
-                select.next_flatten_alias()
+                self.next_free_flatten_alias(select)
             } else {
                 select
                     .current_flatten_alias()
-                    .unwrap_or_else(|| select.next_flatten_alias())
+                    .unwrap_or_else(|| self.next_free_flatten_alias(select))
             };
 
             // As in the table-factor path, the peeled clauses are kept only
@@ -3270,6 +3598,10 @@ impl Unparser<'_> {
         relation: &mut RelationBuilder,
     ) -> Result<()> {
         let input_alias = DERIVED_WINDOW_INPUT_ALIAS;
+        self.ensure_no_correlation_names_invented_alias(
+            input_alias,
+            window.input.as_ref(),
+        )?;
         self.derive(
             window.input.as_ref(),
             relation,
@@ -3579,7 +3911,7 @@ impl Unparser<'_> {
                 if self.dialect.unnest_as_lateral_flatten()
                     && p.expr.iter().any(Self::has_internal_unnest_alias)
                 {
-                    select.next_flatten_alias();
+                    self.next_free_flatten_alias(select);
                 }
                 // Pre-register FLATTEN table aliases from SubqueryAlias
                 // nodes in the plan tree so that
@@ -3881,6 +4213,25 @@ impl Unparser<'_> {
                 self.select_to_sql_recursively(cur, query, select, relation)
             }
             LogicalPlan::Filter(filter) => {
+                // A predicate over an aggregate this SELECT does not compute is
+                // that aggregate's `HAVING`. Put here, it would filter this
+                // SELECT's rows instead (after the join a join input's aggregate
+                // feeds, or by this SELECT's own grouping): the derived table
+                // that keeps the aggregate's grouping keeps it too.
+                if find_agg_node_within_select(plan, select.already_projected()).is_some()
+                {
+                    // Below a FULL JOIN the derived table's name has to replace
+                    // the hidden relation's in the join's own condition too,
+                    // which is built after this input is walked: refused below.
+                    if select.already_aggregated()
+                        && !select.input_predicates_stay_scoped()
+                    {
+                        return self.derive_stacked_aggregate(plan, select, relation);
+                    }
+                    if select.already_projected() && !select.has_group_by() {
+                        return self.derive_unclaimed_aggregate(plan, select, relation);
+                    }
+                }
                 // Below a FULL JOIN, a predicate the join walk did not fold into
                 // a scan's own derived table has no clause left: `WHERE`,
                 // `HAVING` and `QUALIFY` are all evaluated after the join and
@@ -4501,46 +4852,17 @@ impl Unparser<'_> {
                 // `count(alias1)` against the base table — `alias1` does not exist there,
                 // and where it happens to, the DISTINCT is silently gone.
                 if select.already_aggregated() {
-                    // The derived table always carries an alias, even for a dialect that
-                    // would not require one, so this SELECT has a name to address its
-                    // columns through. A bare column name would do only where the derived
-                    // table is the SELECT's sole relation, which is not true under a join.
-                    //
-                    // The alias is numbered per SELECT because a join walks both of
-                    // its sides with this one builder, so both sides can derive an
-                    // aggregate into the same FROM clause. A fixed name would repeat
-                    // there, and since each side requalifies its own references onto
-                    // its own alias, the two sides' distinct columns would collapse
-                    // onto a single qualifier.
-                    let alias_name = select.next_derived_aggregate_alias();
-                    let alias = self.new_ident_quoted_if_needs(alias_name.clone());
-                    self.derive(
-                        plan,
-                        relation,
-                        Some(self.new_table_alias(alias_name, vec![])),
-                        false,
-                    )?;
-
-                    // This SELECT now reads those columns from the derived table, so a
-                    // reference still qualified by a relation the derived table encloses
-                    // binds to nothing. DataFusion re-plans such SQL, but a stricter remote
-                    // binder rejects it, which is what breaks a federated pushdown.
-                    let derived_qualifiers =
-                        enclosed_qualifiers(plan.schema(), |name| {
-                            self.emitted_column_name(name)
-                        })?;
-                    select.visit_expressions_in_clauses_mut(|expr| {
-                        if let ast::Expr::CompoundIdentifier(idents) = expr {
-                            requalify_column_onto_derived_table(
-                                idents,
-                                &derived_qualifiers,
-                                Some(&alias),
-                                &|ident| self.ident_name(ident).into_owned(),
-                            );
-                        }
-                    });
-
-                    return Ok(());
+                    return self.derive_stacked_aggregate(plan, select, relation);
+                }
+                // A projection claims the aggregate it reads by setting this
+                // SELECT's `GROUP BY`, and the search for that aggregate stops at
+                // a join. One reached here after the projection, with no
+                // `GROUP BY` set, was never claimed: it is a join input's, or sits
+                // below a projection that does not take it. Walking on into its
+                // input would drop the grouping and return its input's rows, so it
+                // becomes a derived table of its own.
+                if select.already_projected() && !select.has_group_by() {
+                    return self.derive_unclaimed_aggregate(plan, select, relation);
                 }
                 select.mark_aggregated();
 
@@ -9146,4 +9468,28 @@ fn join_key_match(left: &Expr, right: &Expr, null_equality: NullEquality) -> Exp
             Box::new(right.clone()),
         )),
     }
+}
+
+/// How many relations of each name `plan` introduces, keyed by `key`: its scans
+/// and subquery aliases, through every subquery.
+fn relation_name_counts(
+    plan: &LogicalPlan,
+    key: impl Fn(&str) -> String,
+) -> Result<HashMap<String, usize>> {
+    let mut counts = HashMap::new();
+    // Relations an alias hides are counted too: telling which of them a `FROM`
+    // can see takes the scopes the emitted SQL ends up with, and counting them
+    // costs only a name the derived table could have taken.
+    plan.apply_with_subqueries(|node| {
+        let name = match node {
+            LogicalPlan::TableScan(scan) => Some(scan.table_name.table()),
+            LogicalPlan::SubqueryAlias(alias) => Some(alias.alias.table()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            *counts.entry(key(name)).or_insert(0) += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(counts)
 }
