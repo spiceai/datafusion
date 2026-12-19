@@ -121,7 +121,7 @@ async fn consumed_sql(sql: &str) -> Result<String> {
     Ok(out.join("\n"))
 }
 
-/// Regression test for #17555: a sort over an aggregate becomes a derived table
+/// Regression test for spiceai/spiceai#17555: a sort over an aggregate becomes a derived table
 /// whose aggregate output the select list above reads by its name.
 #[tokio::test]
 async fn sort_over_aggregate() -> Result<()> {
@@ -142,7 +142,7 @@ async fn sort_over_aggregate() -> Result<()> {
     Ok(())
 }
 
-/// Regression test for #17555: an aggregate as a join input keeps its grouping,
+/// Regression test for spiceai/spiceai#17555: an aggregate as a join input keeps its grouping,
 /// and the join reads its key through the derived table.
 #[tokio::test]
 async fn aggregate_join_input() -> Result<()> {
@@ -166,7 +166,7 @@ async fn aggregate_join_input() -> Result<()> {
     Ok(())
 }
 
-/// Regression test for #17556: `INTERSECT` and `EXCEPT` become semi and anti
+/// Regression test for spiceai/spiceai#17556: `INTERSECT` and `EXCEPT` become semi and anti
 /// joins whose `EXISTS` correlates on the derived table's columns.
 #[tokio::test]
 async fn set_operations() -> Result<()> {
@@ -201,7 +201,7 @@ async fn set_operations() -> Result<()> {
     Ok(())
 }
 
-/// Regression test for #17557: a row limit on a join input over one relation's
+/// Regression test for spiceai/spiceai#17557: a row limit on a join input over one relation's
 /// columns takes a derived table named after that relation.
 #[tokio::test]
 async fn limited_join_input() -> Result<()> {

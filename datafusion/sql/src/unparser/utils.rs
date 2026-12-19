@@ -410,11 +410,15 @@ fn name_aggregate_outputs(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     let LogicalPlan::Aggregate(agg) = plan else {
         return Ok(None);
     };
+    // Grouping sets add an internal grouping id that no query can name: a
+    // projection naming every output would have to name it too. The aggregate's
+    // own SELECT list leaves it out.
+    if matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
+        return Ok(None);
+    }
     let schema = plan.schema();
-    // Grouping sets add an internal grouping id the expressions don't list, so
-    // the outputs are only matched to their expressions without them.
-    let output_exprs = (!matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
-        && agg.group_expr.len() + agg.aggr_expr.len() == schema.fields().len())
+    let output_exprs = (agg.group_expr.len() + agg.aggr_expr.len()
+        == schema.fields().len())
     .then(|| {
         agg.group_expr
             .iter()

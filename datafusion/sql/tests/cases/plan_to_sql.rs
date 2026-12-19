@@ -23272,3 +23272,34 @@ fn filter_over_a_stacked_aggregate_full_join_input_is_refused() -> Result<()> {
     );
     Ok(())
 }
+
+/// A ROLLUP aggregate as a join input would need a derived table listing its
+/// grouping columns without the internal grouping id, which the aggregate's
+/// own SELECT list cannot do: refused rather than inlined, which drops the
+/// grouping, or emitted with the grouping set in the SELECT list.
+#[test]
+fn rollup_aggregate_join_input_is_refused() -> Result<()> {
+    use datafusion_expr::JoinType::Inner;
+    let rolled = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .aggregate(
+            vec![Expr::GroupingSet(datafusion_expr::GroupingSet::Rollup(
+                vec![col("t.a")],
+            ))],
+            vec![count(lit(1)).alias("n")],
+        )?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(rolled)
+        .join_on(
+            table_scan(Some("u"), &int32_schema(&["a"]), None)?.build()?,
+            Inner,
+            vec![col("t.a").eq(col("u.a"))],
+        )?
+        .project(vec![col("t.a"), col("n"), col("u.a")])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when it groups by grouping sets"
+    );
+    Ok(())
+}

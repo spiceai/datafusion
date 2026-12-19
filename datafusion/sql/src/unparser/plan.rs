@@ -2759,6 +2759,20 @@ impl Unparser<'_> {
     ) -> Result<()> {
         // Outputs the engine would read as one name are ambiguous to the SELECT
         // reading them.
+        // A grouping set's derived table would have to list its grouping columns
+        // without the internal grouping id, which its SELECT list cannot do.
+        let mut node = plan;
+        while !matches!(node, LogicalPlan::Aggregate(_)) {
+            match node.inputs().as_slice() {
+                [input] => node = input,
+                _ => break,
+            }
+        }
+        if let LogicalPlan::Aggregate(agg) = node
+            && matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
+        {
+            return unclaimed_aggregate_refusal("when it groups by grouping sets");
+        }
         self.scope_output_keys(plan.schema(), unclaimed_aggregate_refusal)?;
         let Some(names) = self.statement_names.get() else {
             return unclaimed_aggregate_refusal(
