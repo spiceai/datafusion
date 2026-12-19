@@ -114,8 +114,8 @@ pub struct Unparser<'a> {
 /// relation must not be spelled like one of them.
 #[derive(Debug, Default)]
 pub(crate) struct StatementNames {
-    /// The relations correlated references name.
-    pub(crate) outer_qualifiers: std::collections::HashSet<String>,
+    /// How many correlated references name each relation.
+    pub(crate) outer_qualifiers: std::collections::HashMap<String, usize>,
     /// The column names of correlated references that name no relation.
     pub(crate) unqualified_outer_columns: std::collections::HashSet<String>,
     /// How many relations of each name the statement introduces: scans and

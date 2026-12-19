@@ -621,7 +621,7 @@ impl Unparser<'_> {
             return None;
         }
         let key = self.relation_name_key(&name);
-        if names.outer_qualifiers.contains(&key) {
+        if names.outer_qualifiers.contains_key(&key) {
             return None;
         }
         // Every relation of this name has to be inside the derived table, where
@@ -647,32 +647,64 @@ impl Unparser<'_> {
 
     /// The [`StatementNames`] of the statement `plan` renders.
     fn statement_names_of(&self, plan: &LogicalPlan) -> Result<StatementNames> {
-        let mut outer_qualifiers = HashSet::new();
         let mut unqualified_outer_columns = HashSet::new();
-        plan.apply_with_subqueries(|node| {
-            node.apply_expressions(|expr| {
-                expr.apply(|e| {
-                    if let Expr::OuterReferenceColumn(_, column) = e {
-                        match &column.relation {
-                            Some(relation) => {
-                                outer_qualifiers
-                                    .insert(self.relation_name_key(relation.table()));
-                            }
-                            None => {
-                                unqualified_outer_columns
-                                    .insert(self.emitted_output_name_key(&column.name)?);
-                            }
-                        }
-                    }
-                    Ok(TreeNodeRecursion::Continue)
-                })
-            })
+        let outer_qualifiers = self.outer_qualifier_counts(plan, |column| {
+            unqualified_outer_columns.insert(self.emitted_output_name_key(&column.name)?);
+            Ok(())
         })?;
         Ok(StatementNames {
             outer_qualifiers,
             unqualified_outer_columns,
             relations: relation_name_counts(plan, |name| self.relation_name_key(name))?,
         })
+    }
+
+    /// How many correlated references in `plan`, through every subquery, name
+    /// each relation ([`Self::relation_name_key`]); `unqualified` sees each one
+    /// that names none.
+    fn outer_qualifier_counts(
+        &self,
+        plan: &LogicalPlan,
+        mut unqualified: impl FnMut(&Column) -> Result<()>,
+    ) -> Result<HashMap<String, usize>> {
+        let mut counts = HashMap::new();
+        plan.apply_with_subqueries(|node| {
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    if let Expr::OuterReferenceColumn(_, column) = e {
+                        match &column.relation {
+                            Some(relation) => {
+                                *counts
+                                    .entry(self.relation_name_key(relation.table()))
+                                    .or_insert(0) += 1;
+                            }
+                            None => unqualified(column)?,
+                        }
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        Ok(counts)
+    }
+
+    /// The next numbered alias for a LATERAL FLATTEN (see
+    /// [`SelectBuilder::next_flatten_alias`]) that no relation and no correlated
+    /// reference in the statement uses, so a correlated reference cannot read the
+    /// FLATTEN's columns instead of the relation it names.
+    fn next_free_flatten_alias(&self, select: &mut SelectBuilder) -> String {
+        loop {
+            let alias = select.next_flatten_alias();
+            let Some(names) = self.statement_names.get() else {
+                return alias;
+            };
+            let key = self.relation_name_key(&alias);
+            if !names.outer_qualifiers.contains_key(&key)
+                && !names.relations.contains_key(&key)
+            {
+                return alias;
+            }
+        }
     }
 
     /// The next numbered alias for a derived aggregate (see
@@ -686,7 +718,7 @@ impl Unparser<'_> {
                 return alias;
             };
             let key = self.relation_name_key(&alias);
-            if !names.outer_qualifiers.contains(&key)
+            if !names.outer_qualifiers.contains_key(&key)
                 && !names.relations.contains_key(&key)
             {
                 return alias;
@@ -1858,7 +1890,10 @@ impl Unparser<'_> {
             .collect();
         let rows =
             LogicalPlan::Projection(Projection::try_new(expr, Arc::clone(&p.input))?);
-        self.ensure_no_correlation_names_invented_alias(DERIVED_UNNEST_ROWS_ALIAS)?;
+        self.ensure_no_correlation_names_invented_alias(
+            DERIVED_UNNEST_ROWS_ALIAS,
+            &rows,
+        )?;
         self.derive(
             &rows,
             relation,
@@ -2699,16 +2734,28 @@ impl Unparser<'_> {
         self.derive_with_dialect_alias(&alias, plan, relation, false, vec![])
     }
 
-    /// Refuses a derived table the name `alias` the unparser invents for it when a
-    /// correlated reference in the statement names a relation spelled the same, as
-    /// the dialect's engine keeps names: inside the derived table's scope, the
-    /// reference would read the derived table instead.
-    fn ensure_no_correlation_names_invented_alias(&self, alias: &str) -> Result<()> {
-        if self.statement_names.get().is_some_and(|names| {
-            names
-                .outer_qualifiers
-                .contains(&self.relation_name_key(alias))
-        }) {
+    /// Refuses a derived table over `plan` the name `alias` the unparser invents
+    /// for it when a correlated reference outside `plan` names a relation spelled
+    /// the same, as the dialect's engine keeps names: in the derived table's
+    /// scope, the reference would read the derived table instead. One inside
+    /// `plan` cannot see the derived table's own name.
+    fn ensure_no_correlation_names_invented_alias(
+        &self,
+        alias: &str,
+        plan: &LogicalPlan,
+    ) -> Result<()> {
+        let Some(names) = self.statement_names.get() else {
+            return Ok(());
+        };
+        let key = self.relation_name_key(alias);
+        let Some(&in_statement) = names.outer_qualifiers.get(&key) else {
+            return Ok(());
+        };
+        let inside = self
+            .outer_qualifier_counts(plan, |_| Ok(()))?
+            .remove(&key)
+            .unwrap_or(0);
+        if in_statement > inside {
             return not_impl_err!(
                 "Unparsing a derived table is not supported when a correlated reference names a relation {alias}, the name the unparser gives the derived table"
             );
@@ -2737,7 +2784,7 @@ impl Unparser<'_> {
             );
         }
         if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
-            self.ensure_no_correlation_names_invented_alias(alias)?;
+            self.ensure_no_correlation_names_invented_alias(alias, plan)?;
             self.derive(
                 plan,
                 relation,
@@ -3341,11 +3388,11 @@ impl Unparser<'_> {
         // can rewrite ORDER BY placeholder columns to alias.VALUE.
         if self.dialect.unnest_as_lateral_flatten() && unnest_input_type.is_some() {
             let flatten_alias_name = if !select.already_projected() {
-                select.next_flatten_alias()
+                self.next_free_flatten_alias(select)
             } else {
                 select
                     .current_flatten_alias()
-                    .unwrap_or_else(|| select.next_flatten_alias())
+                    .unwrap_or_else(|| self.next_free_flatten_alias(select))
             };
 
             // As in the table-factor path, the peeled clauses are kept only
@@ -3473,7 +3520,10 @@ impl Unparser<'_> {
         relation: &mut RelationBuilder,
     ) -> Result<()> {
         let input_alias = DERIVED_WINDOW_INPUT_ALIAS;
-        self.ensure_no_correlation_names_invented_alias(input_alias)?;
+        self.ensure_no_correlation_names_invented_alias(
+            input_alias,
+            window.input.as_ref(),
+        )?;
         self.derive(
             window.input.as_ref(),
             relation,
@@ -3783,7 +3833,7 @@ impl Unparser<'_> {
                 if self.dialect.unnest_as_lateral_flatten()
                     && p.expr.iter().any(Self::has_internal_unnest_alias)
                 {
-                    select.next_flatten_alias();
+                    self.next_free_flatten_alias(select);
                 }
                 // Pre-register FLATTEN table aliases from SubqueryAlias
                 // nodes in the plan tree so that

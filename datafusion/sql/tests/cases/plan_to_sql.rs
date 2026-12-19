@@ -23101,3 +23101,74 @@ fn invented_derived_table_name_a_correlation_uses_is_refused() -> Result<()> {
     );
     Ok(())
 }
+
+/// A row-limited join input over `LATERAL FLATTEN`, inside a subquery correlated
+/// on a relation named like the alias the unparser numbers FLATTENs with: the
+/// FLATTEN takes the next number, so the correlated `_unnest_1."VALUE"` still
+/// reads the enclosing relation.
+#[test]
+fn snowflake_flatten_beside_a_correlation_on_its_numbered_name_takes_another()
+-> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true))),
+            true,
+        ),
+    ]);
+    let limited = table_scan(Some("source"), &schema, None)?
+        .project(vec![
+            col("source.items").alias("__unnest_placeholder(items)"),
+            col("source.id"),
+        ])?
+        .unnest_column("__unnest_placeholder(items)")?
+        .project(vec![
+            col("source.id"),
+            col("__unnest_placeholder(items)").alias("item"),
+            Expr::OuterReferenceColumn(
+                Arc::new(Field::new("VALUE", DataType::Int32, false)),
+                Column::new(Some("_unnest_1"), "VALUE"),
+            )
+            .alias("val"),
+        ])?
+        .limit(0, Some(1))?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(limited)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(col("val").eq(lit(7)))?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["VALUE"]), None)?
+        .alias("_unnest_1")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let snowflake = SnowflakeDialect::new();
+    let unparsed = Unparser::new(&snowflake).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT * FROM "v" AS "_unnest_1" WHERE EXISTS (SELECT "u"."id" FROM (SELECT "source"."id", "_unnest_2"."VALUE" AS "item", "_unnest_1"."VALUE" AS "val" FROM "source" CROSS JOIN LATERAL FLATTEN(INPUT => "source"."items", OUTER => true) AS "_unnest_2" LIMIT 1) AS "source" CROSS JOIN "u" WHERE ("val" = 7))"#
+    );
+    Ok(())
+}
+
+/// A correlated reference inside a derived table's own body cannot see the name
+/// the unparser gives that derived table, so sharing it is no capture.
+#[test]
+fn invented_derived_table_name_a_correlation_inside_it_uses_is_kept() -> Result<()> {
+    let correlated = table_scan(Some("u"), &int32_schema(&["x"]), None)?
+        .filter(col("u.x").eq(out_ref_col(DataType::Int32, "derived_projection.x")))?
+        .build()?;
+    let plan = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .alias("derived_projection")?
+        .filter(exists(Arc::new(correlated)))?
+        .project(vec![col("derived_projection.x").alias("a")])?
+        .project(vec![col("a")])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT "a" FROM (SELECT "derived_projection"."x" AS "a" FROM "t" AS "derived_projection" WHERE EXISTS (SELECT * FROM "u" WHERE ("u"."x" = "derived_projection"."x"))) AS "derived_projection""#
+    );
+    Ok(())
+}
