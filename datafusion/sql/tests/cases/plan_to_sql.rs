@@ -255,15 +255,45 @@ fn roundtrip_statement() -> Result<()> {
         let plan = sql_to_rel.sql_statement_to_plan(statement).unwrap();
 
         let roundtrip_statement = plan_to_sql(&plan)?;
-
         let plan_roundtrip = sql_to_rel
             .sql_statement_to_plan(roundtrip_statement.clone())
             .unwrap();
 
-        assert_eq!(plan, plan_roundtrip);
+        assert_eq!(
+            without_identity_aliases(plan)?,
+            without_identity_aliases(plan_roundtrip)?
+        );
     }
 
     Ok(())
+}
+
+/// `plan` with each alias that repeats the name of the column it wraps removed.
+///
+/// The unparser names a derived table's output that reads an aggregate (`COUNT(*)
+/// AS "COUNT(*)"`), since engines other than DataFusion name it otherwise
+/// (PostgreSQL: `count`). Planned again, the name becomes an alias that renames
+/// nothing, so it is dropped before the plans are compared.
+fn without_identity_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    plan.transform_up_with_subqueries(|node| {
+        node.map_expressions(|expr| {
+            expr.transform_up(|expr| match expr {
+                Expr::Alias(alias)
+                    if alias.relation.is_none()
+                        && matches!(
+                            alias.expr.as_ref(),
+                            Expr::Column(column)
+                                if column.relation.is_none() && column.name == alias.name
+                        ) =>
+                {
+                    Ok(Transformed::yes(*alias.expr))
+                }
+                expr => Ok(Transformed::no(expr)),
+            })
+        })
+    })
+    .map(|transformed| transformed.data)
 }
 
 #[test]
@@ -16230,11 +16260,12 @@ fn limit_join_input_is_derived_under_the_scans_name() -> Result<()> {
 }
 
 /// A `Limit` over something other than one scan, as a join input with a
-/// projection above, keeps the dialect-alias derived table only while its
-/// output columns are unqualified: a qualified one names a relation inside the
-/// derived table, which the enclosing `ON` and select list cannot reach.
+/// projection above, takes a derived table. Unqualified outputs need no name
+/// from it; qualified ones that all come from one relation are reached through
+/// a derived table named after that relation; qualified ones from several
+/// relations cannot all be reached through one name, so are refused.
 #[test]
-fn limit_join_input_over_qualified_outputs_is_refused() -> Result<()> {
+fn limit_join_input_over_qualified_outputs() -> Result<()> {
     use datafusion_expr::JoinType::Inner;
     let schema = Schema::new(vec![Field::new("id", DataType::Utf8, false)]);
     let scan = |name| table_scan(Some(name), &schema, Some(vec![0]))?.build();
@@ -16255,22 +16286,27 @@ fn limit_join_input_over_qualified_outputs_is_refused() -> Result<()> {
         @"SELECT a.id, x FROM a INNER JOIN (SELECT b.id AS x FROM b LIMIT 1) ON (a.id = x)"
     );
 
+    // Grouped outputs all come from `b`, so the derived table takes its name.
     let grouped = LogicalPlanBuilder::from(scan("b")?)
         .aggregate(vec![col("b.id")], Vec::<Expr>::new())?
         .limit(0, Some(1))?
         .build()?;
+    assert_snapshot!(
+        plan_to_sql(&joined_on(grouped, col("b.id"))?)?,
+        @"SELECT a.id, b.id FROM a INNER JOIN (SELECT b.id FROM b GROUP BY b.id LIMIT 1) AS b ON (a.id = b.id)"
+    );
+
+    // A join's outputs come from `b` and `c`; no one name reaches both.
     let joined = LogicalPlanBuilder::from(scan("b")?)
         .join(scan("c")?, Inner, (vec!["b.id"], vec!["c.id"]), None)?
         .limit(0, Some(1))?
         .build()?;
-    for input in [grouped, joined] {
-        let error = plan_to_sql(&joined_on(input, col("b.id"))?)
-            .expect_err("`b` is not addressable outside the derived table");
-        assert_contains!(
-            error.to_string(),
-            "Unparsing a row limit on a join input whose columns are qualified is not supported unless the input is a single table scan"
-        );
-    }
+    let error = plan_to_sql(&joined_on(joined, col("b.id"))?)
+        .expect_err("`b` and `c` are not both addressable through one derived table");
+    assert_contains!(
+        error.to_string(),
+        "Unparsing a row limit on a join input whose columns are qualified is not supported unless they all come from one relation"
+    );
     Ok(())
 }
 
@@ -16709,7 +16745,7 @@ fn test_sort_key_over_distinct_reading_a_volatile_output_is_scoped() -> Result<(
         Unparser::new(&UnparserPostgreSqlDialect {})
             .plan_to_sql(&plan)?
             .to_string(),
-        r#"SELECT "a", "r" FROM (SELECT DISTINCT "t"."a", random() AS "r" FROM "t") AS "derived_distinct" ORDER BY ("r" + 1.0) ASC NULLS FIRST"#
+        r#"SELECT "a", "r" FROM (SELECT DISTINCT "t"."a", random() AS "r" FROM "t") AS "t" ORDER BY ("r" + 1.0) ASC NULLS FIRST"#
     );
     assert_eq!(
         Unparser::new(&SqliteDialect {})
@@ -16858,7 +16894,7 @@ fn test_computed_sort_key_over_distinct_under_a_filter_is_scoped() -> Result<()>
         Unparser::new(&UnparserPostgreSqlDialect {})
             .plan_to_sql(&plan)?
             .to_string(),
-        r#"SELECT "a", "b" FROM (SELECT DISTINCT "t"."a", ("t"."a" + 1) AS "b" FROM "t") AS "derived_distinct" WHERE ("b" > 0) ORDER BY ("b" + 1) ASC NULLS FIRST"#
+        r#"SELECT "a", "b" FROM (SELECT DISTINCT "t"."a", ("t"."a" + 1) AS "b" FROM "t") AS "t" WHERE ("b" > 0) ORDER BY ("b" + 1) ASC NULLS FIRST"#
     );
     // The volatile output is computed once, in the DISTINCT's SELECT, and both
     // the filter and the key read that value.
@@ -20474,7 +20510,7 @@ fn test_an_aggregate_with_no_projection_lists_group_keys_before_aggregates() -> 
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT u.*, g.* FROM u INNER JOIN (SELECT t.a, sum(t.b) FROM t GROUP BY t.a) AS g ON (u.a = g.a)"
+        @r#"SELECT u.*, g.* FROM u INNER JOIN (SELECT t.a, sum(t.b) AS "sum(t.b)" FROM t GROUP BY t.a) AS g ON (u.a = g.a)"#
     );
     Ok(())
 }
@@ -21618,7 +21654,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     let plan = read_twice(volatile_projection("t")?.project(vec![col("a"), col("r")])?)?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t`) AS `derived_projection` ORDER BY `a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t`) AS `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     let plan = read_twice(
         volatile_projection("t")?
@@ -21628,7 +21664,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `q`.`a`, (`q`.`r` * 2) AS `r` FROM (SELECT `a`, (`r` + 1) AS `r` FROM (SELECT `q`.`a`, random() AS `r` FROM `t` AS `q`) AS `derived_projection`) AS `q` ORDER BY `q`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `q`.`a`, (`q`.`r` * 2) AS `r` FROM (SELECT `a`, (`r` + 1) AS `r` FROM (SELECT `q`.`a`, random() AS `r` FROM `t` AS `q`) AS `q`) AS `q` ORDER BY `q`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     let drawn = scalar_subquery(Arc::new(
         LogicalPlanBuilder::empty(true)
@@ -21715,7 +21751,7 @@ fn test_row_limit_over_a_fixed_output_is_stated_once() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT DISTINCT `t`.`a`, random() AS `r` FROM `t`) AS `derived_distinct`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, `r` AS `r` FROM (SELECT DISTINCT `t`.`a`, random() AS `r` FROM `t`) AS `t`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     Ok(())
 }
@@ -22137,15 +22173,15 @@ fn test_sql_sort_keys_over_distinct_unparse_to_sql_postgres_accepts() -> Result<
     let cases = [
         (
             "select distinct j1_id, j1_id + 1 as b from j1 order by b + 1 limit 3",
-            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "derived_distinct" ORDER BY ("b" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "j1" ORDER BY ("b" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id, j1_id + 1 as b from j1 order by -b limit 3",
-            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "derived_distinct" ORDER BY -"b" ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "b" FROM (SELECT DISTINCT "j1"."j1_id", ("j1"."j1_id" + 1) AS "b" FROM "j1") AS "j1" ORDER BY -"b" ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id from j1 where j1_id > 1 order by j1_id + 1 desc limit 3",
-            r#"SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1" WHERE ("j1"."j1_id" > 1)) AS "derived_distinct" ORDER BY ("j1_id" + 1) DESC NULLS FIRST LIMIT 3"#,
+            r#"SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1" WHERE ("j1"."j1_id" > 1)) AS "j1" ORDER BY ("j1_id" + 1) DESC NULLS FIRST LIMIT 3"#,
         ),
         // A key the list already shows, as an output's expression, is left where it
         // is: PostgreSQL matches it to that output, and the scope would have two
@@ -22160,7 +22196,7 @@ fn test_sql_sort_keys_over_distinct_unparse_to_sql_postgres_accepts() -> Result<
         ),
         (
             "select x.j1_id from (select distinct j1_id from j1 order by j1_id + 1 limit 3) x join j2 on x.j1_id = j2.j2_id",
-            r#"SELECT "x"."j1_id" FROM (SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1") AS "derived_distinct" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3) AS "x" INNER JOIN "j2" ON ("x"."j1_id" = "j2"."j2_id")"#,
+            r#"SELECT "x"."j1_id" FROM (SELECT "j1_id" FROM (SELECT DISTINCT "j1"."j1_id" FROM "j1") AS "j1" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3) AS "x" INNER JOIN "j2" ON ("x"."j1_id" = "j2"."j2_id")"#,
         ),
     ];
     for (sql, expected) in cases {
@@ -22183,15 +22219,15 @@ fn test_sql_sort_key_over_distinct_names_aggregate_and_window_outputs() -> Resul
     let cases = [
         (
             "select distinct j1_id, sum(j1_id) from j1 group by j1_id order by j1_id + 1 limit 3",
-            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "derived_distinct" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "j1" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id, sum(j1_id) from j1 group by j1_id order by sum(j1_id) + 1 limit 3",
-            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "derived_distinct" ORDER BY ("sum(j1.j1_id)" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "sum(j1.j1_id)" FROM (SELECT DISTINCT "j1"."j1_id", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1" GROUP BY "j1"."j1_id") AS "j1" ORDER BY ("sum(j1.j1_id)" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
         (
             "select distinct j1_id, row_number() over (order by j1_id) from j1 order by j1_id + 1 limit 3",
-            r#"SELECT "j1_id", "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM (SELECT DISTINCT "j1"."j1_id", row_number() OVER (ORDER BY "j1"."j1_id" ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM "j1") AS "derived_distinct" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
+            r#"SELECT "j1_id", "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM (SELECT DISTINCT "j1"."j1_id", row_number() OVER (ORDER BY "j1"."j1_id" ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM "j1") AS "j1" ORDER BY ("j1_id" + 1) ASC NULLS LAST LIMIT 3"#,
         ),
     ];
     for (sql, expected) in cases {
@@ -22690,5 +22726,580 @@ fn test_dropped_constant_grouping_key_is_not_an_ordinal() -> Result<()> {
         .project(vec![col("s")])?
         .build()?;
     assert_snapshot!(plan_to_sql(&plan)?, @"SELECT sum(t.a) AS s FROM t GROUP BY CAST(1 AS INTEGER) ORDER BY sum(t.a) DESC NULLS LAST LIMIT 1");
+    Ok(())
+}
+
+/// A derived table the unparser has to name inside a subquery correlated on a
+/// relation of the same name keeps an invented name. Named after `t`, it would
+/// capture the correlated `t.a`: `a <> t.a` would compare each inner row with
+/// itself, and the `EXISTS` would hold for no row of the outer `t`.
+#[test]
+fn derived_table_in_a_subquery_correlated_on_its_relation_keeps_an_invented_name()
+-> Result<()> {
+    let schema = int32_schema(&["a"]);
+    // The volatile output makes the projection a derived table of its own, so
+    // the predicate reads `r` by name rather than drawing a second value.
+    let correlated = table_scan(Some("t"), &schema, None)?
+        .project(vec![col("t.a"), random().alias("r")])?
+        .filter(
+            col("t.a")
+                .not_eq(out_ref_col(DataType::Int32, "t.a"))
+                .and(col("r").gt_eq(lit(0.0))),
+        )?
+        .build()?;
+    let plan = table_scan(Some("t"), &schema, None)?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "t" WHERE EXISTS (SELECT "a", "r" FROM (SELECT "t"."a", random() AS "r" FROM "t") AS "derived_projection" WHERE (("a" <> "t"."a") AND ("r" >= 0.0)))"#
+    );
+    Ok(())
+}
+
+/// A derived table over `t` joined with another scan of `t` cannot take the name
+/// `t`: the `FROM` would name two relations `t`, which PostgreSQL rejects.
+#[test]
+fn derived_table_beside_a_relation_of_the_same_name_keeps_an_invented_name() -> Result<()>
+{
+    use datafusion_expr::JoinType::Inner;
+    let schema = int32_schema(&["a", "c"]);
+    let computed = table_scan(Some("t"), &schema, Some(vec![0]))?
+        .project(vec![col("t.a"), (col("t.a") + lit(1)).alias("k")])?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(computed)
+        .join_on(
+            table_scan(Some("t"), &schema, Some(vec![1]))?.build()?,
+            Inner,
+            vec![col("k").eq(col("t.c"))],
+        )?
+        .project(vec![col("t.c")])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "t"."c" FROM (SELECT "t"."a", ("t"."a" + 1) AS "k" FROM "t") AS "derived_projection" INNER JOIN "t" ON ("k" = "t"."c")"#
+    );
+    Ok(())
+}
+
+/// PostgreSQL keeps only the first 63 bytes of an identifier, so a derived table
+/// named after a long relation name captures a correlated reference to another
+/// relation whose name shares those bytes.
+#[test]
+fn derived_table_named_like_a_correlated_relation_after_truncation_keeps_an_invented_name()
+-> Result<()> {
+    let prefix = "a".repeat(63);
+    let (inner, outer) = (format!("{prefix}i"), format!("{prefix}o"));
+    let schema = int32_schema(&["a"]);
+    let correlated = table_scan(Some("t"), &schema, None)?
+        .alias(inner.as_str())?
+        .project(vec![col(format!("{inner}.a")), random().alias("r")])?
+        .filter(
+            col(format!("{inner}.a"))
+                .not_eq(out_ref_col(DataType::Int32, format!("{outer}.a").as_str()))
+                .and(col("r").gt_eq(lit(0.0))),
+        )?
+        .build()?;
+    let plan = table_scan(Some("u"), &schema, None)?
+        .alias(outer.as_str())?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "u" AS "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaao" WHERE EXISTS (SELECT "a", "r" FROM (SELECT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaai"."a", random() AS "r" FROM "t" AS "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaai") AS "derived_projection" WHERE (("a" <> "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaao"."a") AND ("r" >= 0.0)))"#
+    );
+    Ok(())
+}
+
+/// An aggregate join input inside a subquery correlated on a relation that
+/// carries the name the unparser would invent for it is not given that name.
+#[test]
+fn invented_derived_table_name_never_captures_a_correlated_reference() -> Result<()> {
+    let count_t = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("a")])?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(count_t)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(out_ref_col(DataType::Int32, "derived_aggregate.a").eq(lit(7)))?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_aggregate")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT * FROM "v" AS "derived_aggregate" WHERE EXISTS (SELECT "u"."id" FROM (SELECT COUNT(1) AS "a" FROM "t") AS "derived_aggregate_1" CROSS JOIN "u" WHERE ("derived_aggregate"."a" = 7))"#
+    );
+    Ok(())
+}
+
+/// A correlated reference that names no relation, spelled like an output of an
+/// aggregate join input's derived table, would bind to that output instead of the
+/// enclosing relation: refused.
+#[test]
+fn aggregate_join_input_refuses_a_correlation_it_would_capture() -> Result<()> {
+    let count_t = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("a")])?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(count_t)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(
+            Expr::OuterReferenceColumn(
+                Arc::new(Field::new("a", DataType::Int32, false)),
+                Column::from_name("a"),
+            )
+            .eq(lit(7)),
+        )?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let error = Unparser::new(&UnparserPostgreSqlDialect {})
+        .plan_to_sql(&plan)
+        .expect_err("the aggregate's derived table would capture the correlation");
+    assert_contains!(
+        error.strip_backtrace(),
+        "Unparsing an aggregate as a derived table of its own is not supported"
+    );
+    Ok(())
+}
+
+/// A relation named like an alias the unparser numbers keeps a derived table
+/// over it from taking that name, which a derived table of the unparser's own
+/// can take too.
+#[test]
+fn derived_table_over_a_relation_named_like_an_invented_alias_keeps_an_invented_name()
+-> Result<()> {
+    let left = table_scan(Some("derived_aggregate_1"), &int32_schema(&["a"]), None)?
+        .project(vec![
+            col("derived_aggregate_1.a"),
+            (col("derived_aggregate_1.a") + lit(1)).alias("k"),
+        ])?
+        .build()?;
+    let right = table_scan(Some("u"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("n")])?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .cross_join(right)?
+        .project(vec![col("k")])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "k" FROM (SELECT "derived_aggregate_1"."a", ("derived_aggregate_1"."a" + 1) AS "k" FROM "derived_aggregate_1") AS "derived_projection" CROSS JOIN (SELECT COUNT(1) AS "n" FROM "u") AS "derived_aggregate_2""#
+    );
+    Ok(())
+}
+
+/// A correlated reference in the join condition beside an aggregate join input
+/// is spelled with the name the unparser numbers for derived tables. The
+/// aggregate's derived table takes another number, so the condition still reads
+/// the enclosing relation.
+#[test]
+fn aggregate_join_input_beside_a_join_condition_correlation_takes_another_name()
+-> Result<()> {
+    use datafusion_expr::JoinType::Inner;
+    let grouped = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(vec![(col("t.x") + lit(0)).alias("a")], Vec::<Expr>::new())?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(grouped)
+        .join_on(
+            table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?,
+            Inner,
+            vec![out_ref_col(DataType::Int32, "derived_aggregate_1.a").eq(lit(7))],
+        )?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_aggregate_1")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "v" AS "derived_aggregate_1" WHERE EXISTS (SELECT "u"."id" FROM (SELECT ("t"."x" + 0) AS "a" FROM "t" GROUP BY ("t"."x" + 0)) AS "derived_aggregate_2" INNER JOIN "u" ON ("derived_aggregate_1"."a" = 7))"#
+    );
+    Ok(())
+}
+
+/// A filter over an aggregate join input is that aggregate's `HAVING`, inside
+/// its derived table: applied to the joined rows, it would count them instead.
+#[test]
+fn filter_over_an_aggregate_join_input_stays_in_its_derived_table() -> Result<()> {
+    let counted = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("n")])?
+        .filter(col("n").gt(lit(2)))?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(counted)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .project(vec![lit(1).alias("z")])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT 1 AS "z" FROM (SELECT COUNT(1) AS "n" FROM "t" HAVING (COUNT(1) > 2)) AS "derived_aggregate_1" CROSS JOIN "u""#
+    );
+    Ok(())
+}
+
+/// A correlated reference that names no relation could bind to an output of the
+/// aggregate's derived table, here once PostgreSQL shortens both names to 63
+/// bytes: refused.
+#[test]
+fn aggregate_join_input_refuses_an_unqualified_correlation_its_output_could_capture()
+-> Result<()> {
+    let prefix = "a".repeat(63);
+    let (inner, outer) = (format!("{prefix}i"), format!("{prefix}o"));
+    let grouped = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(
+            vec![(col("t.x") + lit(0)).alias(inner.as_str())],
+            Vec::<Expr>::new(),
+        )?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(grouped)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(
+            Expr::OuterReferenceColumn(
+                Arc::new(Field::new(outer.as_str(), DataType::Int32, false)),
+                Column::from_name(outer.as_str()),
+            )
+            .eq(lit(7)),
+        )?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&[outer.as_str()]), None)?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when a correlated reference that names no relation is spelled like its output aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaai"
+    );
+    Ok(())
+}
+
+/// An aggregate join input whose outputs all come from `t` takes that name, which
+/// nothing else in the statement uses, even though a correlated reference uses a
+/// name the unparser numbers for derived tables.
+#[test]
+fn aggregate_join_input_takes_its_relation_name_beside_a_numbered_correlation()
+-> Result<()> {
+    let grouped = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(vec![col("t.x")], Vec::<Expr>::new())?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(grouped)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(out_ref_col(DataType::Int32, "derived_aggregate_2.a").eq(lit(7)))?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_aggregate_2")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "v" AS "derived_aggregate_2" WHERE EXISTS (SELECT "u"."id" FROM (SELECT "t"."x" FROM "t" GROUP BY "t"."x") AS "t" CROSS JOIN "u" WHERE ("derived_aggregate_2"."a" = 7))"#
+    );
+    Ok(())
+}
+
+/// Every derived aggregate in a statement takes its number past the names its
+/// relations and correlated references use: here the join-input aggregate
+/// skips `derived_aggregate_1` (a relation), and the stacked aggregate beside it
+/// must then skip `derived_aggregate_3`, which the join condition correlates on.
+#[test]
+fn derived_aggregates_beside_each_other_take_numbers_no_correlation_uses() -> Result<()> {
+    use datafusion_expr::JoinType::Inner;
+    let left = table_scan(Some("derived_aggregate_1"), &int32_schema(&["x"]), None)?
+        .aggregate(
+            vec![(col("derived_aggregate_1.x") + lit(0)).alias("a")],
+            Vec::<Expr>::new(),
+        )?
+        .filter(col("a").gt(lit(0)))?
+        .build()?;
+    let right = table_scan(Some("r"), &int32_schema(&["x"]), None)?
+        .aggregate(vec![(col("r.x") + lit(0)).alias("b")], Vec::<Expr>::new())?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(left)
+        .join_on(
+            right,
+            Inner,
+            vec![out_ref_col(DataType::Int32, "derived_aggregate_3.b").eq(lit(7))],
+        )?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("n")])?
+        .filter(col("n").gt(lit(0)))?
+        .project(vec![col("n")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["b"]), None)?
+        .alias("derived_aggregate_3")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT * FROM "v" AS "derived_aggregate_3" WHERE EXISTS (SELECT COUNT(1) AS "n" FROM (SELECT ("derived_aggregate_1"."x" + 0) AS "a" FROM "derived_aggregate_1" GROUP BY ("derived_aggregate_1"."x" + 0) HAVING (("derived_aggregate_1"."x" + 0) > 0)) AS "derived_aggregate_2" INNER JOIN (SELECT ("r"."x" + 0) AS "b" FROM "r" GROUP BY ("r"."x" + 0)) AS "derived_aggregate_4" ON ("derived_aggregate_3"."b" = 7) HAVING (COUNT(1) > 0))"#
+    );
+    Ok(())
+}
+
+/// A correlated reference that names no relation and is spelled like none of
+/// the aggregate's outputs binds to the enclosing relation either way.
+#[test]
+fn aggregate_join_input_beside_an_unqualified_correlation_on_another_name() -> Result<()>
+{
+    let count_t = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("a")])?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(count_t)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(
+            Expr::OuterReferenceColumn(
+                Arc::new(Field::new("b", DataType::Int32, false)),
+                Column::from_name("b"),
+            )
+            .eq(lit(7)),
+        )?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["b"]), None)?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT * FROM "v" WHERE EXISTS (SELECT "u"."id" FROM (SELECT COUNT(1) AS "a" FROM "t") AS "derived_aggregate_1" CROSS JOIN "u" WHERE ("b" = 7))"#
+    );
+    Ok(())
+}
+
+/// A derived table the unparser gives a fixed name, here the `DISTINCT` inside a
+/// row-limited join input, would capture a correlated reference that names a
+/// relation of that name: refused.
+#[test]
+fn invented_derived_table_name_a_correlation_uses_is_refused() -> Result<()> {
+    let limited = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .project(vec![col("t.x").alias("a")])?
+        .distinct()?
+        .filter(col("a").not_eq(out_ref_col(DataType::Int32, "derived_distinct.a")))?
+        .project(vec![col("a")])?
+        .sort(vec![col("a").sort(true, false)])?
+        .alias("s")?
+        .limit(0, Some(1))?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(limited)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_distinct")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing a derived table is not supported when a correlated reference names a relation derived_distinct, the name the unparser gives the derived table"
+    );
+    Ok(())
+}
+
+/// A row-limited join input over `LATERAL FLATTEN`, inside a subquery correlated
+/// on a relation named like the alias the unparser numbers FLATTENs with: the
+/// FLATTEN takes the next number, so the correlated `_unnest_1."VALUE"` still
+/// reads the enclosing relation.
+#[test]
+fn snowflake_flatten_beside_a_correlation_on_its_numbered_name_takes_another()
+-> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true))),
+            true,
+        ),
+    ]);
+    let limited = table_scan(Some("source"), &schema, None)?
+        .project(vec![
+            col("source.items").alias("__unnest_placeholder(items)"),
+            col("source.id"),
+        ])?
+        .unnest_column("__unnest_placeholder(items)")?
+        .project(vec![
+            col("source.id"),
+            col("__unnest_placeholder(items)").alias("item"),
+            Expr::OuterReferenceColumn(
+                Arc::new(Field::new("VALUE", DataType::Int32, false)),
+                Column::new(Some("_unnest_1"), "VALUE"),
+            )
+            .alias("val"),
+        ])?
+        .limit(0, Some(1))?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(limited)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(col("val").eq(lit(7)))?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["VALUE"]), None)?
+        .alias("_unnest_1")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let snowflake = SnowflakeDialect::new();
+    let unparsed = Unparser::new(&snowflake).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT * FROM "v" AS "_unnest_1" WHERE EXISTS (SELECT "u"."id" FROM (SELECT "source"."id", "_unnest_2"."VALUE" AS "item", "_unnest_1"."VALUE" AS "val" FROM "source" CROSS JOIN LATERAL FLATTEN(INPUT => "source"."items", OUTER => true) AS "_unnest_2" LIMIT 1) AS "source" CROSS JOIN "u" WHERE ("val" = 7))"#
+    );
+    Ok(())
+}
+
+/// A correlated reference inside a derived table's own body cannot see the name
+/// the unparser gives that derived table, so sharing it is no capture.
+#[test]
+fn invented_derived_table_name_a_correlation_inside_it_uses_is_kept() -> Result<()> {
+    let correlated = table_scan(Some("u"), &int32_schema(&["x"]), None)?
+        .filter(col("u.x").eq(out_ref_col(DataType::Int32, "derived_projection.x")))?
+        .build()?;
+    let plan = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .alias("derived_projection")?
+        .filter(exists(Arc::new(correlated)))?
+        .project(vec![col("derived_projection.x").alias("a")])?
+        .project(vec![col("a")])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT "a" FROM (SELECT "derived_projection"."x" AS "a" FROM "t" AS "derived_projection" WHERE EXISTS (SELECT * FROM "u" WHERE ("u"."x" = "derived_projection"."x"))) AS "derived_projection""#
+    );
+    Ok(())
+}
+
+/// A filter over an aggregate stacked below the one a SELECT carries is derived
+/// with it, and the SELECT's references to the relation it encloses are
+/// requalified onto the derived table's name: left as `t.a`, the count would
+/// read the outer query's `t`.
+#[test]
+fn filter_over_a_stacked_aggregate_join_input_requalifies_its_references() -> Result<()> {
+    let grouped = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .aggregate(vec![col("t.a")], Vec::<Expr>::new())?
+        .filter(lit(true))?
+        .build()?;
+    let counted = LogicalPlanBuilder::from(grouped)
+        .cross_join(table_scan(Some("v"), &int32_schema(&["z"]), None)?.build()?)?
+        .aggregate(
+            Vec::<Expr>::new(),
+            vec![count(col("t.a") + col("v.z")).alias("c")],
+        )?
+        .build()?;
+    let plan = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .project(vec![
+            col("t.a"),
+            Expr::ScalarSubquery(datafusion_expr::Subquery {
+                subquery: Arc::new(counted),
+                outer_ref_columns: vec![],
+                spans: datafusion_common::Spans::new(),
+            })
+            .alias("n"),
+        ])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT "t"."a", (SELECT COUNT(("derived_aggregate_1"."a" + "v"."z")) AS "c" FROM (SELECT "t"."a" FROM "t" GROUP BY "t"."a" HAVING true) AS "derived_aggregate_1" CROSS JOIN "v") AS "n" FROM "t""#
+    );
+    Ok(())
+}
+
+/// An aggregate join input whose qualified outputs the SELECT reads by `t`,
+/// beside another relation named `t`, cannot take that name, and under any other
+/// the references would bind to the other `t`: refused.
+#[test]
+fn aggregate_join_input_beside_a_relation_of_its_name_is_refused() -> Result<()> {
+    use datafusion_expr::JoinType::Inner;
+    let schema = int32_schema(&["g", "c"]);
+    let grouped = table_scan(Some("t"), &schema, Some(vec![0]))?
+        .aggregate(vec![col("t.g")], Vec::<Expr>::new())?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(grouped)
+        .join_on(
+            table_scan(Some("t"), &schema, Some(vec![1]))?.build()?,
+            Inner,
+            vec![col("t.g").eq(col("t.c"))],
+        )?
+        .project(vec![col("t.g"), col("t.c")])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when its output t.g is read by a relation's name the derived table cannot take"
+    );
+    Ok(())
+}
+
+/// A filter over an aggregate stacked below the SELECT's own, as a FULL JOIN
+/// input: its derived table's name would have to replace `t` in the join
+/// condition too, which is built after the input is walked. Refused, as the
+/// FULL JOIN input's predicate is.
+#[test]
+fn filter_over_a_stacked_aggregate_full_join_input_is_refused() -> Result<()> {
+    use datafusion_expr::JoinType::Full;
+    let grouped = table_scan(Some("t"), &int32_schema(&["g"]), None)?
+        .aggregate(vec![col("t.g")], Vec::<Expr>::new())?
+        .filter(lit(true))?
+        .build()?;
+    let counted = LogicalPlanBuilder::from(grouped)
+        .join_on(
+            table_scan(Some("u"), &int32_schema(&["g"]), None)?.build()?,
+            Full,
+            vec![col("t.g").eq(col("u.g"))],
+        )?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("n")])?
+        .build()?;
+    let plan = table_scan(Some("t"), &int32_schema(&["g"]), None)?
+        .project(vec![
+            col("t.g"),
+            Expr::ScalarSubquery(datafusion_expr::Subquery {
+                subquery: Arc::new(counted),
+                outer_ref_columns: vec![],
+                spans: datafusion_common::Spans::new(),
+            })
+            .alias("n"),
+        ])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing a predicate on a FULL JOIN input that is not applied by one of its table scans is not supported"
+    );
+    Ok(())
+}
+
+/// A ROLLUP aggregate as a join input would need a derived table listing its
+/// grouping columns without the internal grouping id, which the aggregate's
+/// own SELECT list cannot do: refused rather than inlined, which drops the
+/// grouping, or emitted with the grouping set in the SELECT list.
+#[test]
+fn rollup_aggregate_join_input_is_refused() -> Result<()> {
+    use datafusion_expr::JoinType::Inner;
+    let rolled = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .aggregate(
+            vec![Expr::GroupingSet(datafusion_expr::GroupingSet::Rollup(
+                vec![col("t.a")],
+            ))],
+            vec![count(lit(1)).alias("n")],
+        )?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(rolled)
+        .join_on(
+            table_scan(Some("u"), &int32_schema(&["a"]), None)?.build()?,
+            Inner,
+            vec![col("t.a").eq(col("u.a"))],
+        )?
+        .project(vec![col("t.a"), col("n"), col("u.a")])?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when it groups by grouping sets"
+    );
     Ok(())
 }
