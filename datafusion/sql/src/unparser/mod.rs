@@ -121,10 +121,11 @@ pub(crate) struct StatementNames {
     /// How many relations of each name the statement introduces: scans and
     /// subquery aliases, through every subquery.
     pub(crate) relations: std::collections::HashMap<String, usize>,
-    /// The names of the struct columns any node of the statement outputs. A
-    /// field of one is written `s.f`, which an engine reads as column `f` of a
-    /// relation `s` where one is in scope, so no derived table takes such a name.
-    pub(crate) struct_columns: std::collections::HashSet<String>,
+    /// The names of the columns any node of the statement outputs whose fields
+    /// a reference can read (structs and maps). A field of one is written
+    /// `s.f`, which an engine reads as column `f` of a relation `s` where one is
+    /// in scope, and as the field where none is.
+    pub(crate) field_columns: std::collections::HashSet<String>,
 }
 
 impl<'a> Unparser<'a> {

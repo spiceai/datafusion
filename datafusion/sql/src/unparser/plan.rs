@@ -622,8 +622,7 @@ impl Unparser<'_> {
             return None;
         }
         let key = self.relation_name_key(&name);
-        if names.outer_qualifiers.contains_key(&key)
-            || names.struct_columns.contains(&key)
+        if names.outer_qualifiers.contains_key(&key) || names.field_columns.contains(&key)
         {
             return None;
         }
@@ -658,11 +657,11 @@ impl Unparser<'_> {
             unqualified_outer_columns.insert(self.emitted_output_name_key(&column.name)?);
             Ok(())
         })?;
-        let mut struct_columns = HashSet::new();
+        let mut field_columns = HashSet::new();
         plan.apply_with_subqueries(|node| {
             for field in node.schema().fields() {
-                if matches!(field.data_type(), arrow::datatypes::DataType::Struct(_)) {
-                    struct_columns.insert(self.relation_name_key(field.name()));
+                if has_fields(field.data_type()) {
+                    field_columns.insert(self.relation_name_key(field.name()));
                 }
             }
             Ok(TreeNodeRecursion::Continue)
@@ -675,7 +674,7 @@ impl Unparser<'_> {
                 self.dialect.full_qualified_col(),
                 |name| self.relation_name_key(name),
             )?,
-            struct_columns,
+            field_columns,
         })
     }
 
@@ -692,7 +691,7 @@ impl Unparser<'_> {
             return Ok(false);
         };
         let key = self.relation_name_key(name);
-        if names.struct_columns.contains(&key) {
+        if names.field_columns.contains(&key) {
             return Ok(true);
         }
         let inside =
@@ -2887,10 +2886,43 @@ impl Unparser<'_> {
         Ok(())
     }
 
+    /// Refuses a derived table over `plan` whose outputs a relation qualifies
+    /// that shares its name with a struct or map column of the statement.
+    ///
+    /// References above read those outputs as `t.a`, and a field of column `t`
+    /// is written `t.a` too. Named `t`, the derived table answers the field
+    /// path with its column `a`; named anything else, it leaves the qualified
+    /// references to bind to the field. Neither keeps both.
+    fn ensure_no_output_relation_is_named_like_a_field_column(
+        &self,
+        plan: &LogicalPlan,
+    ) -> Result<()> {
+        let Some(names) = self.statement_names.get() else {
+            return Ok(());
+        };
+        for (qualifier, _) in plan.schema().iter() {
+            if let Some(qualifier) = qualifier
+                && names
+                    .field_columns
+                    .contains(&self.relation_name_key(qualifier.table()))
+            {
+                return not_impl_err!(
+                    "Unparsing a derived table is not supported when its outputs come from a relation {qualifier} and a struct or map column of the statement has that name"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// `alias`, or where [`Self::derived_table_name_is_taken`] finds it taken,
     /// the first of `alias_1`, `alias_2`, … that is not. Two relations of one
     /// name in a `FROM` are an error, and a struct column of the name lets a
     /// field path above read the derived table's column instead.
+    ///
+    /// Each taken candidate is a distinct name the statement holds, so one of
+    /// the first that many plus one is free unless the dialect's identifier
+    /// length limit cuts the counter off and every candidate reads as `alias`:
+    /// refused.
     fn free_derived_table_alias(
         &self,
         alias: &str,
@@ -2899,14 +2931,23 @@ impl Unparser<'_> {
         if !self.derived_table_name_is_taken(alias, plan)? {
             return Ok(alias.to_string());
         }
-        let mut counter = FIRST_ALIAS_COUNTER;
-        loop {
+        let taken = self
+            .statement_names
+            .get()
+            .map_or(0, |names| names.relations.len() + names.field_columns.len());
+        let key = self.relation_name_key(alias);
+        for counter in FIRST_ALIAS_COUNTER..=FIRST_ALIAS_COUNTER + taken {
             let candidate = renumbered_derived_table_alias(alias, counter);
+            if self.relation_name_key(&candidate) == key {
+                break;
+            }
             if !self.derived_table_name_is_taken(&candidate, plan)? {
                 return Ok(candidate);
             }
-            counter += 1;
         }
+        not_impl_err!(
+            "Unparsing a derived table is not supported when the statement already uses the name {alias} and the dialect's identifier length leaves no room for a numbered one"
+        )
     }
 
     /// Unparses `plan` as a derived table the unparser names itself: after the
@@ -2930,6 +2971,7 @@ impl Unparser<'_> {
         lateral: bool,
         columns: Vec<Ident>,
     ) -> Result<()> {
+        self.ensure_no_output_relation_is_named_like_a_field_column(plan)?;
         if !lateral
             && columns.is_empty()
             && let Some(name) = self.derived_table_relation_name(plan)
@@ -9584,6 +9626,17 @@ fn relation_name_counts(
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(counts)
+}
+
+/// Whether a reference can read fields of a column of `data_type`, writing them
+/// as `column.field`: a struct, a map, or a dictionary of either.
+fn has_fields(data_type: &arrow::datatypes::DataType) -> bool {
+    use arrow::datatypes::DataType;
+    match data_type {
+        DataType::Struct(_) | DataType::Map(_, _) => true,
+        DataType::Dictionary(_, values) => has_fields(values),
+        _ => false,
+    }
 }
 
 /// The names a column qualified by `reference` is written with: its table, or,

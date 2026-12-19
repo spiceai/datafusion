@@ -23433,49 +23433,69 @@ fn rollup_aggregate_join_input_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// A derived table does not take the name of a struct column in the statement:
-/// the field path above it is written `t.a`, which an engine reads as column `a`
-/// of a relation `t` where one is in scope, and as field `a` of column `t` only
-/// where none is.
+/// A derived table whose outputs a relation `t` qualifies is refused when a
+/// struct or map column of the statement is also called `t`. The references
+/// above it read its outputs as `t.a`, and a field of column `t` is written
+/// `t.a` too: named `t`, the derived table answers the field path with its
+/// column `a`; named anything else, the qualified references bind to the field.
 #[test]
-fn test_derived_table_is_not_named_like_a_struct_column() -> Result<()> {
-    let schema = Schema::new(vec![
-        Field::new("a", DataType::Int32, false),
-        Field::new(
-            "t",
-            DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
-                "a",
-                DataType::Int32,
-                false,
-            )])),
+fn test_derived_table_over_a_relation_named_like_a_field_column_is_refused() -> Result<()>
+{
+    let struct_type = DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
+        "a",
+        DataType::Int32,
+        false,
+    )]));
+    let map_type = DataType::Map(
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(arrow::datatypes::Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Int32, true),
+            ])),
             false,
-        ),
-    ]);
-    let plan = table_scan(Some("t"), &schema, None)?
-        .project(vec![col("t.a"), col("t.t")])?
-        .project(vec![datafusion_functions::core::expr_fn::get_field(
-            col("t.t"),
-            "a",
-        )])?
-        .build()?;
-    for (dialect, expected) in [
-        (
-            &DefaultDialect {} as &dyn UnparserDialect,
-            r#"SELECT t.a AS "t.t[a]" FROM (SELECT t.a, t.t FROM t) AS derived_projection"#,
-        ),
-        (
-            &SqliteDialect {},
-            "SELECT `t`.`a` AS `t.t[a]` FROM (SELECT `t`.`a`, `t`.`t` FROM `t`) AS `derived_projection`",
-        ),
-        (
-            &UnparserPostgreSqlDialect {},
-            r#"SELECT "t"."a" AS "t.t[a]" FROM (SELECT "t"."a", "t"."t" FROM "t") AS "derived_projection""#,
-        ),
-    ] {
-        assert_eq!(
-            Unparser::new(dialect).plan_to_sql(&plan)?.to_string(),
-            expected
-        );
+        )),
+        false,
+    );
+    for column_type in [struct_type, map_type] {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("t", column_type.clone(), false),
+        ]);
+        // The field path `t.t['a']` above a pass-through projection.
+        let field_path = table_scan(Some("t"), &schema, None)?
+            .project(vec![col("t.a"), col("t.t")])?
+            .project(vec![datafusion_functions::core::expr_fn::get_field(
+                col("t.t"),
+                "a",
+            )])?
+            .build()?;
+        // The column `t.a` above a derived join input.
+        let qualified = table_scan(Some("t"), &schema, None)?
+            .project(vec![
+                col("t.a"),
+                col("t.t"),
+                (col("t.a") + lit(1)).alias("k"),
+            ])?
+            .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+            .project(vec![(col("t.a") + lit(0)).alias("result")])?
+            .build()?;
+        for plan in [&field_path, &qualified] {
+            for dialect in [
+                &DefaultDialect {} as &dyn UnparserDialect,
+                &SqliteDialect {},
+                &UnparserPostgreSqlDialect {},
+            ] {
+                assert_eq!(
+                    Unparser::new(dialect)
+                        .plan_to_sql(plan)
+                        .expect_err("no name keeps both spellings bound")
+                        .strip_backtrace(),
+                    "This feature is not implemented: Unparsing a derived table is not supported when its outputs come from a relation t and a struct or map column of the statement has that name",
+                    "{column_type}: {plan}"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -23514,6 +23534,18 @@ fn test_invented_derived_table_name_skips_a_relation_of_that_name() -> Result<()
             expected
         );
     }
+    // Where the dialect keeps too few bytes of an identifier for any numbered
+    // name to differ from the one taken, it is refused rather than looped on.
+    let short = CustomDialectBuilder::default()
+        .with_identifier_max_length(Some("derived_projection".len()))
+        .build();
+    assert_eq!(
+        Unparser::new(&short)
+            .plan_to_sql(&plan)
+            .expect_err("every numbered name truncates to the taken one")
+            .strip_backtrace(),
+        "This feature is not implemented: Unparsing a derived table is not supported when the statement already uses the name derived_projection and the dialect's identifier length leaves no room for a numbered one"
+    );
     Ok(())
 }
 
