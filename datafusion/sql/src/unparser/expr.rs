@@ -4447,9 +4447,12 @@ mod tests {
     }
 
     /// PostgreSQL rounds the first argument of `round` as a `numeric`, which
-    /// breaks a tie away from zero as DataFusion does. A cast the argument
-    /// already has stays: `round(CAST(x AS DECIMAL(10, 1)), 0)` of 1.45 is 2,
-    /// as in DataFusion, and rounding 1.45 itself to no places gives 1.
+    /// breaks a tie away from zero as DataFusion does. A cast to a `numeric`
+    /// stays: `round(CAST(x AS DECIMAL(10, 1)), 0)` of 1.45 is 2, as in
+    /// DataFusion, and rounding 1.45 itself to no places gives 1. A cast to a
+    /// float stays inside the cast to `numeric`. Any other cast, such as one to
+    /// an unsigned type PostgreSQL has no name for, becomes the cast to
+    /// `numeric`.
     #[test]
     fn test_postgres_round_keeps_the_cast_of_its_argument() -> Result<()> {
         let unparser = Unparser::new(&PostgreSqlDialect {});
@@ -4476,10 +4479,10 @@ mod tests {
                 cast(DataType::Float64),
                 r#"round(CAST(CAST("a" AS DOUBLE PRECISION) AS NUMERIC), 0)"#,
             ),
-            (
-                cast(DataType::Int64),
-                r#"round(CAST(CAST("a" AS BIGINT) AS NUMERIC), 0)"#,
-            ),
+            (cast(DataType::Int64), r#"round(CAST("a" AS NUMERIC), 0)"#),
+            (cast(DataType::UInt8), r#"round(CAST("a" AS NUMERIC), 0)"#),
+            (cast(DataType::UInt64), r#"round(CAST("a" AS NUMERIC), 0)"#),
+            (cast(DataType::Utf8), r#"round(CAST("a" AS NUMERIC), 0)"#),
             (col("a"), r#"round(CAST("a" AS NUMERIC), 0)"#),
         ] {
             let actual = unparser.expr_to_sql(&round(argument.clone()))?.to_string();

@@ -940,24 +940,34 @@ impl PostgreSqlDialect {
 
         // PostgreSQL's `round` of a `numeric` breaks a tie away from zero, as
         // DataFusion's does; its `round` of a `double precision` breaks it to
-        // even. So the first argument is rounded as a `numeric`: an argument
-        // already cast to one is left as written, and any other is cast to one.
-        // A cast the argument already has stays inside the new one, because it
-        // is part of the value: `round(CAST(x AS DECIMAL(10, 1)), 0)` rounds
-        // `x` to one place first, and a `double precision` cast first rounds a
-        // value with more digits than a double holds.
+        // even. So the first argument is rounded as a `numeric`.
         if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))) =
             args.first_mut()
-            && !is_cast_to_numeric(expr)
         {
-            let argument = std::mem::replace(expr, ast::Expr::value(ast::Value::Null));
-            *expr = ast::Expr::Cast {
-                kind: ast::CastKind::Cast,
-                expr: Box::new(argument),
-                data_type: ast::DataType::Numeric(ast::ExactNumberInfo::None),
-                array: false,
-                format: None,
-            };
+            match expr {
+                // Already a `numeric`: left as written, so
+                // `round(CAST(x AS DECIMAL(10, 1)), 0)` still rounds `x` to
+                // one place first.
+                ast::Expr::Cast {
+                    kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                    data_type,
+                    ..
+                } if is_postgres_numeric(data_type) => {}
+                // A float's value is rounded, not the value before the cast,
+                // which may hold more digits than a float does.
+                ast::Expr::Cast {
+                    kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                    data_type,
+                    ..
+                } if is_postgres_float(data_type) => wrap_in_numeric(expr),
+                // Any other cast becomes the cast to `numeric`, which
+                // PostgreSQL reads for every type, such as `BIGINT UNSIGNED`,
+                // which it does not.
+                ast::Expr::Cast { data_type, .. } => {
+                    *data_type = ast::DataType::Numeric(ast::ExactNumberInfo::None);
+                }
+                _ => wrap_in_numeric(expr),
+            }
         }
 
         Ok(ast::Expr::Function(Function {
@@ -981,18 +991,42 @@ impl PostgreSqlDialect {
     }
 }
 
-/// Whether `expr` is a cast to PostgreSQL's `numeric`, under any of its names.
-fn is_cast_to_numeric(expr: &ast::Expr) -> bool {
+/// Whether PostgreSQL reads `data_type` as a `numeric`: `NUMERIC`, `DECIMAL`
+/// or `DEC`, with a scale of at least zero, which every version accepts.
+fn is_postgres_numeric(data_type: &ast::DataType) -> bool {
+    match data_type {
+        ast::DataType::Numeric(info)
+        | ast::DataType::Decimal(info)
+        | ast::DataType::Dec(info) => match info {
+            ast::ExactNumberInfo::None | ast::ExactNumberInfo::Precision(_) => true,
+            ast::ExactNumberInfo::PrecisionAndScale(_, scale) => *scale >= 0,
+        },
+        _ => false,
+    }
+}
+
+/// Whether PostgreSQL reads `data_type` as a float.
+fn is_postgres_float(data_type: &ast::DataType) -> bool {
     matches!(
-        expr,
-        ast::Expr::Cast {
-            kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
-            data_type: ast::DataType::Numeric(_)
-                | ast::DataType::Decimal(_)
-                | ast::DataType::Dec(_),
-            ..
-        }
+        data_type,
+        ast::DataType::Float(_)
+            | ast::DataType::Real
+            | ast::DataType::Float4
+            | ast::DataType::Float8
+            | ast::DataType::DoublePrecision
     )
+}
+
+/// Replaces `expr` with its cast to `numeric`.
+fn wrap_in_numeric(expr: &mut ast::Expr) {
+    let argument = std::mem::replace(expr, ast::Expr::value(ast::Value::Null));
+    *expr = ast::Expr::Cast {
+        kind: ast::CastKind::Cast,
+        expr: Box::new(argument),
+        data_type: ast::DataType::Numeric(ast::ExactNumberInfo::None),
+        array: false,
+        format: None,
+    };
 }
 
 #[derive(Default)]
