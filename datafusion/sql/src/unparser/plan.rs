@@ -617,9 +617,11 @@ impl Unparser<'_> {
         let name = first.table().to_string();
         let names = self.statement_names.get()?;
         // A correlated reference that names no relation could bind to any.
-        let outer_referenced = names.outer_referenced.as_ref()?;
+        if !names.unqualified_outer_columns.is_empty() {
+            return None;
+        }
         let key = self.relation_name_key(&name);
-        if outer_referenced.contains(&key) {
+        if names.outer_qualifiers.contains(&key) {
             return None;
         }
         // Every relation of this name has to be inside the derived table, where
@@ -645,17 +647,21 @@ impl Unparser<'_> {
 
     /// The [`StatementNames`] of the statement `plan` renders.
     fn statement_names_of(&self, plan: &LogicalPlan) -> Result<StatementNames> {
-        let mut outer_referenced = Some(HashSet::new());
+        let mut outer_qualifiers = HashSet::new();
+        let mut unqualified_outer_columns = HashSet::new();
         plan.apply_with_subqueries(|node| {
             node.apply_expressions(|expr| {
                 expr.apply(|e| {
                     if let Expr::OuterReferenceColumn(_, column) = e {
-                        match (&column.relation, outer_referenced.as_mut()) {
-                            (Some(relation), Some(names)) => {
-                                names.insert(self.relation_name_key(relation.table()));
+                        match &column.relation {
+                            Some(relation) => {
+                                outer_qualifiers
+                                    .insert(self.relation_name_key(relation.table()));
                             }
-                            (None, _) => outer_referenced = None,
-                            (Some(_), None) => {}
+                            None => {
+                                unqualified_outer_columns
+                                    .insert(self.emitted_output_name_key(&column.name)?);
+                            }
                         }
                     }
                     Ok(TreeNodeRecursion::Continue)
@@ -663,9 +669,29 @@ impl Unparser<'_> {
             })
         })?;
         Ok(StatementNames {
-            outer_referenced,
+            outer_qualifiers,
+            unqualified_outer_columns,
             relations: relation_name_counts(plan, |name| self.relation_name_key(name))?,
         })
+    }
+
+    /// The next numbered alias for a derived aggregate (see
+    /// [`SelectBuilder::next_derived_aggregate_alias`]) that no relation and no
+    /// correlated reference in the statement uses. Every derived aggregate takes
+    /// its number here, so a number skipped for one cannot be handed to another.
+    fn next_free_derived_aggregate_alias(&self, select: &mut SelectBuilder) -> String {
+        loop {
+            let alias = select.next_derived_aggregate_alias();
+            let Some(names) = self.statement_names.get() else {
+                return alias;
+            };
+            let key = self.relation_name_key(&alias);
+            if !names.outer_qualifiers.contains(&key)
+                && !names.relations.contains_key(&key)
+            {
+                return alias;
+            }
+        }
     }
 
     fn render_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
@@ -1545,7 +1571,7 @@ impl Unparser<'_> {
             }
         }
         let alias_name = loop {
-            let candidate = select.next_derived_aggregate_alias();
+            let candidate = self.next_free_derived_aggregate_alias(select);
             if !outer_qualifiers.contains(&vec![self.emitted_column_key(&candidate)?]) {
                 break candidate;
             }
@@ -2637,8 +2663,9 @@ impl Unparser<'_> {
     /// name is one no relation and no correlated reference in the statement uses:
     /// the relation the outputs come from, where [`Self::derived_table_relation_name`]
     /// finds it safe, otherwise the first free numbered name. A correlated
-    /// reference that names no relation could bind to an output, so with one in
-    /// the statement (or none known) the derived table is refused.
+    /// reference that names no relation and is spelled like an output, as the
+    /// dialect's engine keeps names, would bind to it: the derived table is
+    /// refused then, and when the statement's correlated references are unknown.
     fn derive_unclaimed_aggregate(
         &self,
         plan: &LogicalPlan,
@@ -2653,21 +2680,20 @@ impl Unparser<'_> {
                 "outside a statement whose correlated references are known",
             );
         };
-        let Some(outer_referenced) = names.outer_referenced.as_ref() else {
-            return unclaimed_aggregate_refusal(
-                "when a correlated reference in the statement names no relation, and could bind to one of its outputs",
-            );
-        };
+        for field in plan.schema().fields() {
+            if names
+                .unqualified_outer_columns
+                .contains(&self.emitted_output_name_key(field.name())?)
+            {
+                return unclaimed_aggregate_refusal(&format!(
+                    "when a correlated reference that names no relation is spelled like its output {}",
+                    self.emitted_column_name(field.name())?
+                ));
+            }
+        }
         let alias = match self.derived_table_relation_name(plan) {
             Some(name) => name,
-            None => loop {
-                let alias = select.next_derived_aggregate_alias();
-                let key = self.relation_name_key(&alias);
-                if !outer_referenced.contains(&key) && !names.relations.contains_key(&key)
-                {
-                    break alias;
-                }
-            },
+            None => self.next_free_derived_aggregate_alias(select),
         };
         self.derive_with_dialect_alias(&alias, plan, relation, false, vec![])
     }
@@ -4681,7 +4707,7 @@ impl Unparser<'_> {
                     // there, and since each side requalifies its own references onto
                     // its own alias, the two sides' distinct columns would collapse
                     // onto a single qualifier.
-                    let alias_name = select.next_derived_aggregate_alias();
+                    let alias_name = self.next_free_derived_aggregate_alias(select);
                     let alias = self.new_ident_quoted_if_needs(alias_name.clone());
                     self.derive(
                         plan,

@@ -102,19 +102,22 @@ pub struct Unparser<'a> {
     statement_names: Arc<std::sync::OnceLock<StatementNames>>,
 }
 
-/// The relation names a statement uses, in the form the dialect's engine keeps
-/// them ([`Unparser::relation_name_key`]).
+/// The relation names a statement uses, and the names its correlated references
+/// are spelled with, in the form the dialect's engine keeps them
+/// ([`Unparser::relation_name_key`], [`Unparser::emitted_output_name_key`]).
 ///
-/// A derived table the unparser has to name may take the name of the one relation
-/// it hides only when that name binds nothing else: no other relation in the
-/// statement may carry it (it could share the `FROM`, or be the relation an
-/// enclosing scope means), and no correlated reference may be spelled with it
-/// (the derived table would capture it).
+/// A derived table the unparser has to name may take a name only when that name
+/// binds nothing else: no other relation in the statement may carry it (it could
+/// share the `FROM`, or be the relation an enclosing scope means), and no
+/// correlated reference may be spelled with it (the derived table would capture
+/// it). Its outputs are in scope too, so a correlated reference that names no
+/// relation must not be spelled like one of them.
 #[derive(Debug, Default)]
 pub(crate) struct StatementNames {
-    /// The relations correlated references name, or `None` when one names no
-    /// relation, so which name it binds to is unknown.
-    pub(crate) outer_referenced: Option<std::collections::HashSet<String>>,
+    /// The relations correlated references name.
+    pub(crate) outer_qualifiers: std::collections::HashSet<String>,
+    /// The column names of correlated references that name no relation.
+    pub(crate) unqualified_outer_columns: std::collections::HashSet<String>,
     /// How many relations of each name the statement introduces: scans and
     /// subquery aliases, through every subquery.
     pub(crate) relations: std::collections::HashMap<String, usize>,
