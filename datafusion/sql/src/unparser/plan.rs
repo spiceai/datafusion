@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{
-    Unparser,
+    StatementNames, Unparser,
     ast::{
         BuilderError, DERIVED_DISTINCT_ALIAS, DERIVED_LIMIT_ALIAS,
         DERIVED_PROJECTION_ALIAS, DERIVED_SORT_ALIAS, DERIVED_TABLE_ALIASES,
@@ -574,8 +574,8 @@ impl Unparser<'_> {
         {
             let unparser = self.with_own_render_state();
             let _ = unparser
-                .outer_referenced_relations
-                .set(outer_referenced_relations(plan)?);
+                .statement_names
+                .set(unparser.statement_names_of(plan)?);
             return unparser.render_statement(plan);
         }
         self.render_statement(plan)
@@ -610,13 +610,75 @@ impl Unparser<'_> {
             return None;
         }
         let name = first.table().to_string();
-        let captured = match self.outer_referenced_relations.get() {
-            Some(Some(names)) => names.contains(&name),
-            // A correlated reference names no relation, or the set was never
-            // computed: either way, which name it would bind to is unknown.
-            Some(None) | None => true,
+        let names = self.statement_names.get()?;
+        // A correlated reference that names no relation could bind to any.
+        let outer_referenced = names.outer_referenced.as_ref()?;
+        let key = self.relation_name_key(&name);
+        if outer_referenced.contains(&key) {
+            return None;
+        }
+        // Every relation of this name has to be inside the derived table, where
+        // the name replaces them; one outside would share the name with it.
+        let inside = relation_name_counts(plan, |name| self.relation_name_key(name))
+            .ok()?
+            .remove(&key)
+            .unwrap_or(0);
+        (names.relations.get(&key).copied().unwrap_or(0) == inside).then_some(name)
+    }
+
+    /// `name` as the dialect's engine keeps it, for comparing relation names: only
+    /// the bytes it retains ([`Dialect::identifier_max_length`]), with case folded
+    /// ([`Self::identifier_comparison_key`]). Two names with the same key are one
+    /// name to the engine.
+    fn relation_name_key(&self, name: &str) -> String {
+        let kept = match self.dialect.identifier_max_length() {
+            Some(max) if name.len() > max => &name[..name.floor_char_boundary(max)],
+            _ => name,
         };
-        (!captured).then_some(name)
+        self.identifier_comparison_key(kept)
+    }
+
+    /// The [`StatementNames`] of the statement `plan` renders.
+    fn statement_names_of(&self, plan: &LogicalPlan) -> Result<StatementNames> {
+        let mut outer_referenced = Some(HashSet::new());
+        plan.apply_with_subqueries(|node| {
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    if let Expr::OuterReferenceColumn(_, column) = e {
+                        match (&column.relation, outer_referenced.as_mut()) {
+                            (Some(relation), Some(names)) => {
+                                names.insert(self.relation_name_key(relation.table()));
+                            }
+                            (None, _) => outer_referenced = None,
+                            (Some(_), None) => {}
+                        }
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        Ok(StatementNames {
+            outer_referenced,
+            relations: relation_name_counts(plan, |name| self.relation_name_key(name))?,
+        })
+    }
+
+    /// Refuses a derived table named `alias`, a name the unparser invents, when a
+    /// correlated reference in the statement is spelled with it: the derived table
+    /// would capture the reference, which means a relation of the enclosing query.
+    fn ensure_invented_name_captures_nothing(&self, alias: &str) -> Result<()> {
+        let key = self.relation_name_key(alias);
+        if let Some(StatementNames {
+            outer_referenced: Some(names),
+            ..
+        }) = self.statement_names.get()
+            && names.contains(&key)
+        {
+            return not_impl_err!(
+                "Unparsing a derived table is not supported when a correlated reference names a relation {alias}, the name the derived table takes"
+            );
+        }
+        Ok(())
     }
 
     fn render_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
@@ -2599,6 +2661,7 @@ impl Unparser<'_> {
             );
         }
         if self.dialect.requires_derived_table_alias() || !columns.is_empty() {
+            self.ensure_invented_name_captures_nothing(alias)?;
             self.derive(
                 plan,
                 relation,
@@ -4614,8 +4677,9 @@ impl Unparser<'_> {
                 // input would drop the grouping and return its input's rows, so it
                 // becomes a derived table of its own.
                 if select.already_projected() && !select.has_group_by() {
+                    let alias = select.next_derived_aggregate_alias();
                     return self.derive_with_dialect_alias(
-                        "derived_aggregate",
+                        &alias,
                         plan,
                         relation,
                         false,
@@ -9228,26 +9292,26 @@ fn join_key_match(left: &Expr, right: &Expr, null_equality: NullEquality) -> Exp
     }
 }
 
-/// The relations the correlated references in `plan` name, through every
-/// subquery; `None` when one names no relation. See
-/// `Unparser::outer_referenced_relations`.
-fn outer_referenced_relations(plan: &LogicalPlan) -> Result<Option<HashSet<String>>> {
-    let mut names = HashSet::new();
-    let mut unqualified = false;
+/// How many relations of each name `plan` introduces, keyed by `key`: its scans
+/// and subquery aliases, through every subquery.
+fn relation_name_counts(
+    plan: &LogicalPlan,
+    key: impl Fn(&str) -> String,
+) -> Result<HashMap<String, usize>> {
+    let mut counts = HashMap::new();
+    // Relations an alias hides are counted too: telling which of them a `FROM`
+    // can see takes the scopes the emitted SQL ends up with, and counting them
+    // costs only a name the derived table could have taken.
     plan.apply_with_subqueries(|node| {
-        node.apply_expressions(|expr| {
-            expr.apply(|e| {
-                if let Expr::OuterReferenceColumn(_, column) = e {
-                    match &column.relation {
-                        Some(relation) => {
-                            names.insert(relation.table().to_string());
-                        }
-                        None => unqualified = true,
-                    }
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })
+        let name = match node {
+            LogicalPlan::TableScan(scan) => Some(scan.table_name.table()),
+            LogicalPlan::SubqueryAlias(alias) => Some(alias.alias.table()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            *counts.entry(key(name)).or_insert(0) += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok((!unqualified).then_some(names))
+    Ok(counts)
 }

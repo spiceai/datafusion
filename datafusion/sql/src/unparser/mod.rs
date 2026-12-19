@@ -95,17 +95,29 @@ pub struct Unparser<'a> {
     /// statement that will drain the queue", which is what tells a bare
     /// `expr_to_sql` that nobody will.
     statements_in_flight: Arc<std::sync::atomic::AtomicUsize>,
-    /// The relations a correlated reference anywhere in the statement being
-    /// rendered names, or `None` when one names no relation at all.
-    ///
-    /// A derived table the unparser has to name takes the name of the one
-    /// relation it hides, so the enclosing scope's references keep binding. That
-    /// name would also capture a correlated reference to a relation of an
-    /// enclosing query spelled the same way, so the name is taken only when no
-    /// correlated reference in the statement could be spelled with it. Set by the
-    /// top-level render and shared with every render nested in it.
-    outer_referenced_relations:
-        Arc<std::sync::OnceLock<Option<std::collections::HashSet<String>>>>,
+    /// The relation names the statement being rendered uses, which decide when a
+    /// derived table the unparser has to name may take the name of the relation it
+    /// hides. Set by the top-level render and shared with every render nested in
+    /// it; see [`StatementNames`].
+    statement_names: Arc<std::sync::OnceLock<StatementNames>>,
+}
+
+/// The relation names a statement uses, in the form the dialect's engine keeps
+/// them ([`Unparser::relation_name_key`]).
+///
+/// A derived table the unparser has to name may take the name of the one relation
+/// it hides only when that name binds nothing else: no other relation in the
+/// statement may carry it (it could share the `FROM`, or be the relation an
+/// enclosing scope means), and no correlated reference may be spelled with it
+/// (the derived table would capture it).
+#[derive(Debug, Default)]
+pub(crate) struct StatementNames {
+    /// The relations correlated references name, or `None` when one names no
+    /// relation, so which name it binds to is unknown.
+    pub(crate) outer_referenced: Option<std::collections::HashSet<String>>,
+    /// How many relations of each name the statement introduces: scans and
+    /// subquery aliases, through every subquery.
+    pub(crate) relations: std::collections::HashMap<String, usize>,
 }
 
 impl<'a> Unparser<'a> {
@@ -118,7 +130,7 @@ impl<'a> Unparser<'a> {
             pending_recursive_ctes: Arc::new(std::sync::Mutex::new(Vec::new())),
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            outer_referenced_relations: Arc::new(std::sync::OnceLock::new()),
+            statement_names: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -139,7 +151,7 @@ impl<'a> Unparser<'a> {
             pending_recursive_ctes: Arc::new(std::sync::Mutex::new(Vec::new())),
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            outer_referenced_relations: Arc::new(std::sync::OnceLock::new()),
+            statement_names: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -161,7 +173,7 @@ impl<'a> Unparser<'a> {
             pending_recursive_ctes: Arc::clone(&self.pending_recursive_ctes),
             derived_depth: Arc::clone(&self.derived_depth),
             statements_in_flight: Arc::clone(&self.statements_in_flight),
-            outer_referenced_relations: Arc::clone(&self.outer_referenced_relations),
+            statement_names: Arc::clone(&self.statement_names),
         }
     }
 
@@ -300,7 +312,7 @@ impl Default for Unparser<'_> {
             pending_recursive_ctes: Arc::new(std::sync::Mutex::new(Vec::new())),
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            outer_referenced_relations: Arc::new(std::sync::OnceLock::new()),
+            statement_names: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }

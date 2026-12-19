@@ -22775,3 +22775,81 @@ fn projection_over_sort_over_aggregate_names_the_aggregate_output() -> Result<()
     );
     Ok(())
 }
+
+/// A derived table over `t` joined with another scan of `t` cannot take the name
+/// `t`: the `FROM` would name two relations `t`, which PostgreSQL rejects.
+#[test]
+fn derived_table_beside_a_relation_of_the_same_name_keeps_an_invented_name() -> Result<()>
+{
+    use datafusion_expr::JoinType::Inner;
+    let schema = int32_schema(&["a", "c"]);
+    let computed = table_scan(Some("t"), &schema, Some(vec![0]))?
+        .project(vec![col("t.a"), (col("t.a") + lit(1)).alias("k")])?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(computed)
+        .join_on(
+            table_scan(Some("t"), &schema, Some(vec![1]))?.build()?,
+            Inner,
+            vec![col("k").eq(col("t.c"))],
+        )?
+        .project(vec![col("t.c")])?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT "t"."c" FROM (SELECT "t"."a", ("t"."a" + 1) AS "k" FROM "t") AS "derived_projection" INNER JOIN "t" ON ("k" = "t"."c")"#
+    );
+    Ok(())
+}
+
+/// PostgreSQL keeps only the first 63 bytes of an identifier, so a derived table
+/// named after a long relation name captures a correlated reference to another
+/// relation whose name shares those bytes.
+#[test]
+fn derived_table_named_like_a_correlated_relation_after_truncation_keeps_an_invented_name()
+-> Result<()> {
+    let prefix = "a".repeat(63);
+    let (inner, outer) = (format!("{prefix}i"), format!("{prefix}o"));
+    let schema = int32_schema(&["a"]);
+    let correlated = table_scan(Some("t"), &schema, None)?
+        .alias(inner.as_str())?
+        .project(vec![col(format!("{inner}.a")), random().alias("r")])?
+        .filter(
+            col(format!("{inner}.a"))
+                .not_eq(out_ref_col(DataType::Int32, format!("{outer}.a").as_str()))
+                .and(col("r").gt_eq(lit(0.0))),
+        )?
+        .build()?;
+    let plan = table_scan(Some("u"), &schema, None)?
+        .alias(outer.as_str())?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    assert_snapshot!(
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+        @r#"SELECT * FROM "u" AS "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaao" WHERE EXISTS (SELECT "a", "r" FROM (SELECT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaai"."a", random() AS "r" FROM "t" AS "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaai") AS "derived_projection" WHERE (("a" <> "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaao"."a") AND ("r" >= 0.0)))"#
+    );
+    Ok(())
+}
+
+/// An aggregate join input inside a subquery correlated on a relation that
+/// carries the name the unparser would invent for it is not given that name.
+#[test]
+fn invented_derived_table_name_never_captures_a_correlated_reference() -> Result<()> {
+    let count_t = table_scan(Some("t"), &int32_schema(&["x"]), None)?
+        .aggregate(Vec::<Expr>::new(), vec![count(lit(1)).alias("a")])?
+        .build()?;
+    let correlated = LogicalPlanBuilder::from(count_t)
+        .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+        .filter(out_ref_col(DataType::Int32, "derived_aggregate.a").eq(lit(7)))?
+        .project(vec![col("u.id")])?
+        .build()?;
+    let plan = table_scan(Some("v"), &int32_schema(&["a"]), None)?
+        .alias("derived_aggregate")?
+        .filter(exists(Arc::new(correlated)))?
+        .build()?;
+    let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
+    assert_snapshot!(
+        unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
+        @r#"SELECT * FROM "v" AS "derived_aggregate" WHERE EXISTS (SELECT "u"."id" FROM (SELECT COUNT(1) AS "a" FROM "t") AS "derived_aggregate_1" CROSS JOIN "u" WHERE ("derived_aggregate"."a" = 7))"#
+    );
+    Ok(())
+}

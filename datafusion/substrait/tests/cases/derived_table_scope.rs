@@ -235,7 +235,7 @@ async fn self_join() -> Result<()> {
     assert_snapshot!(
         consumed_sql("SELECT t.id FROM (SELECT DISTINCT g FROM t) s JOIN t ON t.g = s.g").await?,
         @r#"
-    consumed: SELECT "right"."id" FROM (SELECT "g" FROM (SELECT "t"."g" FROM "t") AS "t" GROUP BY "g") AS "left" INNER JOIN "t" AS "right" ON "left"."g" = "right"."g"
+    consumed: SELECT "right"."id" FROM (SELECT "g" FROM (SELECT "t"."g" FROM "t") AS "derived_projection" GROUP BY "g") AS "left" INNER JOIN "t" AS "right" ON "left"."g" = "right"."g"
     optimized: SELECT "right"."id" FROM "t" AS "right" WHERE EXISTS (SELECT 1 FROM (SELECT "t"."g" FROM "t" GROUP BY "t"."g") AS "left" WHERE ("left"."g" = "right"."g"))
     "#
     );
