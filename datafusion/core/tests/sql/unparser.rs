@@ -408,10 +408,11 @@ async fn optimized_duckdb_unparse_qualifies_nested_passthrough_column() -> Resul
     let unparser = Unparser::new(&dialect);
     let sql = unparser.plan_to_sql(&plan)?.to_string();
 
-    // The intermediate derived table has no `o` in scope, so the pass-through
-    // `order_id` must be unqualified there, not rebased to the subquery alias
-    // `o` (which is only the base-table alias one level deeper). The bug emitted
-    // `"o"."order_id"` inside that derived table; the fix emits a bare column.
+    // The pass-through `order_id` of the intermediate derived table is a bare
+    // column read from the derived table below it, not rebased to the base-table
+    // alias `o` one level deeper. The bug emitted `"o"."order_id"` there; the
+    // fix emits a bare column. The derived table below is itself named `o`,
+    // after the one relation its outputs come from.
     let expected = concat!(
         r#"SELECT "o"."order_id", "o"."discount_pct_2" "#,
         r#"FROM "warehouse"."main"."order_items" AS "oi" "#,
@@ -420,7 +421,7 @@ async fn optimized_duckdb_unparse_qualifies_nested_passthrough_column() -> Resul
         r#"THEN "__common_expr_1" ELSE 0.00 END AS "discount_pct_2" "#,
         r#"FROM (SELECT CAST("o"."discount_pct" AS DECIMAL(22,2)) "#,
         r#"AS "__common_expr_1", "o"."order_id" "#,
-        r#"FROM "warehouse"."main"."orders" AS "o")) AS "o" "#,
+        r#"FROM "warehouse"."main"."orders" AS "o") AS "o") AS "o" "#,
         r#"ON "oi"."order_id" = "o"."order_id""#,
     );
     assert_eq!(sql, expected);

@@ -35,7 +35,10 @@ use datafusion::common::Result;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::unparser::Unparser;
-use datafusion::sql::unparser::dialect::PostgreSqlDialect;
+use datafusion::sql::unparser::dialect::{
+    BigQueryDialect, CustomDialectBuilder, DefaultDialect, Dialect, DuckDBDialect,
+    PostgreSqlDialect, SqliteDialect,
+};
 use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use insta::assert_snapshot;
@@ -92,6 +95,11 @@ async fn sorted_rows(ctx: &SessionContext, sql: &str) -> Result<Vec<String>> {
 /// The PostgreSQL SQL for `sql` consumed from Substrait, as consumed and as
 /// optimized, after checking each returns the rows `sql` returns.
 async fn consumed_sql(sql: &str) -> Result<String> {
+    consumed_sql_for(&PostgreSqlDialect {}, sql).await
+}
+
+/// [`consumed_sql`] for `dialect`.
+async fn consumed_sql_for(dialect: &dyn Dialect, sql: &str) -> Result<String> {
     let ctx = context()?;
     let state = ctx.state();
     let expected = sorted_rows(&ctx, sql).await?;
@@ -107,7 +115,7 @@ async fn consumed_sql(sql: &str) -> Result<String> {
     )?;
     let optimized = state.optimize(&consumed)?;
 
-    let unparser = Unparser::new(&PostgreSqlDialect {});
+    let unparser = Unparser::new(dialect);
     let mut out = Vec::new();
     for (label, plan) in [("consumed", consumed), ("optimized", optimized)] {
         let unparsed = unparser.plan_to_sql(&plan)?.to_string();
@@ -257,6 +265,91 @@ async fn self_join() -> Result<()> {
         @r#"
     consumed: SELECT "t"."id" FROM "t" WHERE "t"."g" IN (SELECT "t_1"."g" FROM "t" AS "t_1" GROUP BY "t_1"."g" ORDER BY "t_1"."g" ASC NULLS LAST LIMIT 1)
     optimized: SELECT "t"."id" FROM "t" WHERE EXISTS (SELECT 1 FROM (SELECT "t_1"."g" FROM "t" AS "t_1" GROUP BY "t_1"."g" ORDER BY "t_1"."g" ASC NULLS LAST LIMIT 1) AS "__correlated_sq_1" WHERE ("t"."g" = "__correlated_sq_1"."g"))
+    "#
+    );
+    Ok(())
+}
+
+/// Every query above, through Substrait, on dialects whose engines accept a
+/// derived table without a name. The unparser names the derived tables it
+/// invents on these too: the references above them still name the relation
+/// inside, in the `SELECT` list, a join's `ON` and the `EXISTS` a semi join
+/// becomes, and an unnamed derived table leaves them naming a relation it hides.
+#[tokio::test]
+async fn every_dialect_names_its_derived_tables() -> Result<()> {
+    let queries = [
+        "SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g",
+        "SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC",
+        "SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g",
+        "SELECT u.id FROM (SELECT DISTINCT g FROM t) s JOIN u ON u.g = s.g",
+        "SELECT g FROM t INTERSECT SELECT g FROM u",
+        "SELECT g FROM t WHERE v > 15 INTERSECT SELECT g FROM u",
+        "SELECT g FROM t EXCEPT SELECT g FROM u",
+        "SELECT g FROM u EXCEPT SELECT g FROM t WHERE v > 15",
+        "SELECT o.id, u.g FROM (SELECT id, g FROM t ORDER BY id LIMIT 2) o JOIN u ON o.g = u.g",
+        "SELECT s.g, s.n FROM (SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 2) s JOIN u ON u.g = s.g",
+        "SELECT t.id FROM (SELECT DISTINCT g FROM t) s JOIN t ON t.g = s.g",
+        "SELECT t.id, s.n FROM (SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 2) s JOIN t ON t.g = s.g",
+        "SELECT t.id FROM t WHERE t.g IN (SELECT g FROM t GROUP BY g ORDER BY g LIMIT 1)",
+    ];
+    let dialects: [(&str, Box<dyn Dialect>); 5] = [
+        ("default", Box::new(DefaultDialect {})),
+        ("sqlite", Box::new(SqliteDialect {})),
+        ("duckdb", Box::new(DuckDBDialect::new())),
+        ("bigquery", Box::new(BigQueryDialect {})),
+        (
+            "custom",
+            Box::new(
+                CustomDialectBuilder::new()
+                    .with_identifier_quote_style('"')
+                    .build(),
+            ),
+        ),
+    ];
+    for (name, dialect) in &dialects {
+        assert!(
+            !dialect.requires_derived_table_alias(),
+            "{name}: the dialects here are the ones that do not require a name"
+        );
+        for sql in queries {
+            if let Err(error) = consumed_sql_for(dialect.as_ref(), sql).await {
+                panic!("{name}: {sql}: {error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The DuckDB SQL for the shapes a sidecar sent over a federated DuckDB
+/// upstream failed on (`Referenced table "t" not found`). Each snapshot was run
+/// in DuckDB over the rows of [`context`].
+#[tokio::test]
+async fn duckdb_names_its_derived_tables() -> Result<()> {
+    let duckdb = DuckDBDialect::new();
+    assert_snapshot!(
+        consumed_sql_for(
+            &duckdb,
+            "SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g"
+        )
+        .await?,
+        @r#"
+    consumed: SELECT "u"."id", "sum(t.v)" AS "total" FROM (SELECT "t"."g", sum(CAST("t"."v" AS BIGINT)) AS "sum(t.v)" FROM "t" GROUP BY "t"."g") AS "t" INNER JOIN "u" ON "t"."g" = "u"."g"
+    optimized: SELECT "u"."id", "sum(t.v)" AS "total" FROM (SELECT "t"."g", sum(CAST("t"."v" AS BIGINT)) AS "sum(t.v)" FROM "t" GROUP BY "t"."g") AS "t" INNER JOIN "u" ON "t"."g" = "u"."g"
+    "#
+    );
+    assert_snapshot!(
+        consumed_sql_for(&duckdb, "SELECT g FROM t INTERSECT SELECT g FROM u").await?,
+        @r#"
+    consumed: SELECT "g" FROM (SELECT "t"."g" FROM "t") AS "t" WHERE EXISTS (SELECT 1 FROM "u" WHERE ("t"."g" IS NOT DISTINCT FROM "u"."g")) GROUP BY "g"
+    optimized: SELECT "t"."g" FROM "t" WHERE EXISTS (SELECT 1 FROM "u" WHERE ("t"."g" IS NOT DISTINCT FROM "u"."g")) GROUP BY "t"."g"
+    "#
+    );
+    assert_snapshot!(
+        consumed_sql_for(&duckdb, "SELECT g FROM u EXCEPT SELECT g FROM t WHERE v > 15")
+            .await?,
+        @r#"
+    consumed: SELECT "g" FROM (SELECT "u"."g" FROM "u") AS "u" WHERE NOT EXISTS (SELECT 1 FROM "t" WHERE (CAST("t"."v" AS BIGINT) > 15) AND ("u"."g" IS NOT DISTINCT FROM "t"."g")) GROUP BY "g"
+    optimized: SELECT "u"."g" FROM "u" WHERE NOT EXISTS (SELECT 1 FROM "t" WHERE ("t"."v" > 15) AND ("u"."g" IS NOT DISTINCT FROM "t"."g")) GROUP BY "u"."g"
     "#
     );
     Ok(())

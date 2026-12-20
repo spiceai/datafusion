@@ -259,13 +259,36 @@ fn roundtrip_statement() -> Result<()> {
             .sql_statement_to_plan(roundtrip_statement.clone())
             .unwrap();
 
+        let original_names = relation_names(&plan)?;
         assert_eq!(
-            without_identity_aliases(plan)?,
-            without_identity_aliases(plan_roundtrip)?
+            without_identity_aliases(plan, &original_names)?,
+            without_identity_aliases(plan_roundtrip, &original_names)?
         );
     }
 
     Ok(())
+}
+
+/// The names of the relations `plan` introduces: scans and subquery aliases,
+/// through every subquery.
+fn relation_names(
+    plan: &LogicalPlan,
+) -> Result<std::collections::HashSet<TableReference>> {
+    use datafusion_common::tree_node::TreeNodeRecursion;
+    let mut names = std::collections::HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::TableScan(scan) => {
+                names.insert(scan.table_name.clone());
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                names.insert(alias.alias.clone());
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(names)
 }
 
 /// `plan` with each alias that repeats the name of the column it wraps removed.
@@ -274,11 +297,85 @@ fn roundtrip_statement() -> Result<()> {
 /// AS "COUNT(*)"`), since engines other than DataFusion name it otherwise
 /// (PostgreSQL: `count`). Planned again, the name becomes an alias that renames
 /// nothing, so it is dropped before the plans are compared.
-fn without_identity_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
-    use datafusion_common::tree_node::{Transformed, TreeNode};
+///
+/// A derived table the unparser named only so its SQL parses (`derived_*`) is
+/// dropped too, and the columns read through its name are given back the
+/// qualifier each has inside it. Only a name `original_names` lacks, that one
+/// subquery alias in `plan` carries, over an input with no column name twice,
+/// is mapped: every reference spelled with it then binds to that alias, in
+/// whatever scope it sits. Any other keeps its alias, which the comparison sees.
+fn without_identity_aliases(
+    plan: LogicalPlan,
+    original_names: &std::collections::HashSet<TableReference>,
+) -> Result<LogicalPlan> {
+    use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    use std::collections::HashMap;
+    // Columns the unparser's invented derived-table names qualify, mapped back
+    // to the qualifier each column has inside that derived table; `None` for a
+    // name that cannot be mapped.
+    let mut invented: HashMap<
+        TableReference,
+        Option<HashMap<String, Option<TableReference>>>,
+    > = HashMap::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::SubqueryAlias(subquery_alias) = node
+            && subquery_alias.alias.table().starts_with("derived_")
+            && !original_names.contains(&subquery_alias.alias)
+        {
+            let mut by_name = HashMap::new();
+            let mut unique = true;
+            for (qualifier, field) in subquery_alias.input.schema().iter() {
+                unique &= by_name
+                    .insert(field.name().clone(), qualifier.cloned())
+                    .is_none();
+            }
+            invented
+                .entry(subquery_alias.alias.clone())
+                .and_modify(|mapping| *mapping = None)
+                .or_insert_with(|| unique.then_some(by_name));
+        }
+        // A scan of the name makes a reference spelled with it ambiguous.
+        if let LogicalPlan::TableScan(scan) = node {
+            invented.insert(scan.table_name.clone(), None);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let invented: HashMap<_, _> = invented
+        .into_iter()
+        .filter_map(|(alias, mapping)| Some((alias, mapping?)))
+        .collect();
     plan.transform_up_with_subqueries(|node| {
-        node.map_expressions(|expr| {
+        // A derived table named after the one relation its outputs come from,
+        // which the unparser writes where the plan has no subquery alias:
+        // every column keeps the qualifier it had.
+        if let LogicalPlan::SubqueryAlias(subquery_alias) = &node
+            && subquery_alias
+                .input
+                .schema()
+                .iter()
+                .all(|(qualifier, _)| qualifier == Some(&subquery_alias.alias))
+        {
+            return Ok(Transformed::yes(subquery_alias.input.as_ref().clone()));
+        }
+        if let LogicalPlan::SubqueryAlias(subquery_alias) = &node
+            && invented.contains_key(&subquery_alias.alias)
+        {
+            return Ok(Transformed::yes(subquery_alias.input.as_ref().clone()));
+        }
+        let rewritten = node.map_expressions(|expr| {
             expr.transform_up(|expr| match expr {
+                Expr::Column(column)
+                    if let Some(qualifier) = column
+                        .relation
+                        .as_ref()
+                        .and_then(|relation| invented.get(relation))
+                        .and_then(|names| names.get(&column.name)) =>
+                {
+                    Ok(Transformed::yes(Expr::Column(Column::new(
+                        qualifier.clone(),
+                        column.name,
+                    ))))
+                }
                 Expr::Alias(alias)
                     if alias.relation.is_none()
                         && matches!(
@@ -291,7 +388,12 @@ fn without_identity_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
                 }
                 expr => Ok(Transformed::no(expr)),
             })
-        })
+        })?;
+        if rewritten.transformed {
+            rewritten.map_data(|node| node.recompute_schema())
+        } else {
+            Ok(rewritten)
+        }
     })
     .map(|transformed| transformed.data)
 }
@@ -2062,7 +2164,7 @@ fn test_table_scan_pushdown() -> Result<()> {
         query_from_table_scan_with_two_projections,
         // `t1` is enclosed by the un-aliased derived table, so the outer references are
         // left unqualified.
-        @"SELECT id, age FROM (SELECT t1.id, t1.age FROM t1)"
+        @"SELECT id, age FROM (SELECT t1.id, t1.age FROM t1) AS t1"
     );
 
     let table_scan_with_filter = table_scan_with_filters(
@@ -3120,7 +3222,7 @@ fn test_unnest_under_an_empty_projection_unions_with_another_empty_projection()
     let union = LogicalPlanBuilder::from(emptied).union(table)?.build()?;
     assert_snapshot!(
         plan_to_sql(&union)?,
-        @"SELECT 1 FROM (SELECT UNNEST([1, 2]), UNNEST([3, 4])) AS __unnest_rows UNION ALL SELECT 1 FROM (SELECT j1.j1_id FROM j1)"
+        @"SELECT 1 FROM (SELECT UNNEST([1, 2]), UNNEST([3, 4])) AS __unnest_rows UNION ALL SELECT 1 FROM (SELECT j1.j1_id FROM j1) AS j1"
     );
     Ok(())
 }
@@ -6829,7 +6931,7 @@ fn test_unparse_derived_projection_names_its_window_column() -> Result<()> {
         .build()?;
 
     let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
-    insta::assert_snapshot!(sql, @r#"SELECT j1_id, ("row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" + sum(j1.j1_id) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS x FROM (SELECT j1.j1_id, row_number() OVER (ORDER BY j1.j1_id ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM j1)"#);
+    insta::assert_snapshot!(sql, @r#"SELECT j1.j1_id, ("row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" + sum(j1.j1_id) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS x FROM (SELECT j1.j1_id, row_number() OVER (ORDER BY j1.j1_id ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "row_number() ORDER BY [j1.j1_id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" FROM j1) AS j1"#);
     Ok(())
 }
 
@@ -7086,7 +7188,7 @@ fn test_unparse_zero_offset_limit_under_limit() -> Result<()> {
         .build()?;
 
     let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
-    insta::assert_snapshot!(sql, @"SELECT j1_id FROM (SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST) LIMIT 3 OFFSET 2");
+    insta::assert_snapshot!(sql, @"SELECT j1.j1_id FROM (SELECT j1.j1_id FROM j1 ORDER BY j1.j1_id ASC NULLS LAST) AS j1 LIMIT 3 OFFSET 2");
     Ok(())
 }
 
@@ -7486,7 +7588,7 @@ fn snowflake_flatten_unnest_from_subselect() -> Result<(), DataFusionError> {
         sql: "SELECT UNNEST(array_col) FROM (SELECT array_col FROM unnest_table WHERE array_col IS NOT NULL LIMIT 3)",
         parser_dialect: GenericDialect {},
         unparser_dialect: snowflake,
-        expected: @r#"SELECT "_unnest_1"."VALUE" FROM (SELECT "unnest_table"."array_col" FROM "unnest_table" WHERE "unnest_table"."array_col" IS NOT NULL LIMIT 3) CROSS JOIN LATERAL FLATTEN(INPUT => "unnest_table"."array_col") AS "_unnest_1""#,
+        expected: @r#"SELECT "_unnest_1"."VALUE" FROM (SELECT "unnest_table"."array_col" FROM "unnest_table" WHERE "unnest_table"."array_col" IS NOT NULL LIMIT 3) AS "unnest_table" CROSS JOIN LATERAL FLATTEN(INPUT => "unnest_table"."array_col") AS "_unnest_1""#,
     );
     Ok(())
 }
@@ -10092,7 +10194,7 @@ fn test_filter_on_aliased_volatile_projection_output_is_scoped() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (r > 0.5)"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (r > 0.5)"
     );
     Ok(())
 }
@@ -10109,7 +10211,7 @@ fn test_filter_on_volatile_projection_output_over_a_limit_is_scoped() -> Result<
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT a, r FROM (SELECT derived_limit.a, random() AS r FROM t AS derived_limit LIMIT 5) WHERE (r > 0.5)"
+        @"SELECT a, r FROM (SELECT derived_limit.a, random() AS r FROM t AS derived_limit LIMIT 5) AS t WHERE (r > 0.5)"
     );
     Ok(())
 }
@@ -10132,7 +10234,7 @@ fn test_filter_on_volatile_output_reads_its_other_references_from_the_scope() ->
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (((a > 1) AND (r > 0.5)) AND (r < o.x))"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (((a > 1) AND (r > 0.5)) AND (r < o.x))"
     );
     Ok(())
 }
@@ -10227,7 +10329,7 @@ fn test_stacked_filters_on_a_volatile_projection_output_are_scoped_together() ->
     )?;
     assert_snapshot!(
         plan_to_sql(&volatile_on_top)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE ((r > 0.5) AND (a > 1))"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE ((r > 0.5) AND (a > 1))"
     );
 
     let volatile_below = stacked_filters_over_volatile_projection(
@@ -10236,7 +10338,7 @@ fn test_stacked_filters_on_a_volatile_projection_output_are_scoped_together() ->
     )?;
     assert_snapshot!(
         plan_to_sql(&volatile_below)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE ((a > 1) AND (r > 0.5))"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE ((a > 1) AND (r > 0.5))"
     );
     Ok(())
 }
@@ -10397,7 +10499,7 @@ fn test_filter_on_a_scalar_subquery_output_is_scoped() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, (SELECT random() FROM u) AS r FROM t) WHERE (r > 0.5)"#
+        @"SELECT a, r FROM (SELECT t.a, (SELECT random() FROM u) AS r FROM t) AS t WHERE (r > 0.5)"
     );
     Ok(())
 }
@@ -10441,7 +10543,7 @@ fn test_clauses_above_a_scoped_filter_read_the_derived_outputs() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE ((a > 1) AND (r > 0.5)) ORDER BY (a + 1) ASC NULLS LAST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE ((a > 1) AND (r > 0.5)) ORDER BY (a + 1) ASC NULLS LAST"
     );
     Ok(())
 }
@@ -10718,7 +10820,7 @@ fn test_derived_output_under_subquery_alias_is_named() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "t.a + t.b" FROM (SELECT (s.a + s.b) AS "t.a + t.b" FROM (SELECT s.a, s.b FROM t AS s) AS s LIMIT 5)"#
+        @r#"SELECT s."t.a + t.b" FROM (SELECT (s.a + s.b) AS "t.a + t.b" FROM (SELECT s.a, s.b FROM t AS s) AS s LIMIT 5) AS s"#
     );
     Ok(())
 }
@@ -10746,7 +10848,7 @@ fn test_derived_output_under_distinct_on_with_sort_is_named() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "t.a + t.b" FROM (SELECT DISTINCT ON (t.a) "t.a + t.b", a FROM (SELECT (t.a + t.b) AS "t.a + t.b", t.a FROM t) ORDER BY a ASC NULLS LAST LIMIT 5)"#
+        @r#"SELECT "t.a + t.b" FROM (SELECT DISTINCT ON (t.a) "t.a + t.b", t.a FROM (SELECT (t.a + t.b) AS "t.a + t.b", t.a FROM t) AS t ORDER BY t.a ASC NULLS LAST LIMIT 5) AS t"#
     );
     Ok(())
 }
@@ -10949,7 +11051,7 @@ fn test_named_derived_projection_outputs_are_unchanged() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT s, b FROM (SELECT (t.a + t.b) AS s, t.b FROM t) WHERE (s > 1)"#
+        @"SELECT s, t.b FROM (SELECT (t.a + t.b) AS s, t.b FROM t) AS t WHERE (s > 1)"
     );
     Ok(())
 }
@@ -16487,7 +16589,7 @@ fn test_filter_below_an_unfetched_sort_on_a_volatile_output_is_scoped() -> Resul
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (r > 0.5) ORDER BY a ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (r > 0.5) ORDER BY a ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -16503,7 +16605,7 @@ fn test_filter_below_a_sort_keyed_on_the_volatile_output_is_scoped() -> Result<(
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (r > 0.5) ORDER BY r ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (r > 0.5) ORDER BY r ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -16520,7 +16622,7 @@ fn test_stacked_filters_below_an_unfetched_sort_are_lowered_together() -> Result
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE ((r > 0.5) AND (a > 1)) ORDER BY a ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE ((r > 0.5) AND (a > 1)) ORDER BY a ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -16573,7 +16675,7 @@ fn test_filter_below_an_unfetched_sort_under_a_taken_list_is_scoped_and_gated()
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a FROM (SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (r > 0.5) ORDER BY a ASC NULLS FIRST)"#
+        @"SELECT t.a FROM (SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (r > 0.5) ORDER BY a ASC NULLS FIRST) AS t"
     );
     Ok(())
 }
@@ -16596,7 +16698,7 @@ fn test_sort_key_reading_a_volatile_output_inside_an_expression_is_scoped() -> R
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -16628,7 +16730,7 @@ fn test_sort_key_reading_a_volatile_output_keeps_its_fetch_above_the_scope() -> 
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 3"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 3"
     );
     Ok(())
 }
@@ -16739,7 +16841,7 @@ fn test_sort_key_over_distinct_reading_a_volatile_output_is_scoped() -> Result<(
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     assert_eq!(
         Unparser::new(&UnparserPostgreSqlDialect {})
@@ -16763,7 +16865,7 @@ fn test_sort_key_over_distinct_reading_a_volatile_output_is_scoped() -> Result<(
         .build()?;
     assert_snapshot!(
         plan_to_sql(&fetched)?,
-        @r#"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 3"#
+        @"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 3"
     );
     Ok(())
 }
@@ -16797,7 +16899,7 @@ fn test_sort_key_over_distinct_reads_an_output_by_its_declared_name() -> Result<
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -16820,13 +16922,13 @@ fn test_sort_key_over_distinct_is_left_out_of_an_unbounded_exists_body() -> Resu
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT t.a FROM t WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT u.a, random() AS r FROM u))"
+        @"SELECT t.a FROM t WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT u.a, random() AS r FROM u) AS u)"
     );
     assert_eq!(
         Unparser::new(&SqliteDialect {})
             .plan_to_sql(&plan)?
             .to_string(),
-        "SELECT `t`.`a` FROM `t` WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT `u`.`a`, random() AS `r` FROM `u`))"
+        "SELECT `t`.`a` FROM `t` WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT `u`.`a`, random() AS `r` FROM `u`) AS `u`)"
     );
     Ok(())
 }
@@ -16853,17 +16955,17 @@ fn test_computed_sort_key_over_distinct_is_scoped() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&aliased)?,
-        @r#"SELECT a, b FROM (SELECT DISTINCT t.a, (t.a + 1) AS b FROM t) ORDER BY (b + 1) ASC NULLS FIRST"#
+        @"SELECT a, b FROM (SELECT DISTINCT t.a, (t.a + 1) AS b FROM t) AS t ORDER BY (b + 1) ASC NULLS FIRST"
     );
     assert_snapshot!(
         plan_to_sql(&direct)?,
-        @r#"SELECT a FROM (SELECT DISTINCT t.a FROM t) ORDER BY (a + 1) DESC NULLS LAST LIMIT 3"#
+        @"SELECT a FROM (SELECT DISTINCT t.a FROM t) AS t ORDER BY (a + 1) DESC NULLS LAST LIMIT 3"
     );
     assert_eq!(
         Unparser::new(&SqliteDialect {})
             .plan_to_sql(&aliased)?
             .to_string(),
-        r#"SELECT `a`, `b` FROM (SELECT DISTINCT `t`.`a`, (`t`.`a` + 1) AS `b` FROM `t`) ORDER BY (`b` + 1) ASC NULLS FIRST"#
+        r#"SELECT `a`, `b` FROM (SELECT DISTINCT `t`.`a`, (`t`.`a` + 1) AS `b` FROM `t`) AS `t` ORDER BY (`b` + 1) ASC NULLS FIRST"#
     );
     Ok(())
 }
@@ -16888,7 +16990,7 @@ fn test_computed_sort_key_over_distinct_under_a_filter_is_scoped() -> Result<()>
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, b FROM (SELECT DISTINCT t.a, (t.a + 1) AS b FROM t) WHERE (b > 0) ORDER BY (b + 1) ASC NULLS FIRST"#
+        @"SELECT a, b FROM (SELECT DISTINCT t.a, (t.a + 1) AS b FROM t) AS t WHERE (b > 0) ORDER BY (b + 1) ASC NULLS FIRST"
     );
     assert_eq!(
         Unparser::new(&UnparserPostgreSqlDialect {})
@@ -16900,7 +17002,7 @@ fn test_computed_sort_key_over_distinct_under_a_filter_is_scoped() -> Result<()>
     // the filter and the key read that value.
     assert_snapshot!(
         plan_to_sql(&volatile)?,
-        @r#"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) WHERE (r > 0.5) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) AS t WHERE (r > 0.5) ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -16920,7 +17022,7 @@ fn test_filter_over_a_scoped_distinct_reads_its_outputs_unqualified() -> Result<
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, b FROM (SELECT DISTINCT t.a, (t.a + 1) AS b FROM t) WHERE ((b > 0) AND (a > 0)) ORDER BY (b + 1) ASC NULLS FIRST"#
+        @"SELECT a, b FROM (SELECT DISTINCT t.a, (t.a + 1) AS b FROM t) AS t WHERE ((b > 0) AND (a > 0)) ORDER BY (b + 1) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -16993,7 +17095,7 @@ fn test_sort_key_reading_a_volatile_output_is_unqualified_with_its_neighbours()
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) ORDER BY (a + r) DESC NULLS LAST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t ORDER BY (a + r) DESC NULLS LAST"
     );
     Ok(())
 }
@@ -17069,7 +17171,7 @@ fn test_filter_on_bare_columns_above_a_sort_keyed_on_the_volatile_output_reads_t
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (a > 1) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (a > 1) ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17088,7 +17190,7 @@ fn test_sort_key_reading_a_volatile_output_the_list_above_keeps_is_scoped() -> R
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17126,7 +17228,7 @@ fn test_sort_key_reading_a_volatile_output_under_a_reordering_list_keeps_that_or
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT r, a FROM (SELECT random() AS r, t.a FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT r, a FROM (SELECT random() AS r, t.a FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17183,7 +17285,7 @@ fn test_sort_key_reading_a_volatile_output_and_a_dropped_column_carries_the_colu
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT r FROM (SELECT random() AS r, t.a FROM t) ORDER BY (r + a) ASC NULLS FIRST"#
+        @"SELECT r FROM (SELECT random() AS r, t.a FROM t) AS t ORDER BY (r + a) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17202,7 +17304,7 @@ fn test_sort_keys_reading_a_volatile_output_and_a_dropped_column_apart_carry_the
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT r FROM (SELECT random() AS r, t.a FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST, a ASC NULLS FIRST"#
+        @"SELECT r FROM (SELECT random() AS r, t.a FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST, a ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17220,7 +17322,7 @@ fn test_sort_key_reading_a_volatile_output_and_a_dropped_expression_carries_its_
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT r FROM (SELECT random() AS r, t.a FROM t) ORDER BY (r + (a + 1)) ASC NULLS FIRST"#
+        @"SELECT r FROM (SELECT random() AS r, t.a FROM t) AS t ORDER BY (r + (a + 1)) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17240,7 +17342,7 @@ fn test_sort_key_reading_a_dropped_column_from_another_relation_carries_it_quali
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t1.a, random() AS r, t2.b FROM t1 CROSS JOIN t2) ORDER BY (r + b) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t1.a, random() AS r, t2.b FROM t1 CROSS JOIN t2) AS derived_projection ORDER BY (r + b) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17417,7 +17519,7 @@ fn test_sort_key_reading_a_volatile_output_in_an_explicit_exists_subquery() -> R
         assert_eq!(
             plan_to_sql(&bounded)?.to_string(),
             format!(
-                "SELECT * FROM t WHERE {exists} (SELECT a, r FROM (SELECT u.a, random() AS r FROM u WHERE (u.a = t.a)) ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 1)"
+                "SELECT * FROM t WHERE {exists} (SELECT a, r FROM (SELECT u.a, random() AS r FROM u WHERE (u.a = t.a)) AS u ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 1)"
             )
         );
         assert_eq!(
@@ -17514,7 +17616,7 @@ fn test_volatile_sort_scope_is_allowed_for_projection_and_refused_for_exists_bui
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 1"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 1"
     );
 
     let build = volatile_projection("u")?
@@ -17647,7 +17749,7 @@ fn test_struct_field_filter_above_a_sort_keyed_on_the_volatile_output_reads_the_
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, payload, r FROM (SELECT t.a, t.payload, random() AS r FROM t) WHERE (payload.x > 1) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, payload, r FROM (SELECT t.a, t.payload, random() AS r FROM t) AS t WHERE (payload.x > 1) ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -17809,7 +17911,7 @@ fn test_sort_fold_under_a_renaming_list_keeps_the_name_the_key_reads() -> Result
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT u.a, random() AS r FROM u) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT u.a, random() AS r FROM u) AS u ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     let err = Unparser::new(&SqliteDialect {})
         .plan_to_sql(&plan)
@@ -18283,7 +18385,10 @@ fn test_scope_refuses_an_outer_reference_its_alias_would_capture() -> Result<()>
     // `derived_projection` on a dialect that names every derived table, and the
     // outer reference `derived_projection.r`, to the enclosing query's relation of
     // that name, would bind to it: `r * r`. That scope is refused, for a sort key
-    // and for a filter, while a dialect that leaves the table unnamed keeps it.
+    // and for a filter, while a dialect that leaves the table unnamed keeps it:
+    // the default dialect names a derived table only when a relation's name
+    // qualifies its outputs, so it keeps the first two, and refuses the third,
+    // whose outputs `t` qualifies.
     let outer_r = || out_ref_col(DataType::Float64, "derived_projection.r");
     let pick = |inner: LogicalPlan| -> Result<LogicalPlan> {
         table_scan(
@@ -18363,9 +18468,13 @@ fn test_scope_refuses_an_outer_reference_its_alias_would_capture() -> Result<()>
             .to_string(),
         "This feature is not implemented: Unparsing a filter on a projection output that cannot be repeated is not supported when the outer reference derived_projection.r carries a name the unparser gives a derived table"
     );
-    assert_snapshot!(
-        plan_to_sql(&reordered)?,
-        @r#"SELECT derived_projection.r, (SELECT r FROM (SELECT r, a FROM (SELECT random() AS r, t.a FROM t) WHERE (r > 0.5) ORDER BY (a * derived_projection.r) DESC NULLS LAST) LIMIT 1) AS pick FROM derived_projection"#
+    assert_eq!(
+        plan_to_sql(&reordered)
+            .expect_err(
+                "the re-pointed ORDER BY must be refused on the default dialect too"
+            )
+            .to_string(),
+        "This feature is not implemented: Unparsing a filter on a projection output that cannot be repeated is not supported when the outer reference derived_projection.r carries a name the unparser gives a derived table"
     );
     Ok(())
 }
@@ -18451,7 +18560,7 @@ fn test_sort_key_reading_an_output_holding_a_set_comparison_is_scoped() -> Resul
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, 0.5 < ANY(SELECT random() AS d FROM v) AS r FROM t) ORDER BY NOT (r) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, 0.5 < ANY(SELECT random() AS d FROM v) AS r FROM t) AS t ORDER BY NOT (r) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -18461,42 +18570,59 @@ fn test_repointed_outer_reference_is_not_read_as_a_field_path_the_types_lack()
 -> Result<()> {
     // With fully qualified columns the ORDER BY above a filter scope reads `t.s.a`:
     // column `a` of the enclosing query's relation `t.s`. The scope encloses a `t`
-    // with a struct column `s`, which has no field `a`, so the reference is not a
-    // field path through it and keeps its qualifier.
-    let struct_type =
-        DataType::Struct(vec![Field::new("q", DataType::Int32, false)].into());
-    let inner_t = Schema::new(vec![
-        Field::new("k", DataType::Int32, false),
-        Field::new("s", struct_type, false),
-    ]);
+    // with a struct column `s`. Named `t`, the derived tables would let an engine
+    // read `t.s.a` as field `a` of their column `s`: an error where the struct has
+    // no field `a`, and the wrong value where it has one. The reference keeps its
+    // qualifier and the derived tables take names the statement does not use.
     let ts = || TableReference::partial("t", "s");
     let outer_a = || out_ref_col(DataType::Int32, Column::new(Some(ts()), "a"));
-    let inner = table_scan(Some("t"), &inner_t, None)?
-        .project(vec![random().alias("r"), col("t.k"), col("t.s")])?
-        .filter(col("r").gt(lit(0.5)))?
-        .sort(vec![(col("k") * outer_a()).sort(false, false)])?
-        .project(vec![col("r")])?
-        .limit(0, Some(1))?
-        .build()?;
-    let plan = table_scan(Some(ts()), &int32_schema(&["a"]), None)?
-        .project(vec![
-            Expr::Column(Column::new(Some(ts()), "a")),
-            Expr::ScalarSubquery(datafusion_expr::Subquery {
-                subquery: Arc::new(inner),
-                outer_ref_columns: vec![outer_a()],
-                spans: datafusion_common::Spans::new(),
-            })
-            .alias("pick"),
-        ])?
-        .build()?;
-
     let dialect = CustomDialectBuilder::default()
         .with_full_qualified_col(true)
         .build();
-    assert_snapshot!(
-        Unparser::new(&dialect).plan_to_sql(&plan)?,
-        @r#"SELECT t.s.a, (SELECT r FROM (SELECT r, k, s FROM (SELECT random() AS r, t.k, t.s FROM t) WHERE (r > 0.5) ORDER BY (k * t.s.a) DESC NULLS LAST) LIMIT 1) AS pick FROM t.s"#
-    );
+    for field in ["q", "a"] {
+        let struct_type =
+            DataType::Struct(vec![Field::new(field, DataType::Int32, false)].into());
+        let inner_t = Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("s", struct_type, false),
+        ]);
+        let inner = table_scan(Some("t"), &inner_t, None)?
+            .project(vec![random().alias("r"), col("t.k"), col("t.s")])?
+            .filter(col("r").gt(lit(0.5)))?
+            .sort(vec![(col("k") * outer_a()).sort(false, false)])?
+            .project(vec![col("r")])?
+            .limit(0, Some(1))?
+            .build()?;
+        let plan = table_scan(Some(ts()), &int32_schema(&["a"]), None)?
+            .project(vec![
+                Expr::Column(Column::new(Some(ts()), "a")),
+                Expr::ScalarSubquery(datafusion_expr::Subquery {
+                    subquery: Arc::new(inner),
+                    outer_ref_columns: vec![outer_a()],
+                    spans: datafusion_common::Spans::new(),
+                })
+                .alias("pick"),
+            ])?
+            .build()?;
+        let sql = Unparser::new(&dialect).plan_to_sql(&plan)?.to_string();
+        if field == "q" {
+            assert_eq!(
+                sql,
+                "SELECT t.s.a, (SELECT r FROM (SELECT r, k, s FROM (SELECT random() AS r, t.k, t.s FROM t) AS derived_projection WHERE (r > 0.5) ORDER BY (k * t.s.a) DESC NULLS LAST) AS derived_sort LIMIT 1) AS pick FROM t.s",
+            );
+        } else {
+            // Where `s` has a field `a`, re-pointing the ORDER BY reads `t.s.a`
+            // as that field path, as `requalify_column_onto_derived_table`
+            // documents: the text reads either way. What this test holds is
+            // only that neither derived table takes the name `t`.
+            assert!(
+                sql.contains(") AS derived_projection WHERE")
+                    && sql.contains(") AS derived_sort LIMIT")
+                    && !sql.contains(") AS t "),
+                "struct field {field}: {sql}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -18641,7 +18767,7 @@ fn test_having_below_a_sort_keyed_on_the_volatile_output_stays_inside_the_scope(
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, s, r FROM (SELECT t.a, sum(t.b) AS s, random() AS r FROM t GROUP BY t.a HAVING (sum(t.b) > 0)) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, s, r FROM (SELECT t.a, sum(t.b) AS s, random() AS r FROM t GROUP BY t.a HAVING (sum(t.b) > 0)) AS t ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -18845,7 +18971,7 @@ fn test_filter_above_a_distinct_on_a_volatile_output_is_scoped() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) WHERE (r > 0.5)"#
+        @"SELECT a, r FROM (SELECT DISTINCT t.a, random() AS r FROM t) AS t WHERE (r > 0.5)"
     );
     Ok(())
 }
@@ -18878,7 +19004,7 @@ fn test_filter_above_a_distinct_under_a_taken_list_is_gated() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a FROM (SELECT DISTINCT t.a, random() AS r FROM t) WHERE (r > 0.5)"#
+        @"SELECT t.a FROM (SELECT DISTINCT t.a, random() AS r FROM t) AS t WHERE (r > 0.5)"
     );
     let err = Unparser::new(&SqliteDialect {})
         .plan_to_sql(&plan)
@@ -18969,7 +19095,7 @@ fn test_a_hoisted_sort_over_a_scope_keeps_its_key_on_the_output() -> Result<()> 
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (r > 0.5) ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 1"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (r > 0.5) ORDER BY (r + 1.0) ASC NULLS FIRST LIMIT 1"
     );
     Ok(())
 }
@@ -19015,7 +19141,7 @@ fn test_a_hoisted_sort_under_an_outer_projection_keeps_its_key_on_the_output()
         .project(vec![col("t.a")])?
         .build()?;
 
-    assert_snapshot!(plan_to_sql(&plan)?, @r#"SELECT a FROM (SELECT a, r FROM (SELECT t.a, random() AS r FROM t) WHERE (r > 0.5) ORDER BY (r + 1.0) ASC NULLS FIRST)"#);
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT t.a FROM (SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t WHERE (r > 0.5) ORDER BY (r + 1.0) ASC NULLS FIRST) AS t");
     Ok(())
 }
 
@@ -19036,7 +19162,7 @@ fn test_a_hoisted_sort_reads_its_aggregate_from_the_sort_down() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, (s0 + 1) AS s FROM (SELECT t.a, sum(t.b) AS s0 FROM t GROUP BY t.a) WHERE ((s0 + 1) > 0) ORDER BY ((s0 + 1) + 1) ASC NULLS FIRST"#
+        @"SELECT a, (s0 + 1) AS s FROM (SELECT t.a, sum(t.b) AS s0 FROM t GROUP BY t.a) AS t WHERE ((s0 + 1) > 0) ORDER BY ((s0 + 1) + 1) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -19059,7 +19185,7 @@ fn test_a_distinct_scope_repoints_a_clause_naming_its_alias() -> Result<()> {
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a FROM (SELECT DISTINCT sq.a FROM (SELECT sq.a FROM t AS sq) AS sq) WHERE (random() < 0.5) ORDER BY (a + 1) ASC NULLS FIRST"#
+        @"SELECT a FROM (SELECT DISTINCT sq.a FROM (SELECT sq.a FROM t AS sq) AS sq) AS sq WHERE (random() < 0.5) ORDER BY (a + 1) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -19090,7 +19216,7 @@ fn test_sort_key_reading_a_volatile_output_named_only_by_a_preserved_schema_is_s
 
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) ORDER BY (r + 1.0) ASC NULLS FIRST"#
+        @"SELECT a, r FROM (SELECT t.a, random() AS r FROM t) AS t ORDER BY (r + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -19250,7 +19376,7 @@ fn test_struct_field_filter_re_pointed_onto_a_scope_reads_the_emitted_column_nam
 
     assert_snapshot!(
         Unparser::new(&BigQueryDialect {}).plan_to_sql(&plan)?,
-        @r#"SELECT `a`, `payload_42`, `r` FROM (SELECT `t`.`a`, `t`.`payload_42`, random() AS `r` FROM `t`) WHERE (`payload_42`.`x` > 1) ORDER BY (`r` + 1.0) ASC NULLS FIRST"#
+        @"SELECT `a`, `payload_42`, `r` FROM (SELECT `t`.`a`, `t`.`payload_42`, random() AS `r` FROM `t`) AS `t` WHERE (`payload_42`.`x` > 1) ORDER BY (`r` + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -19379,7 +19505,7 @@ fn test_projection_over_projection_reads_unique_columns_by_name() -> Result<()> 
     let sql = plan_to_sql(&plan)?.to_string();
     assert_eq!(
         sql,
-        r#"SELECT "name" AS product_name, __common_expr_1 FROM (SELECT (p.price + 1) AS __common_expr_1, p."name" FROM products AS p LEFT OUTER JOIN categories AS c ON p.category_id = c.category_id)"#
+        r#"SELECT "name" AS product_name, __common_expr_1 FROM (SELECT (p.price + 1) AS __common_expr_1, p."name" FROM products AS p LEFT OUTER JOIN categories AS c ON p.category_id = c.category_id) AS p"#
     );
     Ok(())
 }
@@ -20532,7 +20658,7 @@ fn test_dangling_qualifier_is_stripped_when_a_column_shares_the_table_name() -> 
     .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT id FROM (SELECT t.t, t.id FROM t)"
+        @"SELECT id FROM (SELECT t.t, t.id FROM t) AS t"
     );
     Ok(())
 }
@@ -20607,7 +20733,7 @@ fn test_dangling_qualifier_is_stripped_under_a_column_alias() -> Result<()> {
     .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT id AS x FROM (SELECT t1.id, t1.age FROM t1)"
+        @"SELECT id AS x FROM (SELECT t1.id, t1.age FROM t1) AS t1"
     );
     Ok(())
 }
@@ -20835,7 +20961,7 @@ fn test_dangling_qualifier_leaves_a_field_path_in_place() -> Result<()> {
             .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT "metadata".product AS "t.metadata[product]" FROM (SELECT t."metadata" FROM t)"#
+        @r#"SELECT "metadata".product AS "t.metadata[product]" FROM (SELECT t."metadata" FROM t) AS t"#
     );
     Ok(())
 }
@@ -20961,7 +21087,7 @@ fn test_local_and_correlated_references_sharing_a_qualifier_are_told_apart()
         sql: "SELECT (SELECT t.j2_id FROM (SELECT t.j2_id FROM j2 AS t) WHERE t.j1_string = 'x') FROM j1 AS t",
         parser_dialect: GenericDialect {},
         unparser_dialect: UnparserDefaultDialect {},
-        expected: @"SELECT (SELECT j2_id FROM (SELECT t.j2_id FROM j2 AS t) WHERE (t.j1_string = 'x')) FROM j1 AS t",
+        expected: @"SELECT (SELECT j2_id FROM (SELECT t.j2_id FROM j2 AS t) AS derived_projection WHERE (t.j1_string = 'x')) FROM j1 AS t",
     );
     Ok(())
 }
@@ -21372,7 +21498,7 @@ fn test_filter_over_projection_over_limit_keeps_the_limit_scoped() -> Result<()>
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @r#"SELECT t.k AS "K" FROM (SELECT t.k, t.v FROM t ORDER BY t.v ASC NULLS LAST LIMIT 3) WHERE (t.k > 1)"#
+        @r#"SELECT t.k AS "K" FROM (SELECT t.k, t.v FROM t ORDER BY t.v ASC NULLS LAST LIMIT 3) AS t WHERE (t.k > 1)"#
     );
     Ok(())
 }
@@ -21444,7 +21570,7 @@ fn test_distinct_over_projection_over_limit_keeps_the_limit_scoped() -> Result<(
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT DISTINCT t.k AS s FROM (SELECT t.k FROM t ORDER BY t.k ASC NULLS LAST LIMIT 2)"
+        @"SELECT DISTINCT t.k AS s FROM (SELECT t.k FROM t ORDER BY t.k ASC NULLS LAST LIMIT 2) AS t"
     );
     Ok(())
 }
@@ -21896,7 +22022,7 @@ fn test_rename_capturing_a_correlated_sort_key_is_not_folded() -> Result<()> {
         .build()?;
     assert_snapshot!(
         plan_to_sql(&plan)?,
-        @"SELECT u.a AS s FROM (SELECT u.a, u.b FROM u ORDER BY s ASC NULLS LAST, u.b ASC NULLS LAST LIMIT 1)"
+        @"SELECT u.a AS s FROM (SELECT u.a, u.b FROM u ORDER BY s ASC NULLS LAST, u.b ASC NULLS LAST LIMIT 1) AS derived_limit"
     );
     Ok(())
 }
@@ -22659,7 +22785,7 @@ fn test_keys_resolved_through_an_aggregate_are_read_from_the_derived_table() -> 
         .limit(0, Some(1))?
         .project(vec![col("h").alias("k")])?
         .build()?;
-    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT derived_limit.h AS k FROM (SELECT k AS g, v AS h FROM (SELECT t.k, t.v FROM t) GROUP BY k, v) AS derived_limit ORDER BY derived_limit.g ASC NULLS FIRST LIMIT 1");
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT derived_limit.h AS k FROM (SELECT k AS g, v AS h FROM (SELECT t.k, t.v FROM t) AS t GROUP BY k, v) AS derived_limit ORDER BY derived_limit.g ASC NULLS FIRST LIMIT 1");
 
     let n = "n".repeat(63);
     let plan = table_scan(Some("t"), &int32_schema(&["a", "b"]), None)?
@@ -23074,9 +23200,11 @@ fn aggregate_join_input_beside_an_unqualified_correlation_on_another_name() -> R
 
 /// A derived table the unparser gives a fixed name, here the `DISTINCT` inside a
 /// row-limited join input, would capture a correlated reference that names a
-/// relation of that name: refused.
+/// relation of that name. The statement already has a relation of the name, so
+/// the derived table takes the next free numbered one, and the correlated
+/// `derived_distinct.a` still reads the enclosing relation.
 #[test]
-fn invented_derived_table_name_a_correlation_uses_is_refused() -> Result<()> {
+fn invented_derived_table_name_a_correlation_uses_is_renumbered() -> Result<()> {
     let limited = table_scan(Some("t"), &int32_schema(&["x"]), None)?
         .project(vec![col("t.x").alias("a")])?
         .distinct()?
@@ -23097,7 +23225,7 @@ fn invented_derived_table_name_a_correlation_uses_is_refused() -> Result<()> {
     let unparsed = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan);
     assert_snapshot!(
         unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
-        @"This feature is not implemented: Unparsing a derived table is not supported when a correlated reference names a relation derived_distinct, the name the unparser gives the derived table"
+        @r#"SELECT * FROM "v" AS "derived_distinct" WHERE EXISTS (SELECT "u"."id" FROM (SELECT * FROM (SELECT "a" FROM (SELECT DISTINCT "t"."x" AS "a" FROM "t") AS "derived_distinct_1" WHERE ("a" <> "derived_distinct"."a") ORDER BY "a" ASC NULLS LAST) AS "s" LIMIT 1) AS "s" CROSS JOIN "u")"#
     );
     Ok(())
 }
@@ -23300,6 +23428,265 @@ fn rollup_aggregate_join_input_is_refused() -> Result<()> {
     assert_snapshot!(
         unparsed.map(|sql| sql.to_string()).unwrap_or_else(|e| e.strip_backtrace()),
         @"This feature is not implemented: Unparsing an aggregate as a derived table of its own is not supported when it groups by grouping sets"
+    );
+    Ok(())
+}
+
+/// A derived table whose outputs a relation `t` qualifies is refused when a
+/// field access above it reads a field of a column `t`, a struct or a map. The
+/// references above read the derived table's outputs as `t.a`, and the field
+/// access is written `t.a` too: named `t`, the derived table answers the field
+/// path with its column `a`; named anything else, the qualified references
+/// bind to the field. Without such a field access, it takes the name `t`.
+#[test]
+fn test_derived_table_over_a_relation_named_like_a_field_column_is_refused() -> Result<()>
+{
+    let struct_type = DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
+        "a",
+        DataType::Int32,
+        false,
+    )]));
+    let map_type = DataType::Map(
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(arrow::datatypes::Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Int32, true),
+            ])),
+            false,
+        )),
+        false,
+    );
+    for column_type in [struct_type, map_type] {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("t", column_type.clone(), false),
+        ]);
+        // The field path `t.t['a']` above a pass-through projection.
+        let field_path = table_scan(Some("t"), &schema, None)?
+            .project(vec![col("t.a"), col("t.t")])?
+            .project(vec![datafusion_functions::core::expr_fn::get_field(
+                col("t.t"),
+                "a",
+            )])?
+            .build()?;
+        // The column `t.a` above a derived join input, and no field access.
+        let qualified = table_scan(Some("t"), &schema, None)?
+            .project(vec![
+                col("t.a"),
+                col("t.t"),
+                (col("t.a") + lit(1)).alias("k"),
+            ])?
+            .cross_join(table_scan(Some("u"), &int32_schema(&["id"]), None)?.build()?)?
+            .project(vec![(col("t.a") + lit(0)).alias("result")])?
+            .build()?;
+        for (dialect, expected) in [
+            (
+                &DefaultDialect {} as &dyn UnparserDialect,
+                r#"SELECT (t.a + 0) AS "result" FROM (SELECT t.a, t.t, (t.a + 1) AS k FROM t) AS t CROSS JOIN u"#,
+            ),
+            (
+                &SqliteDialect {},
+                "SELECT (`t`.`a` + 0) AS `result` FROM (SELECT `t`.`a`, `t`.`t`, (`t`.`a` + 1) AS `k` FROM `t`) AS `t` CROSS JOIN `u`",
+            ),
+            (
+                &UnparserPostgreSqlDialect {},
+                r#"SELECT ("t"."a" + 0) AS "result" FROM (SELECT "t"."a", "t"."t", ("t"."a" + 1) AS "k" FROM "t") AS "t" CROSS JOIN "u""#,
+            ),
+        ] {
+            assert_eq!(
+                Unparser::new(dialect)
+                    .plan_to_sql(&field_path)
+                    .expect_err("no name keeps both spellings bound")
+                    .strip_backtrace(),
+                "This feature is not implemented: Unparsing a derived table is not supported when its outputs come from a relation t and a field access above it reads a column of that name",
+                "{column_type}"
+            );
+            assert_eq!(
+                Unparser::new(dialect).plan_to_sql(&qualified)?.to_string(),
+                expected,
+                "{column_type}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A derived table the unparser names itself does not take a name a relation
+/// beside it already has: two relations of one name in a `FROM` are an error.
+#[test]
+fn test_invented_derived_table_name_skips_a_relation_of_that_name() -> Result<()> {
+    let plan = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+        .cross_join(table_scan(Some("u"), &int32_schema(&["b"]), None)?.build()?)?
+        .project(vec![
+            col("t.a"),
+            col("u.b"),
+            (col("t.a") + lit(1)).alias("c"),
+        ])?
+        .join_on(
+            table_scan(Some("derived_projection"), &int32_schema(&["a"]), None)?
+                .build()?,
+            datafusion_common::JoinType::Inner,
+            vec![lit(true)],
+        )?
+        .project(vec![col("derived_projection.a")])?
+        .build()?;
+    for (dialect, expected) in [
+        (
+            &DefaultDialect {} as &dyn UnparserDialect,
+            "SELECT derived_projection.a FROM (SELECT t.a, u.b, (t.a + 1) AS c FROM t CROSS JOIN u) AS derived_projection_1 INNER JOIN derived_projection ON true",
+        ),
+        (
+            &UnparserPostgreSqlDialect {},
+            r#"SELECT "derived_projection"."a" FROM (SELECT "t"."a", "u"."b", ("t"."a" + 1) AS "c" FROM "t" CROSS JOIN "u") AS "derived_projection_1" INNER JOIN "derived_projection" ON true"#,
+        ),
+    ] {
+        assert_eq!(
+            Unparser::new(dialect).plan_to_sql(&plan)?.to_string(),
+            expected
+        );
+    }
+    // Where the dialect keeps too few bytes of an identifier for any numbered
+    // name to differ from the one taken, it is refused rather than looped on.
+    let short = CustomDialectBuilder::default()
+        .with_identifier_max_length(Some("derived_projection".len()))
+        .build();
+    assert_eq!(
+        Unparser::new(&short)
+            .plan_to_sql(&plan)
+            .expect_err("every numbered name truncates to the taken one")
+            .strip_backtrace(),
+        "This feature is not implemented: Unparsing a derived table is not supported when the statement already uses the name derived_projection and the dialect's identifier length leaves no room for a numbered one"
+    );
+    Ok(())
+}
+
+/// [`without_identity_aliases`] does not map a `derived_*` name a scan also
+/// carries, or one two subquery aliases carry: the references spelled with it
+/// could bind to either, and mapping them would equate plans that differ.
+#[test]
+fn test_identity_alias_normalization_keeps_an_ambiguous_derived_name() -> Result<()> {
+    let exists_over = |name: &str| -> Result<LogicalPlan> {
+        let inner = table_scan(Some("t"), &int32_schema(&["a"]), None)?
+            .alias(name)?
+            .project(vec![lit(1)])?
+            .build()?;
+        table_scan(Some("t"), &int32_schema(&["a"]), None)?
+            .cross_join(
+                table_scan(Some("derived_projection"), &int32_schema(&["a"]), None)?
+                    .build()?,
+            )?
+            .filter(exists(Arc::new(inner)))?
+            .build()
+    };
+    let reads = |column: &str| -> Result<LogicalPlan> {
+        LogicalPlanBuilder::from(exists_over("derived_projection")?)
+            .project(vec![col(column)])?
+            .build()
+    };
+    let none = std::collections::HashSet::new();
+    assert_ne!(
+        without_identity_aliases(reads("derived_projection.a")?, &none)?,
+        without_identity_aliases(reads("t.a")?, &none)?
+    );
+    Ok(())
+}
+
+/// A numbered alias skips a struct column's name: `derived_aggregate_1.a` reads
+/// field `a` of the group key named `derived_aggregate_1`, which a derived table
+/// of that name would answer with its column `a`.
+#[test]
+fn test_numbered_alias_skips_a_struct_column_name() -> Result<()> {
+    let struct_type = DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
+        "a",
+        DataType::Int32,
+        false,
+    )]));
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("s", struct_type, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .aggregate(
+            vec![
+                col("t.a").alias("a"),
+                col("t.s").alias("derived_aggregate_1"),
+            ],
+            Vec::<Expr>::new(),
+        )?
+        .aggregate(
+            Vec::<Expr>::new(),
+            vec![
+                sum(datafusion_functions::core::expr_fn::get_field(
+                    col("derived_aggregate_1"),
+                    "a",
+                ))
+                .alias("n"),
+            ],
+        )?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&plan)?.to_string(),
+        "SELECT sum(derived_aggregate_1.a) AS n FROM (SELECT t.a AS a, t.s AS derived_aggregate_1 FROM t GROUP BY t.a, t.s) AS derived_aggregate_2"
+    );
+    Ok(())
+}
+
+/// Where the dialect keeps too few bytes of an identifier for any numbered
+/// aggregate alias to differ from a relation the statement already has, a
+/// derived table that has to be named is refused rather than looped on, and one
+/// the dialect leaves unnamed is not asked for a name at all.
+#[test]
+fn test_numbered_alias_truncated_to_a_taken_name_is_refused() -> Result<()> {
+    let plan = table_scan(Some("derived_aggregate"), &int32_schema(&["a"]), None)?
+        .aggregate(
+            vec![col("derived_aggregate.a").alias("g")],
+            Vec::<Expr>::new(),
+        )?
+        .filter(lit(true))?
+        .aggregate(Vec::<Expr>::new(), vec![sum(col("g")).alias("n")])?
+        .project(vec![col("n")])?
+        .build()?;
+    let short = || {
+        CustomDialectBuilder::default()
+            .with_identifier_max_length(Some("derived_aggregate".len()))
+    };
+    assert_eq!(
+        Unparser::new(&short().build())
+            .plan_to_sql(&plan)?
+            .to_string(),
+        "SELECT sum(g) AS n FROM (SELECT derived_aggregate.a AS g FROM derived_aggregate GROUP BY derived_aggregate.a HAVING true)"
+    );
+    assert_eq!(
+        Unparser::new(&short().with_requires_derived_table_alias(true).build())
+            .plan_to_sql(&plan)
+            .expect_err("every numbered name truncates to the taken one")
+            .strip_backtrace(),
+        "This feature is not implemented: Unparsing a derived table is not supported when the dialect's identifier length leaves no room for a numbered name the statement does not already use"
+    );
+    Ok(())
+}
+
+/// A struct column pruned below a derived table cannot meet a reference above
+/// it, so it does not keep the derived table from its relation's name.
+#[test]
+fn test_struct_column_pruned_below_a_derived_table_leaves_its_name() -> Result<()> {
+    let struct_type = DataType::Struct(arrow::datatypes::Fields::from(vec![Field::new(
+        "a",
+        DataType::Int32,
+        false,
+    )]));
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("t", struct_type, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .project(vec![col("t.a")])?
+        .project(vec![(col("t.a") + lit(0)).alias("result")])?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&plan)?.to_string(),
+        r#"SELECT (a + 0) AS "result" FROM (SELECT t.a FROM t) AS t"#
     );
     Ok(())
 }
