@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use datafusion_common::Result;
 use datafusion_physical_expr::{
-    AcrossPartitions, Distribution, LexOrdering, LexRequirement,
+    AcrossPartitions, Distribution, EquivalenceProperties, LexOrdering, LexRequirement,
+    PhysicalExpr,
 };
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
@@ -31,33 +32,92 @@ use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
+/// Which [`AcrossPartitions::Heterogeneous`] constants a sort keeps as keys.
+/// Such a constant decides the order as soon as an operator compares rows from
+/// different partitions.
+#[derive(Clone, Copy)]
+enum KeepConstants {
+    /// No operator compares rows from different partitions.
+    No,
+    /// An operator may do so once a later rule has changed the sort. Keeps the
+    /// constants whose value can differ, see [`can_differ`].
+    IfDifferent,
+    /// An operator does so.
+    Yes,
+}
+
 /// Builds the ordering of a sort placed above `plan` from `sort_requirements`,
 /// leaving out the requirements whose expression is constant in `plan`'s
 /// output.
 ///
 /// A constant with the same value in every partition
-/// ([`AcrossPartitions::Uniform`]) is always left out. A constant whose value
-/// differs between partitions ([`AcrossPartitions::Heterogeneous`]) is left out
-/// only when `keep_heterogeneous` is false. Callers set it when an operator
-/// compares rows from different partitions on this ordering, since there the
-/// constant still decides the order. `EquivalenceGroup::is_uniform_constant`
-/// makes the same distinction when it normalizes orderings (#23528).
+/// ([`AcrossPartitions::Uniform`]) is always left out. For one whose value may
+/// differ between partitions ([`AcrossPartitions::Heterogeneous`]), `keep`
+/// decides. `EquivalenceGroup::is_uniform_constant` makes the same distinction
+/// when it normalizes orderings (#23528).
 fn ordering_without_constants(
     plan: &dyn ExecutionPlan,
     sort_requirements: LexRequirement,
-    keep_heterogeneous: bool,
+    keep: KeepConstants,
 ) -> Option<LexOrdering> {
     let eq_properties = plan.equivalence_properties();
     let sort_exprs = sort_requirements
         .into_iter()
         .filter(|req| match eq_properties.is_expr_constant(&req.expr) {
             None => true,
-            Some(AcrossPartitions::Heterogeneous) => keep_heterogeneous,
+            Some(AcrossPartitions::Heterogeneous) => match keep {
+                KeepConstants::No => false,
+                KeepConstants::IfDifferent => can_differ(eq_properties, &req.expr),
+                KeepConstants::Yes => true,
+            },
             Some(AcrossPartitions::Uniform(_)) => false,
         })
         .map(Into::into)
         .collect::<Vec<_>>();
     LexOrdering::new(sort_exprs)
+}
+
+/// Whether the value of the constant `expr` can differ between partitions. An
+/// expression over constants is [`AcrossPartitions::Heterogeneous`] even if all
+/// of them have the same value in every partition, such as `lower(g)` under
+/// `WHERE g = 'a'`.
+fn can_differ(
+    eq_properties: &EquivalenceProperties,
+    expr: &Arc<dyn PhysicalExpr>,
+) -> bool {
+    if let Some(AcrossPartitions::Uniform(_)) = eq_properties.is_expr_constant(expr) {
+        return false;
+    }
+    let children = expr.children();
+    children.is_empty()
+        || expr.is_volatile_node()
+        || children
+            .into_iter()
+            .any(|child| can_differ(eq_properties, child))
+}
+
+/// The constants to keep in a sort of `input` that preserves its partitions.
+///
+/// The partitions of a `SortExec` with a fetch and `preserve_partitioning` share
+/// one TopK threshold, which compares rows across partitions. A later rule such
+/// as `LimitPushdown` can set the fetch on a sort built without one, unless the
+/// input is unbounded: such a sort stays only as a `PartialSortExec`, which
+/// shares no threshold, and which would wait for the end of the input if its
+/// sorted prefix were a constant.
+fn keep_constants(
+    input: &Arc<dyn ExecutionPlan>,
+    preserve_partitioning: bool,
+    fetch: Option<usize>,
+) -> KeepConstants {
+    if !preserve_partitioning {
+        KeepConstants::No
+    } else if fetch.is_some() {
+        KeepConstants::Yes
+    } else if input.boundedness().is_unbounded() {
+        KeepConstants::No
+    } else {
+        KeepConstants::IfDifferent
+    }
 }
 
 /// This utility function adds a `SortExec` above an operator according to the
@@ -72,14 +132,10 @@ pub fn add_sort_above<T: Clone + Default>(
     fetch: Option<usize>,
 ) -> PlanContext<T> {
     let preserve_partitioning = node.plan.output_partitioning().partition_count() > 1;
-    // The partitions of a `SortExec` with a fetch and `preserve_partitioning`
-    // share one TopK threshold, which compares rows across partitions.
-    let keep_heterogeneous = preserve_partitioning && fetch.is_some();
-    let Some(ordering) = ordering_without_constants(
-        node.plan.as_ref(),
-        sort_requirements,
-        keep_heterogeneous,
-    ) else {
+    let keep = keep_constants(&node.plan, preserve_partitioning, fetch);
+    let Some(ordering) =
+        ordering_without_constants(node.plan.as_ref(), sort_requirements, keep)
+    else {
         return node;
     };
     let mut new_sort = SortExec::new(ordering, Arc::clone(&node.plan)).with_fetch(fetch);
@@ -103,16 +159,15 @@ pub fn add_sort_above_with_distribution<T: Clone + Default>(
         node.plan.output_partitioning().partition_count() > 1;
     let add_merge = matches!(required_distribution, Distribution::SinglePartition)
         && input_has_multiple_partitions;
-    // A merge compares rows across partitions, and so do the partitions of a
-    // `SortExec` with a fetch and `preserve_partitioning`, which share one TopK
-    // threshold. Both use this ordering.
-    let keep_heterogeneous =
-        input_has_multiple_partitions && (fetch.is_some() || add_merge);
-    let Some(ordering) = ordering_without_constants(
-        node.plan.as_ref(),
-        sort_requirements,
-        keep_heterogeneous,
-    ) else {
+    // A merge compares rows across partitions, and uses this ordering too.
+    let keep = if add_merge {
+        KeepConstants::Yes
+    } else {
+        keep_constants(&node.plan, input_has_multiple_partitions, fetch)
+    };
+    let Some(ordering) =
+        ordering_without_constants(node.plan.as_ref(), sort_requirements, keep)
+    else {
         return node;
     };
 
@@ -303,12 +358,14 @@ mod tests {
         }
     }
 
+    /// A later rule can set a fetch on such a sort, and its partitions then
+    /// share one TopK threshold.
     #[test]
-    fn sort_without_fetch_or_merge_drops_a_constant_that_differs_between_partitions() {
-        let c1 = vec!["c1@1".to_string()];
+    fn partitioned_sort_without_fetch_keeps_a_constant_that_differs_between_partitions() {
+        let c0_c1 = vec!["c0@0".to_string(), "c1@1".to_string()];
         assert_eq!(
             orderings(&sort_above(union_of_constants(&[5, 1]), None)),
-            (c1.clone(), None)
+            (c0_c1.clone(), None)
         );
         assert_eq!(
             orderings(&sort_above_with_distribution(
@@ -316,7 +373,7 @@ mod tests {
                 None,
                 Distribution::UnspecifiedDistribution,
             )),
-            (c1, None)
+            (c0_c1, None)
         );
     }
 
