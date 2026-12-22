@@ -135,6 +135,162 @@ cancelled 2
 new 2
 paid 2
 
+# A window between the limit and the sort. The sort is planned without a fetch
+# and `LimitPushdown` sets one later, so the sort must have the tag in its key
+# from the start. Without it, the threshold from the b rows drops the first a
+# rows.
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+statement ok
+CREATE EXTERNAL TABLE orders_low
+STORED AS PARQUET
+LOCATION 'test_files/scratch/union_topk_partition_constant/orders/1.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE orders_high
+STORED AS PARQUET
+LOCATION 'test_files/scratch/union_topk_partition_constant/orders/2.parquet';
+
+query TT
+EXPLAIN SELECT tag, q, row_number() OVER (ORDER BY tag, q DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+FROM (
+  SELECT tag, qty + 1 AS q FROM (
+    SELECT 'a' AS tag, qty FROM orders_low
+    UNION ALL
+    SELECT 'b' AS tag, qty FROM orders_high
+  )
+) LIMIT 3;
+----
+physical_plan
+01)ProjectionExec: expr=[tag@0 as tag, q@1 as q, row_number() ORDER BY [tag ASC NULLS LAST, q DESC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn]
+02)--GlobalLimitExec: skip=0, fetch=3
+03)----BoundedWindowAggExec: wdw=[row_number() ORDER BY [tag ASC NULLS LAST, q DESC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [tag ASC NULLS LAST, q DESC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+04)------SortPreservingMergeExec: [tag@0 ASC NULLS LAST, q@1 DESC], fetch=3
+05)--------SortExec: TopK(fetch=3), expr=[tag@0 ASC NULLS LAST, q@1 DESC], preserve_partitioning=[true], sort_prefix=[tag@0 ASC NULLS LAST]
+06)----------ProjectionExec: expr=[tag@0 as tag, qty@1 + 1 as q]
+07)------------UnionExec
+08)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/1.parquet]]}, projection=[a as tag, qty], output_ordering=[qty@1 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+09)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_topk_partition_constant/orders/2.parquet]]}, projection=[b as tag, qty], output_ordering=[qty@1 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query TII
+SELECT tag, q, row_number() OVER (ORDER BY tag, q DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+FROM (
+  SELECT tag, qty + 1 AS q FROM (
+    SELECT 'a' AS tag, qty FROM orders_low
+    UNION ALL
+    SELECT 'b' AS tag, qty FROM orders_high
+  )
+) LIMIT 3;
+----
+a 20001 1
+a 20000 2
+a 19999 3
+
+# A sort of an unbounded input cannot become a TopK, so it does not keep `tag`.
+# With `tag` as its sorted prefix, the sort would turn into a partial sort that
+# waits for the end of the input, and the query would never return a row.
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE orders_stream(qty BIGINT) STORED AS CSV LOCATION '../core/tests/data/empty.csv';
+
+query error Cannot execute pipeline breaking queries
+SELECT tag, q FROM (
+  SELECT tag, qty + 1 AS q FROM (
+    SELECT 'a' AS tag, qty FROM orders_stream
+    UNION ALL
+    SELECT 'b' AS tag, qty FROM orders_stream
+  )
+) ORDER BY tag, q DESC;
+
+statement ok
+DROP TABLE orders_stream;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+# `lower(tag)` has the same value in every partition here, so the sort leaves it
+# out, and provides the order that the second window needs.
+statement ok
+CREATE TABLE one_tag(tag VARCHAR, qty BIGINT) AS VALUES ('a', 3), ('b', 1), ('a', 1), ('a', 2);
+
+query TT
+EXPLAIN SELECT qty,
+  row_number() OVER (PARTITION BY tag ORDER BY lower(tag), qty) AS rn,
+  sum(qty) OVER (PARTITION BY tag ORDER BY qty) AS total
+FROM one_tag WHERE tag = 'a';
+----
+physical_plan
+01)ProjectionExec: expr=[qty@1 as qty, row_number() PARTITION BY [one_tag.tag] ORDER BY [lower(one_tag.tag) ASC NULLS LAST, one_tag.qty ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn, sum(one_tag.qty) PARTITION BY [one_tag.tag] ORDER BY [one_tag.qty ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as total]
+02)--BoundedWindowAggExec: wdw=[sum(one_tag.qty) PARTITION BY [one_tag.tag] ORDER BY [one_tag.qty ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "sum(one_tag.qty) PARTITION BY [one_tag.tag] ORDER BY [one_tag.qty ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+03)----BoundedWindowAggExec: wdw=[row_number() PARTITION BY [one_tag.tag] ORDER BY [lower(one_tag.tag) ASC NULLS LAST, one_tag.qty ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [one_tag.tag] ORDER BY [lower(one_tag.tag) ASC NULLS LAST, one_tag.qty ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+04)------SortExec: expr=[qty@1 ASC NULLS LAST], preserve_partitioning=[true]
+05)--------RepartitionExec: partitioning=Hash([tag@0], 4), input_partitions=1
+06)----------FilterExec: tag@0 = a
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query III rowsort
+SELECT qty,
+  row_number() OVER (PARTITION BY tag ORDER BY lower(tag), qty) AS rn,
+  sum(qty) OVER (PARTITION BY tag ORDER BY qty) AS total
+FROM one_tag WHERE tag = 'a';
+----
+1 1 1
+2 2 3
+3 3 6
+
+statement ok
+DROP TABLE one_tag;
+
+# A grouping set gives `tag` a NULL in an arm whose filter allows one value only,
+# so the sort of that arm has to read all its rows.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+statement ok
+SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = false;
+
+statement ok
+CREATE TABLE tagged(tag BIGINT, qty BIGINT) AS VALUES (1, 10), (1, 1), (2, 100), (2, 200);
+
+query III
+SELECT tag, q,
+  row_number() OVER (ORDER BY tag, q ROWS UNBOUNDED PRECEDING) AS rn
+FROM (
+  SELECT tag, qty + 1 AS q FROM (
+    SELECT * FROM (
+      SELECT tag, qty FROM tagged WHERE tag = 1
+      GROUP BY GROUPING SETS ((tag, qty), ())
+      ORDER BY coalesce(qty, 5) DESC LIMIT 3
+    )
+    UNION ALL
+    SELECT tag, qty FROM tagged WHERE tag = 2
+  )
+)
+LIMIT 1;
+----
+1 2 1
+
+statement ok
+DROP TABLE tagged;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+RESET datafusion.optimizer.enable_topk_dynamic_filter_pushdown;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+DROP TABLE orders_low;
+
+statement ok
+DROP TABLE orders_high;
+
 statement ok
 DROP TABLE orders;
 
