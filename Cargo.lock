@@ -9,6 +9,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aead"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout",
+]
+
+[[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures 0.3.0",
+]
+
+[[package]]
+name = "aes-gcm"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "ctutils",
+ "ghash",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,8 +210,8 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
 name = "arrow"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -197,8 +232,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-arith"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -210,8 +245,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-array"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -229,8 +264,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-avro"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -251,10 +286,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrow-bit-utils"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
+
+[[package]]
 name = "arrow-buffer"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
+ "arrow-bit-utils",
  "bytes",
  "half",
  "num-bigint 0.5.1",
@@ -263,8 +304,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-cast"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -284,8 +325,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-cmp"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -294,8 +335,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-csv"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -308,8 +349,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-data"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -320,8 +361,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-flight"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -345,23 +386,23 @@ dependencies = [
 
 [[package]]
 name = "arrow-ipc"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
  "arrow-schema",
  "arrow-select",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "lz4_flex",
  "zstd",
 ]
 
 [[package]]
 name = "arrow-json"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -384,8 +425,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-ord"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -397,8 +438,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-row"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -409,8 +450,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-schema"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "bitflags",
  "serde",
@@ -420,8 +461,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-select"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -434,8 +475,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-string"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1523,6 +1564,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cipher"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
+dependencies = [
+ "block-buffer 0.12.0",
+ "crypto-common 0.2.2",
+ "inout",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1730,6 +1782,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1870,9 +1928,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-common"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77727bb15fa921304124b128af125e7e3b968275d1b108b379190264f4423710"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
 ]
@@ -1906,6 +1964,15 @@ checksum = "914a755b7c2d4af2bdcff7ce1739e2db9a1b81a9b07123d8015786ae03c0980d"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
+]
+
+[[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
@@ -3131,7 +3198,7 @@ checksum = "4850db49bf08e663084f7fb5c87d202ef91a3907271aff24a94eb97ff039153c"
 dependencies = [
  "block-buffer 0.12.0",
  "const-oid",
- "crypto-common 0.2.1",
+ "crypto-common 0.2.2",
  "ctutils",
 ]
 
@@ -3519,6 +3586,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatbuffers"
+version = "26.12.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
+dependencies = [
+ "bitflags",
+ "rustc_version",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3775,6 +3852,15 @@ dependencies = [
  "wasip2",
  "wasip3",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "ghash"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
+dependencies = [
+ "polyval",
 ]
 
 [[package]]
@@ -4256,6 +4342,15 @@ dependencies = [
  "unicode-width 0.2.2",
  "unit-prefix",
  "web-time",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -5313,11 +5408,13 @@ dependencies = [
 
 [[package]]
 name = "parquet"
-version = "60.2.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=0a7c3d34825077a17213fcb3511c2979bb8bd9fd#0a7c3d34825077a17213fcb3511c2979bb8bd9fd"
+version = "60.3.0"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
+ "aes-gcm",
  "ahash",
  "arrow-array",
+ "arrow-bit-utils",
  "arrow-buffer",
  "arrow-data",
  "arrow-ipc",
@@ -5326,7 +5423,7 @@ dependencies = [
  "base64 0.23.1",
  "brotli",
  "bytes",
- "chrono",
+ "ctr",
  "flate2",
  "futures",
  "half",
@@ -5652,6 +5749,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a69ee997a6282f8462abf1e0d8c38c965e968799e912b3bed8c9e8a28c2f9f"
 
 [[package]]
+name = "polyval"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
+dependencies = [
+ "cpubits",
+ "cpufeatures 0.3.0",
+ "universal-hash",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5788,7 +5896,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph",
@@ -5807,7 +5915,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7176,7 +7284,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -7486,9 +7594,9 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "tonic"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
 dependencies = [
  "async-trait",
  "axum",
@@ -7516,9 +7624,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
 dependencies = [
  "bytes",
  "prost",
@@ -7647,7 +7755,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.4",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -7759,6 +7867,16 @@ name = "unit-prefix"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81e544489bf3d8ef66c953931f56617f423cd4b5494be343d9b9d3dda037b9a3"
+
+[[package]]
+name = "universal-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+]
 
 [[package]]
 name = "unsafe-libyaml"
@@ -7924,7 +8042,7 @@ dependencies = [
  "enum-iterator",
  "fearless_simd",
  "fearless_simd_macros",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "half",
  "humansize",
@@ -8151,7 +8269,7 @@ version = "0.1.0"
 source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
 dependencies = [
  "arrow-schema",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "jiff",
  "object_store",
  "prost",
@@ -8200,7 +8318,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "bytes",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "itertools 0.14.0",
  "moka",
@@ -8290,7 +8408,7 @@ version = "0.1.0"
 source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
 dependencies = [
  "bytes",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "itertools 0.14.0",
  "pin-project-lite",
@@ -8328,7 +8446,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bit-vec",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "futures",
  "itertools 0.14.0",
  "moka",
