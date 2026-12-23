@@ -33,6 +33,8 @@ use arrow::temporal_conversions::{
 };
 use datafusion_common::ScalarValue;
 
+use crate::operator::Operator;
+
 /// Convert a literal [`ScalarValue`] to `target_type`, preserving the exact value.
 ///
 /// Returns `None` if the value cannot be represented in `target_type`
@@ -56,6 +58,7 @@ use datafusion_common::ScalarValue;
 ///   conversion that overflows yields a `NULL` literal rather than `None`.
 ///
 /// # See Also
+/// - [`try_cast_comparison_literal_to_type`]: for the literal of a comparison
 /// - [`ScalarValue::cast_to`]: a general-purpose cast that can lose information
 ///   or change a value's meaning.
 pub fn try_cast_literal_to_type(
@@ -529,6 +532,41 @@ fn try_cast_dictionary(
     Some(result_scalar)
 }
 
+/// Convert the literal of `CAST(col AS lit_type) <op> lit_value` to
+/// `target_type`, the type of `col`, so that `col <op> result` selects the same
+/// rows.
+///
+/// This is [`try_cast_literal_to_type`], except for a timestamp literal that
+/// lies between two values of a coarser `target_type`. It is rounded up for `<`
+/// and `>=`, and down for `<=` and `>`. No single value of `target_type` works
+/// for any other operator, so the result is `None`.
+pub fn try_cast_comparison_literal_to_type(
+    lit_value: &ScalarValue,
+    target_type: &DataType,
+    op: Operator,
+) -> Option<ScalarValue> {
+    let mut lit_value = lit_value.clone();
+    if let (DataType::Timestamp(lit_unit, _), DataType::Timestamp(target_unit, _)) =
+        (&lit_value.data_type(), target_type)
+        && let ScalarValue::TimestampMillisecond(Some(value), _)
+        | ScalarValue::TimestampMicrosecond(Some(value), _)
+        | ScalarValue::TimestampNanosecond(Some(value), _) = &mut lit_value
+    {
+        // Literal units per target unit, 0 if the target is finer.
+        let step =
+            (timestamp_unit_scale(lit_unit) / timestamp_unit_scale(target_unit)) as i64;
+        let past = value.checked_rem_euclid(step).unwrap_or(0);
+        if past != 0 {
+            *value = match op {
+                Operator::Lt | Operator::GtEq => value.checked_add(step - past)?,
+                Operator::LtEq | Operator::Gt => value.checked_sub(past)?,
+                _ => return None,
+            };
+        }
+    }
+    try_cast_literal_to_type(&lit_value, target_type)
+}
+
 /// Cast a timestamp value from one unit to another
 fn cast_between_timestamp(from: &DataType, to: &DataType, value: i128) -> Option<i64> {
     let value = value as i64;
@@ -789,6 +827,61 @@ mod tests {
             DataType::Decimal128(2, 0),
             ExpectedCast::NoValue,
         );
+    }
+
+    #[test]
+    fn test_try_cast_comparison_literal_rounds_timestamps() {
+        use Operator::*;
+        let units = [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ];
+        let cast = |value: i64, from: TimeUnit, to: TimeUnit, op| {
+            let literal = ScalarValue::Int64(Some(value))
+                .cast_to(&DataType::Timestamp(from, None))
+                .unwrap();
+            let result = try_cast_comparison_literal_to_type(
+                &literal,
+                &DataType::Timestamp(to, None),
+                op,
+            )?;
+            match result.cast_to(&DataType::Int64).unwrap() {
+                ScalarValue::Int64(Some(value)) => Some(value),
+                other => panic!("{literal:?} became {other:?}"),
+            }
+        };
+        for (i, to) in units.into_iter().enumerate() {
+            for (j, from) in units.into_iter().enumerate().skip(i + 1) {
+                let step = 1000_i64.pow((j - i) as u32);
+                // (literal, rounded down, rounded up)
+                for (literal, down, up) in [
+                    (step + 1, 1, 2),
+                    (2 * step - 1, 1, 2),
+                    (1, 0, 1),
+                    (-1, -1, 0),
+                    (-step - 1, -2, -1),
+                    (step, 1, 1),
+                    (-step, -1, -1),
+                    (0, 0, 0),
+                ] {
+                    for op in [Lt, GtEq] {
+                        assert_eq!(cast(literal, from, to, op), Some(up));
+                    }
+                    for op in [LtEq, Gt] {
+                        assert_eq!(cast(literal, from, to, op), Some(down));
+                    }
+                    let exact = (down == up).then_some(down);
+                    for op in [Eq, NotEq, IsDistinctFrom, IsNotDistinctFrom] {
+                        assert_eq!(cast(literal, from, to, op), exact);
+                    }
+                }
+                // A literal whose neighbour is out of range
+                assert_eq!(cast(i64::MAX, from, to, Lt), None);
+                assert_eq!(cast(i64::MIN, from, to, Gt), None);
+            }
+        }
     }
 
     #[test]
