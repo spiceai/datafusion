@@ -1969,3 +1969,217 @@ DROP TABLE sort_key_sink;
 
 statement ok
 DROP TABLE t2;
+
+# An outer join pads the unmatched rows of a side with NULLs, so a column that is
+# constant on that side is not constant in the join output: the sort must keep it.
+# With one partition, a sort without the column gives the wrong order every time.
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE padded_orders(k INT, id INT) AS VALUES (1, 2), (2, 1), (2, 3), (1, 5);
+
+statement ok
+CREATE TABLE padded_vip(k INT, v INT) AS VALUES (1, 10);
+
+# The planner puts the smaller table on the left side
+query TI
+SELECT c.tag, o.id FROM padded_orders o LEFT JOIN (SELECT k, 'vip' AS tag FROM padded_vip) c ON c.k = o.k
+ORDER BY c.tag, o.id;
+----
+vip 2
+vip 5
+NULL 1
+NULL 3
+
+query II
+SELECT c.v, o.id FROM padded_orders o LEFT JOIN (SELECT k, v FROM padded_vip WHERE v = 10) c ON c.k = o.k
+ORDER BY c.v, o.id;
+----
+10 2
+10 5
+NULL 1
+NULL 3
+
+query TI
+SELECT c.tag, o.id FROM (SELECT k, 'vip' AS tag FROM padded_vip) c RIGHT JOIN padded_orders o ON c.k = o.k
+ORDER BY c.tag, o.id;
+----
+vip 2
+vip 5
+NULL 1
+NULL 3
+
+query II
+SELECT c.v, o.id FROM (SELECT k, v FROM padded_vip WHERE v = 10) c RIGHT JOIN padded_orders o ON c.k = o.k
+ORDER BY c.v, o.id;
+----
+10 2
+10 5
+NULL 1
+NULL 3
+
+query TI
+SELECT c.tag, o.id FROM (SELECT k, 'vip' AS tag FROM padded_vip) c FULL JOIN padded_orders o ON c.k = o.k
+ORDER BY c.tag, o.id;
+----
+vip 2
+vip 5
+NULL 1
+NULL 3
+
+query II
+SELECT c.v, o.id FROM padded_orders o FULL JOIN (SELECT k, v FROM padded_vip WHERE v = 10) c ON c.k = o.k
+ORDER BY c.v, o.id;
+----
+10 2
+10 5
+NULL 1
+NULL 3
+
+query TI
+SELECT c.tag, o.id FROM padded_orders o LEFT JOIN (SELECT k, 'vip' AS tag FROM padded_vip) c ON c.k = o.k
+ORDER BY c.tag, o.id LIMIT 2;
+----
+vip 2
+vip 5
+
+query IIT
+SELECT row_number() OVER (ORDER BY c.tag, o.id) AS rn, o.id, c.tag
+FROM padded_orders o LEFT JOIN (SELECT k, 'vip' AS tag FROM padded_vip) c ON c.k = o.k ORDER BY rn;
+----
+1 2 vip
+2 5 vip
+3 1 NULL
+4 3 NULL
+
+# The planner keeps the sides as written
+statement ok
+set datafusion.optimizer.join_reordering = false;
+
+query TI
+SELECT c.tag, o.id FROM padded_orders o LEFT JOIN (SELECT k, 'vip' AS tag FROM padded_vip) c ON c.k = o.k
+ORDER BY c.tag, o.id;
+----
+vip 2
+vip 5
+NULL 1
+NULL 3
+
+query II
+SELECT c.v, o.id FROM padded_orders o LEFT JOIN (SELECT k, v FROM padded_vip WHERE v = 10) c ON c.k = o.k
+ORDER BY c.v, o.id;
+----
+10 2
+10 5
+NULL 1
+NULL 3
+
+query TI
+SELECT c.tag, o.id FROM (SELECT k, 'vip' AS tag FROM padded_vip) c RIGHT JOIN padded_orders o ON c.k = o.k
+ORDER BY c.tag, o.id;
+----
+vip 2
+vip 5
+NULL 1
+NULL 3
+
+query II
+SELECT c.v, o.id FROM (SELECT k, v FROM padded_vip WHERE v = 10) c RIGHT JOIN padded_orders o ON c.k = o.k
+ORDER BY c.v, o.id;
+----
+10 2
+10 5
+NULL 1
+NULL 3
+
+query TI
+SELECT c.tag, o.id FROM (SELECT k, 'vip' AS tag FROM padded_vip) c FULL JOIN padded_orders o ON c.k = o.k
+ORDER BY c.tag, o.id;
+----
+vip 2
+vip 5
+NULL 1
+NULL 3
+
+query II
+SELECT c.v, o.id FROM padded_orders o FULL JOIN (SELECT k, v FROM padded_vip WHERE v = 10) c ON c.k = o.k
+ORDER BY c.v, o.id;
+----
+10 2
+10 5
+NULL 1
+NULL 3
+
+statement ok
+reset datafusion.optimizer.join_reordering;
+
+# `b = coalesce(a, 0)` does not hold for the padded rows either: `b` is NULL and
+# `coalesce(a, 0)` is 0, so an order by `b` is not an order by `coalesce(a, 0)`.
+statement ok
+CREATE TABLE padded_ab(k INT, a BIGINT, b BIGINT) AS VALUES (1, 7, 7);
+
+query II
+SELECT coalesce(a, 0) AS y, id FROM (
+  SELECT c.a, c.b, o.id FROM padded_orders o
+  LEFT JOIN (SELECT k, a, b FROM padded_ab WHERE b = coalesce(a, 0)) c ON c.k = o.k
+  ORDER BY c.b, o.id LIMIT 100
+) ORDER BY y, id;
+----
+0 1
+0 3
+7 2
+7 5
+
+# An inner join and a cross join pad no side: the constant is not a sort key.
+query TT
+EXPLAIN SELECT c.tag, o.id FROM (SELECT k, 'vip' AS tag FROM padded_vip) c JOIN padded_orders o ON c.k = o.k
+ORDER BY c.tag, o.id;
+----
+logical_plan
+01)Sort: c.tag ASC NULLS LAST, o.id ASC NULLS LAST
+02)--Projection: c.tag, o.id
+03)----Inner Join: c.k = o.k
+04)------SubqueryAlias: c
+05)--------Projection: padded_vip.k, Utf8("vip") AS tag
+06)----------TableScan: padded_vip projection=[k]
+07)------SubqueryAlias: o
+08)--------TableScan: padded_orders projection=[k, id]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(k@0, k@0)], projection=[tag@1, id@3]
+02)--ProjectionExec: expr=[k@0 as k, vip as tag]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--SortExec: expr=[id@1 ASC NULLS LAST], preserve_partitioning=[false]
+05)----FilterExec: DynamicFilter [ empty ]
+06)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT c.v, o.id FROM (SELECT k, v FROM padded_vip WHERE v = 10) c CROSS JOIN padded_orders o
+ORDER BY c.v, o.id;
+----
+logical_plan
+01)Sort: c.v ASC NULLS LAST, o.id ASC NULLS LAST
+02)--Cross Join:
+03)----SubqueryAlias: c
+04)------Filter: padded_vip.v = Int32(10)
+05)--------TableScan: padded_vip projection=[v]
+06)----SubqueryAlias: o
+07)------TableScan: padded_orders projection=[id]
+physical_plan
+01)SortExec: expr=[id@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--CrossJoinExec
+03)----FilterExec: v@0 = 10
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE padded_orders;
+
+statement ok
+DROP TABLE padded_vip;
+
+statement ok
+DROP TABLE padded_ab;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
