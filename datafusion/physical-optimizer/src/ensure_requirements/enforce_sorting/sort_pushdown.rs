@@ -146,7 +146,7 @@ fn min_fetch(f1: Option<usize>, f2: Option<usize>) -> Option<usize> {
 }
 
 /// Returns whether a fetch on `plan` can also be applied to each child.
-fn can_push_fetch_through(plan: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn can_push_fetch_through(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.supports_limit_pushdown()
         && matches!(plan.cardinality_effect(), CardinalityEffect::Equal)
 }

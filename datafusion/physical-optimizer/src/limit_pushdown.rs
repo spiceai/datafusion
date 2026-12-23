@@ -229,7 +229,7 @@ pub fn pushdown_limit_helper(
         };
     };
 
-    let skip_and_fetch = Some(global_fetch + global_state.skip);
+    let skip_and_fetch = Some(global_fetch.saturating_add(global_state.skip));
 
     if pushdown_plan.supports_limit_pushdown() {
         if !combines_input_partitions(&pushdown_plan) {
