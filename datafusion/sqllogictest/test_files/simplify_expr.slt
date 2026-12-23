@@ -479,8 +479,8 @@ drop table decimal_negative_scale;
 
 # Integer -> decimal scale-up is admitted by the same type-based rule: the
 # rewrite compares the integer column directly, so a source value that Arrow's
-# strict cast rejects (and TRY_CAST renders NULL) simply fails the predicate
-# instead of raising an error.
+# strict cast rejects simply fails the predicate instead of raising an error. A
+# TRY_CAST that can overflow is not rewritten.
 statement ok
 create table int_prices(v int) as values (4), (2147483647), (-2000000000), (NULL);
 
@@ -497,9 +497,8 @@ NULL NULL
 
 # Newly admitted overflow policy: the strict comparison compares the integer
 # column directly, so the rows whose cast would overflow are TRUE/FALSE instead
-# of a cast error. The TRY_CAST comparison is rewritten the same way and so no
-# longer NULL for those rows; only the NULL source row stays NULL. A plain
-# TRY_CAST projection above still yields NULL, since it is not a comparison.
+# of a cast error. The TRY_CAST comparison is NULL for those rows, as the plain
+# TRY_CAST projection above is.
 query BBB
 select
   cast(v as decimal(10,2)) > cast(4 as decimal(10,2)) as strict_gt,
@@ -508,9 +507,9 @@ select
     from cast(null as decimal(10,2)) as try_distinct
 from int_prices order by v nulls last;
 ----
+false NULL false
 false false true
-false false true
-true true true
+true NULL false
 NULL NULL false
 
 query I
