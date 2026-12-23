@@ -250,6 +250,14 @@ SELECT id, lead(expr => value, offset => 2) OVER (ORDER BY id) FROM window_test 
 3 NULL
 4 NULL
 
+# Error: a named argument cannot skip an earlier parameter, because the function
+# reads its arguments by position
+query error DataFusion error: Error during planning: Missing required parameter 'offset'
+SELECT id, lag(value, default => 99) OVER (ORDER BY id) FROM window_test;
+
+query error DataFusion error: Error during planning: Missing required parameter 'start_pos'
+SELECT substr('abcdef', length => 2);
+
 # Error: function doesn't support named arguments (row_number has no parameter names)
 query error DataFusion error: Error during planning: Window function 'row_number' does not support named arguments
 SELECT row_number(value => 1) OVER (ORDER BY id) FROM window_test;

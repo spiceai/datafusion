@@ -4,7 +4,7 @@
 
 //! Argument resolution logic for named function parameters
 
-use crate::Expr;
+use crate::{Expr, Signature, TypeSignature};
 use datafusion_common::{Result, plan_err};
 
 /// Represents a named function argument with its original case and quote information.
@@ -32,6 +32,8 @@ pub struct ArgumentName {
 /// - Parameter names follow SQL identifier rules: unquoted names are case-insensitive
 ///   (normalized to lowercase), quoted names are case-sensitive
 /// - No duplicate parameter names allowed
+/// - A named argument cannot skip an earlier parameter, because a gap would
+///   shift every later one
 ///
 /// # Arguments
 /// * `param_names` - The function's parameter names in order
@@ -52,6 +54,37 @@ pub fn resolve_function_arguments(
     args: Vec<Expr>,
     arg_names: Vec<Option<ArgumentName>>,
 ) -> Result<Vec<Expr>> {
+    resolve_arguments(param_names, args, arg_names, false)
+}
+
+/// Like [`resolve_function_arguments`], but leaves skipped parameters out, as in
+/// `f(1, d => 4)`. Only for functions that do not read arguments by position.
+pub fn resolve_sparse_function_arguments(
+    param_names: &[String],
+    args: Vec<Expr>,
+    arg_names: Vec<Option<ArgumentName>>,
+) -> Result<Vec<Expr>> {
+    resolve_arguments(param_names, args, arg_names, true)
+}
+
+/// Resolves the arguments of a function with `signature`. Only a `UserDefined`
+/// one may have gaps, because it checks its own arguments.
+pub fn resolve_arguments_for_signature(
+    signature: &Signature,
+    param_names: &[String],
+    args: Vec<Expr>,
+    arg_names: Vec<Option<ArgumentName>>,
+) -> Result<Vec<Expr>> {
+    let allow_gaps = matches!(signature.type_signature, TypeSignature::UserDefined);
+    resolve_arguments(param_names, args, arg_names, allow_gaps)
+}
+
+fn resolve_arguments(
+    param_names: &[String],
+    args: Vec<Expr>,
+    arg_names: Vec<Option<ArgumentName>>,
+    allow_gaps: bool,
+) -> Result<Vec<Expr>> {
     if args.len() != arg_names.len() {
         return plan_err!(
             "Internal error: args length ({}) != arg_names length ({})",
@@ -67,7 +100,7 @@ pub fn resolve_function_arguments(
 
     validate_argument_order(&arg_names)?;
 
-    reorder_named_arguments(param_names, args, arg_names)
+    reorder_named_arguments(param_names, args, arg_names, allow_gaps)
 }
 
 /// Validates that positional arguments come before named arguments
@@ -94,7 +127,9 @@ fn reorder_named_arguments(
     param_names: &[String],
     args: Vec<Expr>,
     arg_names: Vec<Option<ArgumentName>>,
+    allow_gaps: bool,
 ) -> Result<Vec<Expr>> {
+    let args_len = args.len();
     let positional_count = arg_names.iter().filter(|n| n.is_none()).count();
 
     let expected_arg_count = param_names.len();
@@ -147,28 +182,27 @@ fn reorder_named_arguments(
         }
     }
 
-    // Validate positional arguments fill consecutive slots from the start.
-    // Named arguments can target ANY parameter position (including later ones)
-    // without requiring intermediate positions to be filled.
-    //
-    // This follows PostgreSQL semantics where named arguments can skip optional
-    // parameters that have defaults. For example, in PostgreSQL:
-    //   CREATE FUNCTION test(a int, b int DEFAULT 10, c int DEFAULT 20, d int)
-    //   SELECT test(1, d => 4)  -- Valid: skips b and c, they use defaults
-    for i in 0..positional_count {
+    // The arguments must fill the leading parameters, so that only trailing
+    // optional ones are missing. With gaps allowed, only the positional ones must.
+    let required_count = if allow_gaps {
+        positional_count
+    } else {
+        args_len
+    };
+    for i in 0..required_count {
         if result[i].is_none() {
             return plan_err!("Missing required parameter '{}'", param_names[i]);
         }
     }
 
-    // Return all assigned parameters in order, filtering out unassigned optional positions.
+    // Return the assigned parameters in order, without the unassigned optional ones.
     Ok(result.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lit;
+    use crate::{Volatility, lit};
 
     #[test]
     fn test_all_positional() {
@@ -428,6 +462,46 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_required_parameter() {
+        let param_names = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        // Call with: func(a => 1, c => 3.0) - missing 'b'
+        let named = |value: &str| {
+            Some(ArgumentName {
+                value: value.to_string(),
+                is_quoted: false,
+            })
+        };
+        let args = vec![lit(1), lit(3.0)];
+        let arg_names = vec![named("a"), named("c")];
+
+        let error =
+            resolve_function_arguments(&param_names, args.clone(), arg_names.clone())
+                .unwrap_err();
+        assert!(error.to_string().contains("Missing required parameter 'b'"));
+
+        // Only a `UserDefined` signature accepts the gap.
+        let positional = Signature::any(2, Volatility::Immutable);
+        let error = resolve_arguments_for_signature(
+            &positional,
+            &param_names,
+            args.clone(),
+            arg_names.clone(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Missing required parameter 'b'"));
+        let user_defined = Signature::user_defined(Volatility::Immutable);
+        let resolved = resolve_arguments_for_signature(
+            &user_defined,
+            &param_names,
+            args.clone(),
+            arg_names,
+        )
+        .unwrap();
+        assert_eq!(resolved, args);
+    }
+
+    #[test]
     fn test_named_arg_can_skip_middle_parameter() {
         let param_names = vec!["a".to_string(), "b".to_string(), "c".to_string()];
 
@@ -445,7 +519,8 @@ mod tests {
             }),
         ];
 
-        let result = resolve_function_arguments(&param_names, args, arg_names).unwrap();
+        let result =
+            resolve_sparse_function_arguments(&param_names, args, arg_names).unwrap();
 
         // Returns [a, c] = [1, 3.0], position 1 (b) skipped
         assert_eq!(result.len(), 2);
@@ -478,7 +553,8 @@ mod tests {
             }),
         ];
 
-        let result = resolve_function_arguments(&param_names, args, arg_names).unwrap();
+        let result =
+            resolve_sparse_function_arguments(&param_names, args, arg_names).unwrap();
 
         // Should return all 3 provided arguments: [tbl, query, rank_weight]
         // Positions 2, 3, 4 (column, limit, include_score) are skipped
@@ -506,7 +582,8 @@ mod tests {
             }),
         ];
 
-        let result = resolve_function_arguments(&param_names, args, arg_names).unwrap();
+        let result =
+            resolve_sparse_function_arguments(&param_names, args, arg_names).unwrap();
         // Should return [a, c] = [1, 3.0], skipping b
         assert_eq!(result.len(), 2);
         assert_eq!(result[0], lit(1));
