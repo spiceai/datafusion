@@ -902,14 +902,14 @@ async fn optimized_filter_after_projection() -> Result<()> {
     let sql = plan_to_sql(&plan)?.to_string();
     assert_eq!(
         sql,
-        "SELECT * FROM (SELECT t.a, random() AS x FROM t) WHERE (x > CAST(a AS DOUBLE))"
+        "SELECT a, x FROM (SELECT t.a, random() AS x FROM t) AS t WHERE (x > CAST(a AS DOUBLE))"
     );
-    // dialects like MySQL require aliasing subqueries
+    // MySQL can merge the derived table and evaluate rand() again in the predicate
     let unparser = Unparser::new(&MySqlDialect {});
-    let sql = unparser.plan_to_sql(&plan)?.to_string();
-    assert_eq!(
-        sql,
-        "SELECT * FROM (SELECT `t`.`a`, rand() AS `x` FROM `t`) AS `derived_projection` WHERE (`x` > CAST(`derived_projection`.`a` AS DOUBLE))"
+    let error = unparser.plan_to_sql(&plan).unwrap_err().to_string();
+    assert!(
+        error.contains("Unparsing a filter on a projection output that cannot be repeated is not supported for this dialect"),
+        "{error}"
     );
 
     Ok(())

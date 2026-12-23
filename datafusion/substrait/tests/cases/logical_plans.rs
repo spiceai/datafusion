@@ -16,10 +16,8 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
-    use datafusion::common::tree_node::TreeNode;
-    use datafusion::common::{JoinType, Result};
+    use datafusion::common::Result;
     use datafusion::dataframe::DataFrame;
-    use datafusion::logical_expr::LogicalPlan;
     use datafusion::prelude::SessionContext;
     use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
     use insta::assert_snapshot;
@@ -381,19 +379,18 @@ mod tests {
             );
 
             if tagged {
-                // A semi join keeps the primary table's value for a key the
-                // inputs disagree on. An inner join, used when a field is read
-                // from the secondary side, drops the key. A key only a
-                // secondary input has can appear in both cases, so only the
-                // conflicting key is checked. Per-field metadata is checked
-                // exactly below, and again on the optimized, physical and batch
-                // schemas.
-                let has_inner_join = plan.exists(|node| {
-                    Ok(matches!(node, LogicalPlan::Join(join) if join.join_type == JoinType::Inner))
-                })?;
+                // Each step here is an inner join, which drops a schema metadata
+                // key its inputs disagree on. In a chain, the next input then
+                // supplies the key again. Per-field metadata has no such leak and
+                // is checked exactly below, and again on the optimized, physical
+                // and batch schemas.
+                let expected_table = match file {
+                    "intersect_primary_mixed_nullability" => None,
+                    _ => Some("secondary"),
+                };
                 assert_eq!(
                     plan.schema().metadata().get("table").map(String::as_str),
-                    (!has_inner_join).then_some("data"),
+                    expected_table,
                     "schema metadata of {file}"
                 );
                 for field in plan.schema().fields() {

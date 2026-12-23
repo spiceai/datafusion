@@ -119,7 +119,8 @@ async fn intersect_rels(
 /// result does not depend on the order of the sides. The semi join
 /// [`LogicalPlanBuilder::intersect`] takes for the cases this function doesn't
 /// rewrite keeps the left value. A key only the right input's schema carries
-/// can appear in the result's schema-level metadata.
+/// can appear in the result's schema-level metadata, also after an earlier step
+/// of a chain dropped it.
 ///
 /// [Set Operation rules]: https://substrait.io/relations/logical_relations/#set-operation
 fn intersect_rel(
