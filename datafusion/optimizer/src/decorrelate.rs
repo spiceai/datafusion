@@ -11,6 +11,7 @@ use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::replace_qualified_name;
 
+use arrow::datatypes::DataType;
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
@@ -69,9 +70,11 @@ pub struct PullUpCorrelatedExpr {
     /// output columns of a pulled up scalar aggregate whose value over no rows
     /// cannot be computed, for example a nested subquery
     pub unknown_on_empty_map: HashMap<LogicalPlan, HashSet<String>>,
-    /// whether a filter decides if a scalar aggregate's row over no rows is
-    /// kept, but reads a value of `unknown_on_empty_map`
+    /// whether it is unknown if a filter keeps a scalar aggregate's row over no
+    /// rows, for example because it reads a value of `unknown_on_empty_map`
     pub filter_unknown_on_empty: bool,
+    /// whether a filter drops a scalar aggregate's row over no rows
+    pub empty_row_rejected: bool,
     /// pull up having expr, which must be evaluated after the Join
     pub pull_up_having_expr: Option<Expr>,
     /// Outer-reference conditions from a `Filter` that sits above a count-bug
@@ -140,6 +143,7 @@ impl PullUpCorrelatedExpr {
             collected_count_expr_map: HashMap::new(),
             unknown_on_empty_map: HashMap::new(),
             filter_unknown_on_empty: false,
+            empty_row_rejected: false,
             pull_up_having_expr: None,
             having_like_join_filters: Vec::new(),
             pulled_up_scalar_agg: false,
@@ -419,7 +423,8 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             LogicalPlan::Filter(plan_filter) => {
                 let subquery_filter_exprs = split_conjunction(&plan_filter.predicate);
                 for &expr in subquery_filter_exprs.iter().filter(|e| e.contains_outer()) {
-                    self.can_pull_over_aggregation &= can_pullup_over_aggregation(expr);
+                    self.can_pull_over_aggregation &=
+                        can_pullup_over_aggregation(expr, plan_filter.input.schema());
                     self.can_extend_partition_by &=
                         is_partitionable_equality(expr, plan_filter.input.schema());
                 }
@@ -437,20 +442,19 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 if let Some(values) =
                     self.collected_count_expr_map.get(&*plan_filter.input)
                 {
-                    let unknown = self.unknown_on_empty_map.get(&*plan_filter.input);
-                    let reads_unknown = subquery_filters.iter().any(|filter| {
-                        contains_subquery(filter)
-                            || filter.column_refs().iter().any(|column| {
-                                unknown.is_some_and(|names| names.contains(&column.name))
-                            })
-                    });
-                    filter_is_evaluated = !reads_unknown
-                        || rejects_empty_batch_row(
-                            &subquery_filters,
-                            plan_filter.input.schema(),
-                            values,
-                        )?;
-                    self.filter_unknown_on_empty |= !filter_is_evaluated;
+                    match keeps_empty_batch_row(
+                        &subquery_filters,
+                        plan_filter.input.schema(),
+                        values,
+                    )? {
+                        Some(true) => filter_is_evaluated = true,
+                        Some(false) => {
+                            filter_is_evaluated = true;
+                            self.empty_row_rejected = true;
+                            self.filter_unknown_on_empty = false;
+                        }
+                        None => self.filter_unknown_on_empty = true,
+                    }
                 }
                 if let Some(in_predicate) = &self.in_predicate_opt {
                     // in_predicate may be already included in the join filters, remove it from the join filters first.
@@ -566,10 +570,18 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                             plan = plan.filter(expr)?
                         }
                         let new_plan = plan.build()?;
-                        // A filter over known values was evaluated above, and it
-                        // drops the row an aggregate gives over no rows.
+                        // An evaluated filter drops the row an aggregate gives
+                        // over no rows, or is TRUE and leaves the plan as it is.
                         if !filter_is_evaluated {
                             self.carry_unknown_on_empty(&plan_filter.input, &new_plan);
+                            if let Some(values) = self
+                                .collected_count_expr_map
+                                .get(&*plan_filter.input)
+                                .cloned()
+                            {
+                                self.collected_count_expr_map
+                                    .insert(new_plan.clone(), values);
+                            }
                         }
                         self.correlated_subquery_cols_map
                             .entry(new_plan.clone())
@@ -1195,8 +1207,54 @@ fn collides_with_existing(exprs: &[Expr], candidate: &Expr) -> bool {
         .any(|expr| expr.schema_name().to_string() == candidate_name)
 }
 
-fn can_pullup_over_aggregation(expr: &Expr) -> bool {
-    split_column_equality(expr).is_some()
+/// Whether an aggregate can be grouped by the subquery column of `expr` instead.
+/// A lossy cast matches several of those groups to one outer row.
+fn can_pullup_over_aggregation(expr: &Expr, schema: &DFSchema) -> bool {
+    let Some((column_side, _)) = split_column_equality(expr) else {
+        return false;
+    };
+    match column_side {
+        Expr::Cast(Cast { expr, field }) => expr
+            .get_type(schema)
+            .is_ok_and(|from| keeps_values_distinct(&from, field.data_type())),
+        _ => true,
+    }
+}
+
+/// [`is_injective_cast`], and the other casts that coercion of a join key adds.
+fn keeps_values_distinct(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    match (from, to) {
+        (Dictionary(_, value), to) => keeps_values_distinct(value, to),
+        (from, Dictionary(_, value)) => keeps_values_distinct(from, value),
+        (from, to) if from == to || is_injective_cast(from, to) => true,
+        (Utf8 | LargeUtf8 | Utf8View, Utf8 | LargeUtf8 | Utf8View)
+        | (Binary | LargeBinary | BinaryView, Binary | LargeBinary | BinaryView)
+        | (Int8 | Int16 | UInt8 | UInt16, Float32 | Float64)
+        | (Int32 | UInt32, Float64)
+        | (Float32, Float64)
+        | (Date32, Date64 | Timestamp(..)) => true,
+        // An overflow is an error or NULL, never another value.
+        (from, Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64) => {
+            from.is_integer()
+        }
+        (
+            from,
+            Decimal32(_, scale)
+            | Decimal64(_, scale)
+            | Decimal128(_, scale)
+            | Decimal256(_, scale),
+        ) => match from {
+            Decimal32(_, from)
+            | Decimal64(_, from)
+            | Decimal128(_, from)
+            | Decimal256(_, from) => from <= scale,
+            from => from.is_integer() && *scale >= 0,
+        },
+        (Timestamp(from, None), Timestamp(to, None))
+        | (Timestamp(from, Some(_)), Timestamp(to, Some(_))) => from <= to,
+        _ => false,
+    }
 }
 
 /// Whether partitioning by the columns of `expr` keeps the rows `expr` matches
@@ -1383,17 +1441,18 @@ fn agg_exprs_evaluation_result_on_empty_batch(
     Ok(())
 }
 
-/// Whether one of the `filters` is FALSE or NULL for the row a scalar aggregate
-/// gives over no rows, which has the known `values`.
-fn rejects_empty_batch_row(
+/// Whether the `filters` keep the row a scalar aggregate gives over no rows,
+/// which has the known `values`. `None` if that is not known.
+fn keeps_empty_batch_row(
     filters: &[Expr],
     schema: &DFSchemaRef,
     values: &ExprResultMap,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let info = SimplifyContext::builder()
         .with_schema(Arc::clone(schema))
         .build();
     let simplifier = ExprSimplifier::new(info);
+    let mut keeps = Some(true);
     for filter in filters {
         let filter = filter
             .clone()
@@ -1405,26 +1464,13 @@ fn rejects_empty_batch_row(
                 _ => Ok(Transformed::no(expr)),
             })
             .data()?;
-        if let Expr::Literal(value, _) = simplifier.simplify(filter)?
-            && (value.is_null() || value == ScalarValue::Boolean(Some(false)))
-        {
-            return Ok(true);
+        match simplifier.simplify(filter)? {
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _) => {}
+            Expr::Literal(..) => return Ok(Some(false)),
+            _ => keeps = None,
         }
     }
-    Ok(false)
-}
-
-fn contains_subquery(expr: &Expr) -> bool {
-    expr.exists(|expr| {
-        Ok(matches!(
-            expr,
-            Expr::ScalarSubquery(_)
-                | Expr::Exists(_)
-                | Expr::InSubquery(_)
-                | Expr::SetComparison(_)
-        ))
-    })
-    .unwrap_or(true)
+    Ok(keeps)
 }
 
 /// The name of `expr` in the output of its projection.
@@ -1463,16 +1509,17 @@ fn proj_exprs_evaluation_result_on_empty_batch(
 
         // An expression that reads no column, like `1 AS x`, keeps its value
         // on an empty input, while the join that replaces the subquery gives
-        // it NULL for an outer row without a match. A subquery, placeholder,
-        // variable or async function call is left out: its value cannot be
-        // computed here.
+        // it NULL for an outer row without a match. The other subqueries,
+        // a placeholder, a variable and an async call are left out.
         let is_constant = !expr.any_column_refs()
             && !expr.contains_outer()
             && !expr
                 .exists(|e| {
                     Ok(match e {
-                        Expr::ScalarSubquery(_)
-                        | Expr::Exists(_)
+                        Expr::ScalarSubquery(subquery) => {
+                            !subquery.outer_ref_columns.is_empty()
+                        }
+                        Expr::Exists(_)
                         | Expr::InSubquery(_)
                         | Expr::SetComparison(_)
                         | Expr::Placeholder(_)
@@ -1564,7 +1611,6 @@ fn filter_exprs_evaluation_result_on_empty_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::DataType;
     use datafusion_expr::{col, out_ref_col};
 
     #[test]

@@ -218,6 +218,14 @@ fn build_set_comparison_subquery(
                 "ANY or ALL over a correlated aggregate with a HAVING and a volatile function"
             );
         }
+        // One HAVING would evaluate the outer filter for rows the inner one drops.
+        if let Some((_, later)) = over_aggregate.filters.split_first()
+            && later.iter().any(may_fail)
+        {
+            return not_impl_err!(
+                "ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail"
+            );
+        }
         let value = over_aggregate.outputs[0].clone();
         let (Some(having), Some(value)) = (
             over_aggregate.in_outer_query(having, outer_schema, &subquery)?,
@@ -244,6 +252,14 @@ fn build_set_comparison_subquery(
             )],
             else_expr: Some(Box::new(lit(matches!(quantifier, SetQuantifier::All)))),
         }));
+    }
+
+    // The EXISTS below evaluate the subquery once each. With values that can be
+    // NULL, different evaluations can add up to a result no single one has.
+    if subquery_schema.field(0).is_nullable() && is_volatile_plan(&subquery.subquery)? {
+        return not_impl_err!(
+            "ANY or ALL over a subquery with a volatile function and values that can be NULL"
+        );
     }
 
     let left_expr = to_outer_reference(*expr, outer_schema)?;
@@ -458,21 +474,22 @@ fn reads_input(plan: &LogicalPlan, index: usize) -> bool {
     }
 }
 
+fn may_fail(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(match e {
+            Expr::Cast(_) | Expr::ScalarFunction(_) => true,
+            Expr::BinaryExpr(binary) => {
+                matches!(binary.op, Operator::Divide | Operator::Modulo)
+            }
+            _ => false,
+        })
+    })
+    .unwrap_or(true)
+}
+
 /// Whether the SELECT list or the HAVING above the aggregate holds an
 /// expression that can fail: a division, a modulo, a cast or a function call.
 fn may_fail_above_aggregate(plan: &LogicalPlan) -> bool {
-    let may_fail = |expr: &Expr| {
-        expr.exists(|e| {
-            Ok(match e {
-                Expr::Cast(_) | Expr::ScalarFunction(_) => true,
-                Expr::BinaryExpr(binary) => {
-                    matches!(binary.op, Operator::Divide | Operator::Modulo)
-                }
-                _ => false,
-            })
-        })
-        .unwrap_or(true)
-    };
     match plan {
         LogicalPlan::Projection(projection) => {
             projection.expr.iter().any(may_fail)

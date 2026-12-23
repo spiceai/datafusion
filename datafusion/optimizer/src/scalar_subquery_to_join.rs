@@ -385,7 +385,8 @@ fn build_join(
         );
     }
 
-    let output_needs_compensation = !pull_up.having_like_join_filters.is_empty()
+    let output_needs_compensation = (!pull_up.having_like_join_filters.is_empty()
+        || pull_up.filter_unknown_on_empty)
         && match collected_count_expr_map
             .as_ref()
             .and_then(|expr_map| expr_map.get(output_name))
@@ -397,7 +398,7 @@ fn build_join(
         };
     if output_needs_compensation {
         return plan_err!(
-            "Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns, and this rewrite cannot evaluate it against both the group and the empty input without risking wrong results. Move the condition outside the subquery"
+            "Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns, a subquery or a volatile function, and this rewrite cannot evaluate it against both the group and the empty input without risking wrong results. Move the condition outside the subquery"
         );
     }
     let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)

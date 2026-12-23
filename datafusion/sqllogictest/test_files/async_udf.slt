@@ -91,7 +91,7 @@ physical_plan
 statement ok
 create table async_inner(k int, v int) as values (1, 5), (1, 10), (2, 30);
 
-query error Physical plan does not support logical expression
+query error Unsupported LATERAL subquery
 select o.k, s.x, s.c from async_inner o cross join lateral (select async_abs(-7) as x, count(*) as c from async_inner i where i.k = o.k) s order by o.k, o.v;
 
 query error Unsupported correlated scalar subquery: its output holds

@@ -813,8 +813,6 @@ fn build_join(
             Ok((new_plan, pull_up))
         };
     let (mut new_plan, mut pull_up) = rewrite(exists_sub_query)?;
-    // The rewrite without compensation does not evaluate filters.
-    let filter_unknown_on_empty = pull_up.filter_unknown_on_empty;
 
     let mut count_bug_compensation = pull_up
         .collected_count_expr_map
@@ -842,6 +840,13 @@ fn build_join(
         && !reads_agg_output
         && keys_are_bare
         && (count_bug_compensation.is_some() || pull_up.pull_up_having_expr.is_none());
+    // That rewrite reads an outer row with no match as FALSE, which is wrong if the
+    // aggregate's row over no rows can be kept.
+    let empty_row_is_lost = exists_sub_query
+        && pull_up.can_pull_up
+        && pull_up.pulled_up_scalar_agg
+        && !pull_up.empty_row_rejected
+        && (pull_up.filter_unknown_on_empty || !compensable);
     if exists_sub_query && !compensable {
         (new_plan, pull_up) = rewrite(false)?;
         count_bug_compensation = None;
@@ -849,9 +854,10 @@ fn build_join(
     if !pull_up.can_pull_up {
         return Ok(None);
     }
-    // An outer row with no match would be read as if the filter were FALSE.
-    if exists_sub_query && filter_unknown_on_empty {
-        return Ok(None);
+    if empty_row_is_lost {
+        return plan_err!(
+            "Unsupported correlated EXISTS subquery: a HAVING or filter above its aggregate cannot be evaluated for an outer row with no match"
+        );
     }
     // TODO(#24960): stopgap until count-bug compensation covers `IN`/`NOT IN`.
     // The subquery stays correlated unless an outer row with no match gets the
@@ -862,31 +868,31 @@ fn build_join(
             JoinType::LeftMark => !needs_null_aware_mark,
             _ => false,
         };
-        let count_bug_is_harmless = match rewrite(true) {
-            // The value over no rows is not known.
-            Ok((plan, pull_up))
-                if pull_up.filter_unknown_on_empty
-                    || pull_up.unknown_on_empty_map.get(&plan).is_some_and(
+        let count_bug_is_harmless =
+            match rewrite(true) {
+                // The value over no rows is not known.
+                Ok((plan, pull_up))
+                    if pull_up.unknown_on_empty_map.get(&plan).is_some_and(
                         |unknown| unknown.contains(subquery.schema().field(0).name()),
                     ) =>
-            {
-                false
-            }
-            Ok((plan, pull_up)) => pull_up
-                .collected_count_expr_map
-                .get(&plan)
-                .filter(|m| !m.is_empty())
-                .is_none_or(|empty_input_values| {
-                    null_reads_as_false
+                {
+                    false
+                }
+                Ok((plan, pull_up)) => pull_up
+                    .collected_count_expr_map
+                    .get(&plan)
+                    .filter(|m| !m.is_empty())
+                    .is_none_or(|empty_input_values| {
+                        null_reads_as_false
                         && empty_input_values
                             .get(subquery.schema().field(0).name())
                             .is_some_and(|value| {
                                 matches!(value, Expr::Literal(v, _) if v.is_null())
                             })
-                }),
-            // Count-bug handling errors on some shapes it cannot compensate.
-            Err(_) => false,
-        };
+                    }),
+                // Count-bug handling errors on some shapes it cannot compensate.
+                Err(_) => false,
+            };
         if !count_bug_is_harmless {
             return Ok(None);
         }
