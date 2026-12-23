@@ -146,10 +146,34 @@ set datafusion.optimizer.enable_eager_aggregation = true;
 query TT
 EXPLAIN SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND a NOT IN (SELECT x FROM nd WHERE y = nt.b);
 ----
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN __eager_m0_0@0 IS NOT NULL THEN __eager_m0_0@0 ELSE 0 END as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[__eager_m0_0]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[__eager_m0_0]
+05)--------HashJoinExec: mode=CollectLeft, join_type=RightAnti, accumulator=MinMaxLeftAccumulator, on=[(x@0, a@0), (y@1, b@1)], null_aware
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------AggregateExec: mode=FinalPartitioned, gby=[a@0 as a, b@1 as b], aggr=[__eager_p0_0]
+08)------------RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=4
+09)--------------AggregateExec: mode=Partial, gby=[a@0 as a, b@1 as b], aggr=[__eager_p0_0]
+10)----------------FilterExec: a@0 IN (SET) ([0, 1, 2]) AND b@1 IN (SET) ([0, 1, 2, 3])
+11)------------------DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 0]
 
 query TT
 EXPLAIN SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND (a, b) NOT IN (SELECT x, y FROM nd);
 ----
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN __eager_m0_0@0 IS NOT NULL THEN __eager_m0_0@0 ELSE 0 END as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[__eager_m0_0]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[__eager_m0_0]
+05)--------HashJoinExec: mode=CollectLeft, join_type=RightAnti, accumulator=MinMaxLeftAccumulator, on=[(x@0, a@0), (y@1, b@1)], null_aware(value_keys=2)
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------AggregateExec: mode=FinalPartitioned, gby=[a@0 as a, b@1 as b], aggr=[__eager_p0_0]
+08)------------RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=4
+09)--------------AggregateExec: mode=Partial, gby=[a@0 as a, b@1 as b], aggr=[__eager_p0_0]
+10)----------------FilterExec: a@0 IN (SET) ([0, 1, 2]) AND b@1 IN (SET) ([0, 1, 2, 3])
+11)------------------DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 0]
 
 query I
 SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND a NOT IN (SELECT x FROM nd WHERE y = nt.b);
