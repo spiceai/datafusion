@@ -181,8 +181,10 @@ fn grow_limit(window: &BoundedWindowAggExec, ctx: &mut TraverseState) -> bool {
     }
 
     // finish grow
-    ctx.max_lookahead(ctx.lookahead + max_rel);
-    true
+    ctx.max_lookahead(ctx.lookahead.saturating_add(max_rel));
+    // A limit that overflows with the lookahead bounds nothing.
+    let limit = ctx.limit.unwrap_or(0);
+    limit.checked_add(ctx.lookahead).is_some()
 }
 
 fn apply_limit(
