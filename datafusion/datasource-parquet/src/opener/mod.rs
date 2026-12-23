@@ -57,7 +57,7 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
+use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking, TryCastExpr};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -1352,7 +1352,7 @@ impl RowGroupsPrunedParquetOpen {
         } = self;
         let FiltersPreparedParquetOpen {
             loaded,
-            pruning_predicate: _,
+            pruning_predicate,
             page_pruning_predicate,
         } = prepared;
         let MetadataLoadedParquetOpen {
@@ -1364,8 +1364,20 @@ impl RowGroupsPrunedParquetOpen {
         let file_metadata = Arc::clone(reader_metadata.metadata());
         let rg_metadata = file_metadata.row_groups();
 
+        // A TRY_CAST in the predicate returns NULL for a value it cannot convert.
+        // Such a row does not pass, but its row group can count as fully matched,
+        // because the statistics of the columns do not show it.
+        let has_try_cast = pruning_predicate.is_some_and(|predicate| {
+            predicate
+                .orig_expr()
+                .exists(|expr| Ok(expr.is::<TryCastExpr>()))
+                .unwrap_or(true)
+        });
+
         // Prune by limit if limit is set and limit order is not sensitive
-        if let (Some(limit), false) = (prepared.limit, prepared.preserve_order) {
+        if let (Some(limit), false, false) =
+            (prepared.limit, prepared.preserve_order, has_try_cast)
+        {
             row_groups.prune_by_limit(limit, rg_metadata, &prepared.file_metrics);
         }
 
