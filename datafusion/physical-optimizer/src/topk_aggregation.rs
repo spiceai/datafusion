@@ -26,7 +26,9 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::aggregates::LimitOptions;
-use datafusion_physical_plan::aggregates::{AggregateExec, topk_types_supported};
+use datafusion_physical_plan::aggregates::{
+    AggregateExec, AggregateInputMode, topk_types_supported,
+};
 use datafusion_physical_plan::execution_plan::CardinalityEffect;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
@@ -142,7 +144,14 @@ impl TopKAggregation {
                     limit,
                 ) {
                     None => cardinality_preserved = false,
-                    Some(plan) => return Ok(Transformed::yes(plan)),
+                    Some(plan) => {
+                        // An aggregate below the first stage of this one has to
+                        // return all its groups.
+                        if aggr.mode().input_mode() == AggregateInputMode::Raw {
+                            cardinality_preserved = false;
+                        }
+                        return Ok(Transformed::yes(plan));
+                    }
                 }
             } else if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
                 let Some(src_col) = proj
