@@ -1032,3 +1032,63 @@ LIMIT 2;
 
 statement ok
 DROP TABLE topk_computed_alias;
+
+# The limit must not reach an aggregate below the one the sort reads: two groups
+# with the same MIN are one row of the DISTINCT.
+statement ok
+CREATE TABLE topk_nested(k BIGINT, x BIGINT) AS VALUES (1, 10), (2, 10), (3, 5), (4, 1), (5, 1);
+
+query I
+SELECT DISTINCT m FROM (SELECT k, min(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m LIMIT 2;
+----
+1
+5
+
+query I
+SELECT DISTINCT m FROM (SELECT k, max(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m DESC NULLS LAST LIMIT 2;
+----
+10
+5
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+query I
+SELECT DISTINCT m FROM (SELECT k, min(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m LIMIT 2;
+----
+1
+5
+
+query I
+SELECT DISTINCT m FROM (SELECT k, max(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m DESC NULLS LAST LIMIT 2;
+----
+10
+5
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+# Only the outer aggregate has `lim`.
+query TT
+EXPLAIN SELECT DISTINCT m FROM (SELECT k, min(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m LIMIT 2;
+----
+physical_plan
+01)SortExec: TopK(fetch=2), expr=[m@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--AggregateExec: mode=Single, gby=[m@0 as m], aggr=[], lim=[2]
+03)----ProjectionExec: expr=[min(topk_nested.x)@1 as m]
+04)------AggregateExec: mode=Single, gby=[k@0 as k], aggr=[min(topk_nested.x)]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+set datafusion.explain.physical_plan_only = false;
+
+statement ok
+drop table topk_nested;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
