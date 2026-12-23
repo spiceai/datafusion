@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::vec::IntoIter;
 
 use super::ProjectionMapping;
-use crate::expressions::Literal;
+use crate::expressions::{Column, Literal};
 use crate::physical_expr::add_offset_to_expr;
 use crate::projection::ProjectionTargets;
 use crate::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr, PhysicalSortRequirement};
@@ -184,6 +184,15 @@ pub struct EquivalenceClass {
 }
 
 impl EquivalenceClass {
+    /// Keeps what still holds on a join side whose unmatched rows are padded
+    /// with NULLs: padded columns stay equal to each other, but constants and
+    /// computed members do not (`coalesce(a, 0)` is 0 where `a` is NULL).
+    fn null_pad(&mut self) {
+        self.constant = None;
+        self.exprs
+            .retain(|expr| expr.downcast_ref::<Column>().is_some());
+    }
+
     // Create a new equivalence class from a pre-existing collection.
     pub fn new(exprs: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>) -> Self {
         let mut class = Self::default();
@@ -788,12 +797,29 @@ impl EquivalenceGroup {
         let group = match join_type {
             JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right => {
                 let mut result = Self::new(
-                    self.iter().cloned().chain(
-                        right_equivalences
-                            .iter()
-                            .map(|cls| cls.try_with_offset(left_size as _))
-                            .collect::<Result<Vec<_>>>()?,
-                    ),
+                    self.iter()
+                        .cloned()
+                        .map(|mut cls| {
+                            if matches!(join_type, JoinType::Right | JoinType::Full) {
+                                cls.null_pad();
+                            }
+                            cls
+                        })
+                        .chain(
+                            right_equivalences
+                                .iter()
+                                .map(|cls| {
+                                    let mut cls = cls.try_with_offset(left_size as _)?;
+                                    if matches!(
+                                        join_type,
+                                        JoinType::Left | JoinType::Full
+                                    ) {
+                                        cls.null_pad();
+                                    }
+                                    Ok(cls)
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        ),
                 );
                 // In we have an inner join, expressions in the "on" condition
                 // are equal in the resulting table.
@@ -1242,6 +1268,68 @@ mod tests {
         let second_normalized = projected.normalize_expr(col("b+c", &projected_schema)?);
 
         assert!(first_normalized.eq(&second_normalized));
+
+        Ok(())
+    }
+
+    /// An outer join pads the unmatched rows of a side with NULLs. Columns of
+    /// that side stay equal to each other, but its constants and computed
+    /// equalities do not hold in the join output.
+    #[test]
+    fn test_join_null_pads_optional_side() -> Result<()> {
+        let fields = ["a", "b", "c", "d", "e", "a", "b", "c", "d", "e"]
+            .map(|name| Field::new(name, DataType::Int32, true));
+        let schema = Arc::new(Schema::new(fields.to_vec()));
+        let column = |index: usize| {
+            Arc::new(Column::new(schema.field(index).name(), index))
+                as Arc<dyn PhysicalExpr>
+        };
+        let plus_one =
+            |index: usize| binary(column(index), Operator::Plus, lit(1), schema.as_ref());
+
+        // `a` is constant, `b = 10`, `c = d`, `e = c + 1`
+        let mut side = EquivalenceGroup::default();
+        side.add_constant(ConstExpr::from(column(0)));
+        side.add_equal_conditions(column(1), lit(10));
+        side.add_equal_conditions(column(2), column(3));
+        side.add_equal_conditions(column(4), plus_one(2)?);
+
+        let all_columns =
+            ProjectionMapping::from_indices(&(0..10).collect::<Vec<_>>(), &schema)?;
+        for (join_type, left_holds, right_holds) in [
+            (JoinType::Inner, true, true),
+            (JoinType::Left, true, false),
+            (JoinType::Right, false, true),
+            (JoinType::Full, false, false),
+        ] {
+            let joined = side.join(&side, &join_type, 5, &[])?;
+            for (offset, holds) in [(0, left_holds), (5, right_holds)] {
+                assert_eq!(
+                    joined.exprs_equal(&column(offset + 4), &plus_one(offset + 2)?),
+                    holds,
+                    "e = c + 1 at offset {offset}, {join_type}: {joined}"
+                );
+            }
+            // A projection rebuilds the classes from their expressions.
+            for group in [&joined, &joined.project(&all_columns)] {
+                assert_eq!(
+                    group.is_expr_constant(&column(0)).is_some(),
+                    left_holds,
+                    "a, {join_type}: {group}"
+                );
+                for (offset, holds) in [(0, left_holds), (5, right_holds)] {
+                    assert_eq!(
+                        group.is_expr_constant(&column(offset + 1)).is_some(),
+                        holds,
+                        "b at offset {offset}, {join_type}: {group}"
+                    );
+                    assert!(
+                        group.exprs_equal(&column(offset + 2), &column(offset + 3)),
+                        "c = d at offset {offset}, {join_type}: {group}"
+                    );
+                }
+            }
+        }
 
         Ok(())
     }
