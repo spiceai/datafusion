@@ -69,6 +69,9 @@ pub struct PullUpCorrelatedExpr {
     /// output columns of a pulled up scalar aggregate whose value over no rows
     /// cannot be computed, for example a nested subquery
     pub unknown_on_empty_map: HashMap<LogicalPlan, HashSet<String>>,
+    /// whether a filter decides if a scalar aggregate's row over no rows is
+    /// kept, but reads a value of `unknown_on_empty_map`
+    pub filter_unknown_on_empty: bool,
     /// pull up having expr, which must be evaluated after the Join
     pub pull_up_having_expr: Option<Expr>,
     /// Outer-reference conditions from a `Filter` that sits above a count-bug
@@ -136,6 +139,7 @@ impl PullUpCorrelatedExpr {
             need_handle_count_bug: false,
             collected_count_expr_map: HashMap::new(),
             unknown_on_empty_map: HashMap::new(),
+            filter_unknown_on_empty: false,
             pull_up_having_expr: None,
             having_like_join_filters: Vec::new(),
             pulled_up_scalar_agg: false,
@@ -424,20 +428,30 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                         self.correlated_filters.push((*expr).clone());
                     }
                 }
-                let (mut join_filters, subquery_filters) =
+                let (mut join_filters, mut subquery_filters) =
                     find_join_exprs(subquery_filter_exprs);
-                let filter_is_evaluated = self
-                    .collected_count_expr_map
-                    .contains_key(&*plan_filter.input)
-                    && self
-                        .unknown_on_empty_map
-                        .get(&*plan_filter.input)
-                        .is_none_or(|unknown| {
-                            subquery_filters
-                                .iter()
-                                .flat_map(|expr| expr.column_refs())
-                                .all(|column| !unknown.contains(&column.name))
-                        });
+                // A filter that is TRUE keeps the row an aggregate gives over no
+                // rows, so its values over no rows stay known.
+                subquery_filters.retain(|expr| *expr != lit(true));
+                let mut filter_is_evaluated = false;
+                if let Some(values) =
+                    self.collected_count_expr_map.get(&*plan_filter.input)
+                {
+                    let unknown = self.unknown_on_empty_map.get(&*plan_filter.input);
+                    let reads_unknown = subquery_filters.iter().any(|filter| {
+                        contains_subquery(filter)
+                            || filter.column_refs().iter().any(|column| {
+                                unknown.is_some_and(|names| names.contains(&column.name))
+                            })
+                    });
+                    filter_is_evaluated = !reads_unknown
+                        || rejects_empty_batch_row(
+                            &subquery_filters,
+                            plan_filter.input.schema(),
+                            values,
+                        )?;
+                    self.filter_unknown_on_empty |= !filter_is_evaluated;
+                }
                 if let Some(in_predicate) = &self.in_predicate_opt {
                     // in_predicate may be already included in the join filters, remove it from the join filters first.
                     join_filters = remove_duplicated_filter(join_filters, in_predicate)?;
@@ -1367,6 +1381,50 @@ fn agg_exprs_evaluation_result_on_empty_batch(
         expr_result_map_for_count_bug.insert(e.schema_name().to_string(), result_expr);
     }
     Ok(())
+}
+
+/// Whether one of the `filters` is FALSE or NULL for the row a scalar aggregate
+/// gives over no rows, which has the known `values`.
+fn rejects_empty_batch_row(
+    filters: &[Expr],
+    schema: &DFSchemaRef,
+    values: &ExprResultMap,
+) -> Result<bool> {
+    let info = SimplifyContext::builder()
+        .with_schema(Arc::clone(schema))
+        .build();
+    let simplifier = ExprSimplifier::new(info);
+    for filter in filters {
+        let filter = filter
+            .clone()
+            .transform_up(|expr| match &expr {
+                Expr::Column(column) => Ok(match values.get(&column.name) {
+                    Some(value) => Transformed::yes(value.clone()),
+                    None => Transformed::no(expr),
+                }),
+                _ => Ok(Transformed::no(expr)),
+            })
+            .data()?;
+        if let Expr::Literal(value, _) = simplifier.simplify(filter)?
+            && (value.is_null() || value == ScalarValue::Boolean(Some(false)))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn contains_subquery(expr: &Expr) -> bool {
+    expr.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::ScalarSubquery(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+        ))
+    })
+    .unwrap_or(true)
 }
 
 /// The name of `expr` in the output of its projection.

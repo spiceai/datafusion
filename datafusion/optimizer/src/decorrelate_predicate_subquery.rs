@@ -813,6 +813,8 @@ fn build_join(
             Ok((new_plan, pull_up))
         };
     let (mut new_plan, mut pull_up) = rewrite(exists_sub_query)?;
+    // The rewrite without compensation does not evaluate filters.
+    let filter_unknown_on_empty = pull_up.filter_unknown_on_empty;
 
     let mut count_bug_compensation = pull_up
         .collected_count_expr_map
@@ -847,6 +849,10 @@ fn build_join(
     if !pull_up.can_pull_up {
         return Ok(None);
     }
+    // An outer row with no match would be read as if the filter were FALSE.
+    if exists_sub_query && filter_unknown_on_empty {
+        return Ok(None);
+    }
     // TODO(#24960): stopgap until count-bug compensation covers `IN`/`NOT IN`.
     // The subquery stays correlated unless an outer row with no match gets the
     // right answer anyway.
@@ -857,6 +863,15 @@ fn build_join(
             _ => false,
         };
         let count_bug_is_harmless = match rewrite(true) {
+            // The value over no rows is not known.
+            Ok((plan, pull_up))
+                if pull_up.filter_unknown_on_empty
+                    || pull_up.unknown_on_empty_map.get(&plan).is_some_and(
+                        |unknown| unknown.contains(subquery.schema().field(0).name()),
+                    ) =>
+            {
+                false
+            }
             Ok((plan, pull_up)) => pull_up
                 .collected_count_expr_map
                 .get(&plan)

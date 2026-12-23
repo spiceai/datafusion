@@ -9,7 +9,9 @@
 use crate::utils::{NamePreserver, merge_into_schema};
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     Column, DFSchema, ExprSchema, Result, ScalarValue, not_impl_err, plan_err,
 };
@@ -164,6 +166,7 @@ fn build_set_comparison_subquery(
     // keep the EXISTS form. So do expressions that can fail above the aggregate,
     // which this form evaluates over no input and for groups the HAVING drops.
     if scalar_allowed
+        && !is_volatile_plan(&subquery.subquery)?
         && let Some((having, one_row)) = split_having_over_one_row(&subquery.subquery)
         && !having.contains_outer()
         && expr_reads_input(&having, &one_row)
@@ -209,6 +212,12 @@ fn build_set_comparison_subquery(
         && let Some(over_aggregate) = OverAggregate::try_new(&subquery.subquery)
         && let Some(having) = over_aggregate.having()
     {
+        // The HAVING and the value would be read from different evaluations.
+        if is_volatile_plan(&subquery.subquery)? {
+            return not_impl_err!(
+                "ANY or ALL over a correlated aggregate with a HAVING and a volatile function"
+            );
+        }
         let value = over_aggregate.outputs[0].clone();
         let (Some(having), Some(value)) = (
             over_aggregate.in_outer_query(having, outer_schema, &subquery)?,
@@ -477,6 +486,18 @@ fn may_fail_above_aggregate(plan: &LogicalPlan) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `plan` or a subquery in it calls a volatile function.
+fn is_volatile_plan(plan: &LogicalPlan) -> Result<bool> {
+    let mut volatile = false;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            volatile |= expr.is_volatile();
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    Ok(volatile)
 }
 
 fn is_subquery(expr: &Expr) -> bool {

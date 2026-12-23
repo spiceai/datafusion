@@ -103,6 +103,15 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
 
+    // An outer row with no match would get NULL for an output whose value over
+    // no rows is not known.
+    if pull_up
+        .unknown_on_empty_map
+        .contains_key(&rewritten_subquery)
+    {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+
     // The correlation predicates (extracted from the subquery's WHERE) become
     // the rewritten join's ON clause. See below for discussion of how the
     // user's original ON clause is handled.
