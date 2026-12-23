@@ -4897,6 +4897,24 @@ impl Join {
         })
     }
 
+    /// How many leading `on` pairs compare `NOT IN` values, 0 for a join that
+    /// is not null-aware. A plan converter must keep the NULL rules of these
+    /// pairs or refuse the join.
+    pub fn null_aware_value_key_count(&self) -> Result<usize> {
+        if !self.null_aware {
+            return Ok(0);
+        }
+        match (self.null_aware_value_keys, self.on.len()) {
+            // An unset count is allowed for a single key.
+            (0, 1) => Ok(1),
+            (count, keys) if (1..=keys).contains(&count) => Ok(count),
+            (count, keys) => plan_err!(
+                "null_aware {} join has {count} value keys and {keys} equi-join keys",
+                self.join_type
+            ),
+        }
+    }
+
     /// Sets the number of `NOT IN` value keys of a null-aware join, see
     /// [`Self::null_aware_value_keys`].
     pub fn with_null_aware_value_keys(mut self, null_aware_value_keys: usize) -> Self {

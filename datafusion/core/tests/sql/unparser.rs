@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::Result;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::optimizer::{
     OptimizerRule, single_distinct_to_groupby::SingleDistinctToGroupBy,
@@ -1182,7 +1182,7 @@ async fn test_optimized_plan_roundtrip_count_distinct() -> Result<()> {
 
         let expected = sort_batches(&ctx, ctx.sql(sql).await?.collect().await?).await?;
         let actual_df = ctx.sql(&unparsed).await.map_err(|e| {
-            datafusion_common::DataFusionError::Context(
+            DataFusionError::Context(
                 format!("unparsed SQL failed to plan: {unparsed}"),
                 Box::new(e),
             )
@@ -1293,4 +1293,129 @@ async fn unparsed_is_not_distinct_from_join_matches_nulls() -> Result<()> {
     let actual = sorted_lines(&ctx, &unparsed).await?;
     assert_eq!(actual, expected, "unparsed to: {unparsed}");
     Ok(())
+}
+
+/// The optimizer plans a `NOT IN` over nullable values as a null-aware join.
+/// Its unparsed SQL must keep the NULL rules or be refused. The expected rows
+/// come from SQLite.
+#[tokio::test]
+async fn unparsed_null_aware_joins_keep_the_null_rules() -> Result<()> {
+    let ctx = SessionContext::new();
+    for (table, values) in [
+        ("o", "(1, 10), (2, 20), (3, 40), (4, NULL), (NULL, 20)"),
+        ("i", "(1, NULL), (1, 11), (2, 30), (3, 40), (NULL, 20)"),
+        ("n", "(1, 10), (2, 30)"),
+    ] {
+        ctx.sql(&format!(
+            "CREATE TABLE {table} (k INT, v INT) AS VALUES {values}"
+        ))
+        .await?
+        .collect()
+        .await?;
+    }
+
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "SELECT o.k, o.v FROM o WHERE o.v NOT IN (SELECT i.v FROM i)",
+            &[],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE o.v NOT IN (SELECT n.v FROM n)",
+            &["2,20", "3,40", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+            &["2,20", "4,", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE o.v NOT IN (SELECT i.v FROM i WHERE i.k < o.k)",
+            &["1,10", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE o.v + 1 NOT IN (SELECT i.v FROM i WHERE i.k = o.k AND i.v > 10)",
+            &["2,20", "3,40", "4,", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE 30 NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+            &["3,40", "4,", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE o.v NOT IN (SELECT i.v FROM i ORDER BY i.k DESC NULLS LAST, i.v LIMIT 2)",
+            &["1,10", "2,20", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE (o.k, o.v) NOT IN (SELECT i.k, i.v FROM i)",
+            &[],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE (o.k, o.v) NOT IN (SELECT n.k, n.v FROM n)",
+            &["2,20", "3,40", "4,", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE (o.k, o.v) NOT IN (SELECT i.k, i.v FROM i WHERE i.v > o.v)",
+            &["1,10", "2,20", "3,40", "4,", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE o.k = 1 OR o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+            &["1,10", "2,20", "4,", ",20"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE (o.v IN (SELECT i.v FROM i WHERE i.k = o.k)) IS NULL",
+            &["1,10"],
+        ),
+        (
+            "SELECT o.k, o.v FROM o WHERE (o.v IN (SELECT i.v FROM i)) IS NOT TRUE",
+            &["1,10", "4,"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    let mut null_aware_plans = 0;
+    for (query, expected) in cases {
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        let plan = ctx.sql(query).await?.into_optimized_plan()?;
+        null_aware_plans += usize::from(plan.to_string().contains("null_aware"));
+        let native = csv_rows(&ctx, query).await?;
+        assert_eq!(native, expected, "{query}");
+        let unparsed = match plan_to_sql(&plan) {
+            Ok(sql) => sql.to_string(),
+            Err(e) => {
+                failures.push(format!("{query}\n  refused: {e}"));
+                continue;
+            }
+        };
+        match csv_rows(&ctx, &unparsed).await {
+            Ok(actual) if actual == expected => {}
+            actual => failures.push(format!(
+                "{query}\n  unparsed to: {unparsed}\n  expected: {expected:?}\n  actual:   {actual:?}"
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    assert_eq!(null_aware_plans, cases.len());
+
+    // `EXISTS` cannot return the NULL that this filter can read.
+    let query =
+        "SELECT o.k FROM o WHERE o.k = 1 OR (o.k, o.v) NOT IN (SELECT i.k, i.v FROM i)";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let error = plan_to_sql(&plan).unwrap_err();
+    assert!(
+        matches!(error.find_root(), DataFusionError::NotImplemented(_)),
+        "{error}"
+    );
+    Ok(())
+}
+
+async fn csv_rows(ctx: &SessionContext, sql: &str) -> Result<Vec<String>> {
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let mut writer = arrow::csv::WriterBuilder::new()
+        .with_header(false)
+        .build(Vec::new());
+    for batch in &batches {
+        writer.write(batch)?;
+    }
+    let text = String::from_utf8(writer.into_inner()).unwrap();
+    let mut rows: Vec<String> = text.lines().map(str::to_string).collect();
+    rows.sort_unstable();
+    Ok(rows)
 }

@@ -5628,9 +5628,6 @@ impl Unparser<'_> {
                     | JoinType::RightSemi
                     | JoinType::RightAnti
                     | JoinType::RightMark => {
-                        let subquery =
-                            self.build_exists_subquery(right_plan.as_ref(), join)?;
-
                         let negated = match join.join_type {
                             JoinType::LeftSemi
                             | JoinType::RightSemi
@@ -5639,10 +5636,11 @@ impl Unparser<'_> {
                             JoinType::LeftAnti | JoinType::RightAnti => true,
                             _ => unreachable!(),
                         };
-                        let exists_expr = ast::Expr::Exists {
-                            subquery: Box::new(subquery),
+                        let exists_expr = self.exists_join_predicate(
+                            right_plan.as_ref(),
+                            join,
                             negated,
-                        };
+                        )?;
 
                         match join.join_type {
                             JoinType::LeftMark | JoinType::RightMark => {
@@ -8087,6 +8085,55 @@ impl Unparser<'_> {
         Ok(Some((alias, Arc::clone(&alias.input))))
     }
 
+    /// The predicate an EXISTS-style join stands for: `[NOT] EXISTS`, or
+    /// `[NOT] IN` for a null-aware join, whose result is NULL when only a NULL
+    /// keeps the value from matching.
+    fn exists_join_predicate(
+        &self,
+        right_plan: &LogicalPlan,
+        join: &Join,
+        negated: bool,
+    ) -> Result<ast::Expr> {
+        let value_keys = join.null_aware_value_key_count()?;
+        let is_mark = matches!(join.join_type, JoinType::LeftMark | JoinType::RightMark);
+        // A filter drops NULL and FALSE alike, so `NOT EXISTS` can stand for a
+        // tuple `NOT IN`. A mark can be read as NULL, which `EXISTS` never is.
+        if value_keys > 1 && is_mark {
+            return not_impl_err!(
+                "Unparsing a multi-column IN or NOT IN whose NULL result can be observed is not supported"
+            );
+        }
+        let subquery =
+            Box::new(self.build_exists_subquery(right_plan, join, value_keys)?);
+        if value_keys != 1 {
+            return Ok(ast::Expr::Exists { subquery, negated });
+        }
+        let (value, _) = Self::probe_and_build_keys(join, &join.on[0]);
+        let predicate = ast::Expr::InSubquery {
+            expr: Box::new(self.expr_to_sql(value)?),
+            subquery,
+            negated,
+        };
+        // The mark can be an operand, as in `mark IS NULL`.
+        Ok(if is_mark {
+            ast::Expr::Nested(Box::new(predicate))
+        } else {
+            predicate
+        })
+    }
+
+    /// The probe and build sides of an equi-join pair of an EXISTS-style join.
+    fn probe_and_build_keys<'b>(
+        join: &Join,
+        (left, right): &'b (Expr, Expr),
+    ) -> (&'b Expr, &'b Expr) {
+        if Self::swaps_join_inputs(join.join_type) {
+            (right, left)
+        } else {
+            (left, right)
+        }
+    }
+
     /// Builds the body of an `EXISTS` subquery for a semi/anti/mark join.
     ///
     /// The build (right) side is unparsed as a complete, self-contained
@@ -8100,6 +8147,7 @@ impl Unparser<'_> {
         &self,
         right_plan: &LogicalPlan,
         join: &Join,
+        null_aware_value_keys: usize,
     ) -> Result<ast::Query> {
         // Checked before any of the body is built: this refusal is about the
         // correlation's qualifiers alone, and holds whether or not a bound is
@@ -8201,10 +8249,15 @@ impl Unparser<'_> {
             query_builder = QueryBuilder::default();
         }
 
-        // `EXISTS` only needs `SELECT 1`; DISTINCT would be redundant.
-        select.projection = vec![ast::SelectItem::UnnamedExpr(ast::Expr::value(
-            ast::Value::Number("1".to_string(), false),
-        ))];
+        // `EXISTS` only needs `SELECT 1`, `IN` the compared value; DISTINCT would
+        // be redundant.
+        let output = if null_aware_value_keys == 1 {
+            let (_, value) = Self::probe_and_build_keys(join, &join.on[0]);
+            self.expr_to_sql(value)?
+        } else {
+            ast::Expr::value(ast::Value::Number("1".to_string(), false))
+        };
+        select.projection = vec![ast::SelectItem::UnnamedExpr(output)];
         select.distinct = None;
 
         // AND the correlated join predicates — the `ON` equalities plus any
@@ -8212,7 +8265,16 @@ impl Unparser<'_> {
         let predicates = join.filter.iter().cloned().chain(
             join.on
                 .iter()
-                .map(|(l, r)| join_key_match(l, r, join.null_equality)),
+                .enumerate()
+                // `IN` itself compares its single value.
+                .filter(|(i, _)| null_aware_value_keys != 1 || *i > 0)
+                .map(|(i, (l, r))| {
+                    if i < null_aware_value_keys {
+                        not_in_key_match(l, r)
+                    } else {
+                        join_key_match(l, r, join.null_equality)
+                    }
+                }),
         );
         for predicate in predicates {
             let predicate = self.expr_to_sql(&predicate)?;
@@ -9911,6 +9973,15 @@ fn join_key_match(left: &Expr, right: &Expr, null_equality: NullEquality) -> Exp
             Box::new(right.clone()),
         )),
     }
+}
+
+/// True unless `left = right` is FALSE: a row that compares as NULL keeps `NOT IN`
+/// from being true, as a match does.
+fn not_in_key_match(left: &Expr, right: &Expr) -> Expr {
+    left.clone()
+        .eq(right.clone())
+        .or(left.clone().is_null())
+        .or(right.clone().is_null())
 }
 
 /// How many relations of each name `plan` introduces, keyed by `key`: its scans

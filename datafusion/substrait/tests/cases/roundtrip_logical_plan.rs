@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::utils::test::read_json;
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::config::Dialect;
 use datafusion::functions_nested::map::map;
 use datafusion::logical_expr::{
@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 use std::mem::size_of_val;
 
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit,
+    DataType, Field, FieldRef, Int32Type, IntervalUnit, Schema, TimeUnit,
 };
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DFSchemaRef, Spans, not_impl_err, plan_err};
@@ -1229,6 +1229,78 @@ async fn roundtrip_not_exists_filter_left_anti_join() -> Result<()> {
       TableScan: book projection=[isbn]
     "
             );
+    Ok(())
+}
+
+/// A `NOT IN` over nullable values keeps its NULL rules in the anti join's
+/// expression. The expected rows come from SQLite.
+#[tokio::test]
+async fn roundtrip_null_aware_anti_join() -> Result<()> {
+    let ctx = SessionContext::new();
+    for (table, values) in [
+        ("o", "(1, 10), (2, 20), (3, 40), (4, NULL), (NULL, 20)"),
+        ("i", "(1, NULL), (1, 11), (2, 30), (3, 40), (NULL, 20)"),
+        ("n", "(1, 10), (2, 30)"),
+    ] {
+        ctx.sql(&format!(
+            "CREATE TABLE {table} (k INT, v INT) AS VALUES {values}"
+        ))
+        .await?
+        .collect()
+        .await?;
+    }
+
+    type Row = (Option<i32>, Option<i32>);
+    let cases: &[(&str, &[Row])] = &[
+        ("o.v NOT IN (SELECT i.v FROM i)", &[]),
+        (
+            "o.v NOT IN (SELECT n.v FROM n)",
+            &[(None, Some(20)), (Some(2), Some(20)), (Some(3), Some(40))],
+        ),
+        (
+            "o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+            &[(None, Some(20)), (Some(2), Some(20)), (Some(4), None)],
+        ),
+        (
+            "o.v NOT IN (SELECT i.v FROM i WHERE i.k < o.k)",
+            &[(None, Some(20)), (Some(1), Some(10))],
+        ),
+        ("(o.k, o.v) NOT IN (SELECT i.k, i.v FROM i)", &[]),
+        (
+            "(o.k, o.v) NOT IN (SELECT n.k, n.v FROM n)",
+            &[
+                (None, Some(20)),
+                (Some(2), Some(20)),
+                (Some(3), Some(40)),
+                (Some(4), None),
+            ],
+        ),
+    ];
+    for (predicate, expected) in cases {
+        let query = format!("SELECT o.k, o.v FROM o WHERE {predicate}");
+        let plan = ctx.sql(&query).await?.into_optimized_plan()?;
+        assert!(plan.to_string().contains("null_aware"), "{plan}");
+        let proto = to_substrait_plan(&plan, &ctx.state())?;
+        let plan = from_substrait_plan(&ctx.state(), &proto).await?;
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        let mut rows: Vec<Row> = vec![];
+        for batch in &batches {
+            let k = batch.column(0).as_primitive::<Int32Type>();
+            let v = batch.column(1).as_primitive::<Int32Type>();
+            rows.extend(k.iter().zip(v.iter()));
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, *expected, "{query}");
+    }
+
+    // The filter reads the NULL of the mark column, which would be lost.
+    let query = "SELECT o.k FROM o WHERE (o.v IN (SELECT i.v FROM i)) IS NULL";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let error = to_substrait_plan(&plan, &ctx.state()).unwrap_err();
+    assert!(
+        error.to_string().contains("null_aware LeftMark join"),
+        "{error}"
+    );
     Ok(())
 }
 
