@@ -239,7 +239,7 @@ A change that adds, drops or upstreams a patch updates its row here.
 | spiceai/datafusion#257 bddf3056b | fix(unparser): correctly handle NULL rows in INTERSECT/EXCEPT (refs spiceai/spiceai#14941) | present |  |
 | spiceai/datafusion#258 63df51067 | feat(common-runtime): mark waits on remote I/O with IoWaitExt and an IoWaitHook | present |  |
 | spiceai/datafusion#259 72cdbc610 | fix(expr): keep placeholder type inference linear over deep expressions | present |  |
-| spiceai/datafusion#260 cf084aa85 | feat(physical-optimizer): push an eliminated sort's fetch through a single-input repartition (r | present |  |
+| spiceai/datafusion#260 cf084aa85 | feat(physical-optimizer): push an eliminated sort's fetch through a single-input repartition (r | present | a sort over a source that already has a limit now stays, because apache/datafusion#27079 does not push a sort below a limit; the test expects that |
 | spiceai/datafusion#262 ddd5c8ce6 | fix(optimizer): keep a cast that drops decimal digits out of the comparison unwrap (refs spicea | upstreamed | apache/datafusion#22906: unwrap_cast rules; tests kept |
 | spiceai/datafusion#266 e8d8abae9 | fix(sort): charge each slice of a shared batch for its own rows | present |  |
 | spiceai/datafusion#246 1e8f32df2 | fix(unparser): keep a qualifier that an UNNEST or FLATTEN alias, a schema-qualified table or a | present |  |

@@ -1318,60 +1318,49 @@ fn sorted_scan_limited_to_three(
         .expect("the scan takes a limit")
 }
 
-/// A source that already stops sooner than the eliminated sort's fetch keeps
-/// its own limit: `with_fetch` replaces a scan's limit rather than tightening
-/// it, so pushing the larger fetch as is would let the source return more rows.
+/// A source that already stops sooner than the sort's fetch keeps its own limit.
+/// The sort stays: pushing it below a limit could change which rows the limit
+/// keeps, so the rule leaves the whole plan as it is.
 #[test]
 fn test_sort_fetch_keeps_a_tighter_source_limit() -> Result<()> {
     let schema = schema();
     let ordering = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
     let scan = "DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], limit=3, output_ordering=[a@0 ASC], file_type=parquet";
     let shapes = [
-        (
-            sort_preserving_merge_exec_with_fetch(
+        sort_preserving_merge_exec_with_fetch(
+            ordering.clone(),
+            sort_exec_with_fetch_and_preserve_partitioning(
                 ordering.clone(),
-                sort_exec_with_fetch_and_preserve_partitioning(
-                    ordering.clone(),
-                    Some(10),
-                    repartition_exec(sorted_scan_limited_to_three(&schema, &ordering)),
-                ),
-                10,
+                Some(10),
+                repartition_exec(sorted_scan_limited_to_three(&schema, &ordering)),
             ),
-            vec![
-                "SortPreservingMergeExec: [a@0 ASC], fetch=10".to_string(),
-                "  BufferExec: capacity=1073741824".to_string(),
-                "    RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true".to_string(),
-                format!("      {scan}"),
-            ],
+            10,
         ),
-        (
-            sort_preserving_merge_exec_with_fetch(
-                ordering.clone(),
-                sort_exec_with_fetch_and_preserve_partitioning(
-                    ordering.clone(),
-                    Some(10),
-                    sorted_scan_limited_to_three(&schema, &ordering),
-                ),
-                10,
-            ),
-            vec![
-                "SortPreservingMergeExec: [a@0 ASC], fetch=10".to_string(),
-                "  BufferExec: capacity=1073741824".to_string(),
-                format!("    {scan}"),
-            ],
-        ),
-        (
-            sort_exec_with_fetch(
+        sort_preserving_merge_exec_with_fetch(
+            ordering.clone(),
+            sort_exec_with_fetch_and_preserve_partitioning(
                 ordering.clone(),
                 Some(10),
                 sorted_scan_limited_to_three(&schema, &ordering),
             ),
-            vec![scan.to_string()],
+            10,
+        ),
+        sort_exec_with_fetch(
+            ordering.clone(),
+            Some(10),
+            sorted_scan_limited_to_three(&schema, &ordering),
         ),
     ];
-    for (plan, expected) in shapes {
+    for plan in shapes {
+        let before = get_plan_string(&plan);
+        assert!(
+            before
+                .iter()
+                .any(|line| line.contains("SortExec: TopK(fetch=10)"))
+        );
+        assert_eq!(before.last().map(|line| line.trim()), Some(scan));
         let optimized = PushdownSort::new().optimize(plan, &ConfigOptions::default())?;
-        assert_eq!(get_plan_string(&optimized), expected);
+        assert_eq!(get_plan_string(&optimized), before);
     }
     Ok(())
 }
