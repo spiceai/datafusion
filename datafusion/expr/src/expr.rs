@@ -2335,7 +2335,7 @@ impl Expr {
                     || list.iter().any(is_untyped_placeholder) =>
                 {
                     let in_list_field = find_first_non_null_field_expr_placeholder(
-                        [expr.as_ref()].into_iter().chain(list.iter()),
+                        std::iter::once(expr.as_ref()).chain(list.iter()),
                         schema,
                     );
                     if let Some(in_list_field) = in_list_field {
@@ -3184,7 +3184,7 @@ fn rewrite_placeholder_type(expr: &mut Expr, dt: &DataType) -> Result<()> {
         && field.is_none()
     {
         *field = Some(Field::new("", dt.clone(), true).into());
-    };
+    }
     Ok(())
 }
 
@@ -6030,6 +6030,7 @@ mod test {
         }
     }
 
+    #[expect(deprecated)]
     mod intersect_metadata_tests {
         use super::super::intersect_metadata_for_union;
         use arrow::datatypes::Metadata;

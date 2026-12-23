@@ -1508,17 +1508,18 @@ fn apply_parent_nulls_to_union(
             (None, children)
         }
         UnionMode::Dense => {
-            // For each type id, the child values to keep and the new slot of
+            // The child values to keep for each type id, and the new slot of
             // each. `None` is the slot that the null parents share.
-            let mut kept: HashMap<i8, (Vec<Option<u32>>, HashMap<Option<u32>, i32>)> =
-                HashMap::new();
+            let mut kept: HashMap<i8, Vec<Option<u32>>> = HashMap::new();
+            let mut slots: HashMap<(i8, Option<u32>), i32> = HashMap::new();
             let offsets = (0..union.len())
                 .map(|row| {
+                    let type_id = union.type_id(row);
                     let value = parent_nulls
                         .is_valid(row)
                         .then(|| union.value_offset(row) as u32);
-                    let (values, slots) = kept.entry(union.type_id(row)).or_default();
-                    *slots.entry(value).or_insert_with(|| {
+                    *slots.entry((type_id, value)).or_insert_with(|| {
+                        let values = kept.entry(type_id).or_default();
                         values.push(value);
                         (values.len() - 1) as i32
                     })
@@ -1527,7 +1528,7 @@ fn apply_parent_nulls_to_union(
             let children = fields
                 .iter()
                 .map(|(type_id, _)| {
-                    let values = kept.remove(&type_id).unwrap_or_default().0;
+                    let values = kept.remove(&type_id).unwrap_or_default();
                     let indices = UInt32Array::from(values);
                     Ok(take(union.child(type_id).as_ref(), &indices, None)?)
                 })
