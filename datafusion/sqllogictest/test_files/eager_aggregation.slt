@@ -129,6 +129,57 @@ SELECT
 ----
 0 0 0 2117 3175 0
 
+# A null-aware join over several keys keeps the count of its `NOT IN` value keys:
+# one for the correlated form, where `b` is a correlation key, and two for the
+# tuple form. Each runs with the rule on and off.
+statement ok
+CREATE TABLE nt AS
+SELECT CAST(value % 3 AS INT) AS a, CAST(value % 4 AS INT) AS b
+FROM generate_series(1, 20000);
+
+statement ok
+CREATE TABLE nd (x INT, y INT) AS VALUES (1, 1), (NULL, 2);
+
+statement ok
+set datafusion.optimizer.enable_eager_aggregation = true;
+
+query TT
+EXPLAIN SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND a NOT IN (SELECT x FROM nd WHERE y = nt.b);
+----
+
+query TT
+EXPLAIN SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND (a, b) NOT IN (SELECT x, y FROM nd);
+----
+
+query I
+SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND a NOT IN (SELECT x FROM nd WHERE y = nt.b);
+----
+13333
+
+query I
+SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND (a, b) NOT IN (SELECT x, y FROM nd);
+----
+13333
+
+statement ok
+set datafusion.optimizer.enable_eager_aggregation = false;
+
+query I
+SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND a NOT IN (SELECT x FROM nd WHERE y = nt.b);
+----
+13333
+
+query I
+SELECT count(*) FROM nt WHERE a IN (0, 1, 2) AND b IN (0, 1, 2, 3) AND (a, b) NOT IN (SELECT x, y FROM nd);
+----
+13333
+
+statement ok
+DROP TABLE nt;
+
+statement ok
+DROP TABLE nd;
+
 statement ok
 set datafusion.explain.physical_plan_only = false;
 
