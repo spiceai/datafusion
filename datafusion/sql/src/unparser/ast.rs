@@ -1237,6 +1237,20 @@ fn split_selection_conjuncts(selection: ast::Expr) -> Vec<ast::Expr> {
     }
 }
 
+/// `expr` as the left side of `IN`, which binds tighter than most operators.
+pub(super) fn nest_in_probe(expr: ast::Expr) -> ast::Expr {
+    match expr {
+        ast::Expr::Identifier(_)
+        | ast::Expr::CompoundIdentifier(_)
+        | ast::Expr::Value(_)
+        | ast::Expr::Function(_)
+        | ast::Expr::Cast { .. }
+        | ast::Expr::Case { .. }
+        | ast::Expr::Nested(_) => expr,
+        expr => ast::Expr::Nested(Box::new(expr)),
+    }
+}
+
 /// `expr` as an operand of `AND`. The pretty form of an `OR` has no parentheses.
 pub(super) fn nest_or(expr: ast::Expr) -> ast::Expr {
     match expr {

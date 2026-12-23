@@ -1336,6 +1336,10 @@ async fn unparsed_null_aware_joins_keep_the_null_rules() -> Result<()> {
             &["2,20", "3,40", "4,", ",20"],
         ),
         (
+            "SELECT o.k, o.v FROM o WHERE (o.k = 1 OR o.v = 20) NOT IN (SELECT i.v > 10 FROM i WHERE i.k = o.k)",
+            &["3,40", "4,", ",20"],
+        ),
+        (
             "SELECT o.k, o.v FROM o WHERE 30 NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
             &["3,40", "4,", ",20"],
         ),

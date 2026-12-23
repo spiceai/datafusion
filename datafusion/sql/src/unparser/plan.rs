@@ -8114,7 +8114,7 @@ impl Unparser<'_> {
         }
         let (value, _) = Self::probe_and_build_keys(join, &join.on[0]);
         let predicate = ast::Expr::InSubquery {
-            expr: Box::new(self.expr_to_sql(value)?),
+            expr: Box::new(super::ast::nest_in_probe(self.expr_to_sql(value)?)),
             subquery,
             negated,
         };
