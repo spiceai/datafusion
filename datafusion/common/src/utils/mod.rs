@@ -22,21 +22,22 @@ use arrow::array::{
 };
 use arrow::array::{
     ArrowPrimitiveType, BooleanArray, Datum, GenericListArray, Int32Array, Int64Array,
-    MutableArrayData, PrimitiveArray, layout, make_array,
+    MutableArrayData, PrimitiveArray, UInt32Array, UnionArray, layout, make_array,
 };
 use arrow::array::{LargeListViewArray, ListViewArray};
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::kernels::length::length;
-use arrow::compute::{SortColumn, SortOptions, nullif, partition};
+use arrow::compute::{SortColumn, SortOptions, nullif, partition, take};
 use arrow::datatypes::{
     ArrowNativeType, DataType, Field, Int32Type, Int64Type, Metadata, SchemaRef,
+    UnionFields, UnionMode,
 };
 #[cfg(feature = "sql")]
 use sqlparser::{ast::Ident, dialect::GenericDialect, parser::Parser};
 use std::borrow::{Borrow, Cow};
 use std::cmp::{Ordering, min};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::iter::repeat_n;
 use std::num::NonZero;
 use std::ops::Range;
@@ -1467,9 +1468,13 @@ pub fn apply_parent_nulls(
         return Ok(nullif(col.as_ref(), &null_parents)?);
     }
 
-    // Unions and run-end encoded arrays have no validity bitmap of their own
-    // and represent nulls in their children. Rebuild the array so null parents
-    // become null values in those children.
+    if let DataType::Union(fields, mode) = col.data_type() {
+        return apply_parent_nulls_to_union(col.as_union(), fields, *mode, parent_nulls);
+    }
+
+    // Run-end encoded arrays have no validity bitmap of their own and represent
+    // nulls in their children. Rebuild the array so null parents become null
+    // values in those children.
     let data = col.to_data();
     let mut mutable = MutableArrayData::new(vec![&data], true, data.len());
     let mut end = 0;
@@ -1483,9 +1488,63 @@ pub fn apply_parent_nulls(
     Ok(make_array(mutable.freeze()))
 }
 
+/// Rows of a dense union can share a child value. Each distinct value is copied
+/// once, because a copy per row can overflow the 32-bit offsets of a string
+/// child.
+fn apply_parent_nulls_to_union(
+    union: &UnionArray,
+    fields: &UnionFields,
+    mode: UnionMode,
+    parent_nulls: &NullBuffer,
+) -> Result<ArrayRef> {
+    let (offsets, children) = match mode {
+        UnionMode::Sparse => {
+            let children = fields
+                .iter()
+                .map(|(type_id, _)| {
+                    apply_parent_nulls(union.child(type_id), Some(parent_nulls))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (None, children)
+        }
+        UnionMode::Dense => {
+            // For each type id, the child values to keep and the new slot of
+            // each. `None` is the slot that the null parents share.
+            let mut kept: HashMap<i8, (Vec<Option<u32>>, HashMap<Option<u32>, i32>)> =
+                HashMap::new();
+            let offsets = (0..union.len())
+                .map(|row| {
+                    let value = parent_nulls
+                        .is_valid(row)
+                        .then(|| union.value_offset(row) as u32);
+                    let (values, slots) = kept.entry(union.type_id(row)).or_default();
+                    *slots.entry(value).or_insert_with(|| {
+                        values.push(value);
+                        (values.len() - 1) as i32
+                    })
+                })
+                .collect::<Vec<_>>();
+            let children = fields
+                .iter()
+                .map(|(type_id, _)| {
+                    let values = kept.remove(&type_id).unwrap_or_default().0;
+                    let indices = UInt32Array::from(values);
+                    Ok(take(union.child(type_id).as_ref(), &indices, None)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (Some(ScalarBuffer::from(offsets)), children)
+        }
+    };
+    Ok(Arc::new(UnionArray::try_new(
+        fields.clone(),
+        union.type_ids().clone(),
+        offsets,
+        children,
+    )?))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use super::*;
