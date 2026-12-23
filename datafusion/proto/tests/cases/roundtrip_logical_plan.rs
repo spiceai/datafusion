@@ -3723,6 +3723,36 @@ async fn vortex_listing_scan_without_the_feature_is_an_error() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "vortex")]
+#[tokio::test]
+async fn roundtrip_vortex_listing_scan() -> Result<()> {
+    use datafusion_datasource::file_format::FileFormatFactory;
+    use vortex_datafusion::{VortexFormat, VortexFormatFactory};
+
+    let ctx = SessionContext::new();
+    let format = FileFormatFactory::default(&VortexFormatFactory::new());
+    let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+    let config =
+        ListingTableConfig::new(ListingTableUrl::parse("tests/testdata/test.csv")?)
+            .with_listing_options(ListingOptions::new(format))
+            .with_schema(Arc::new(schema));
+    ctx.register_table("t", Arc::new(ListingTable::try_new(config)?))?;
+    let plan = ctx.table("t").await?.into_unoptimized_plan();
+
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(plan, decoded);
+    let LogicalPlan::TableScan(scan) = decoded else {
+        panic!("expected a table scan, got {decoded}");
+    };
+    let provider = datafusion::datasource::source_as_provider(&scan.source)?;
+    let table = provider
+        .downcast_ref::<ListingTable>()
+        .expect("a listing table");
+    assert!(table.options().format.is::<VortexFormat>());
+    Ok(())
+}
+
 #[test]
 fn logical_values_reject_nonempty_rows_with_zero_columns() {
     let node = protobuf::LogicalPlanNode {
