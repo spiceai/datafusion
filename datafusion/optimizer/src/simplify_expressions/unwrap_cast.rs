@@ -61,7 +61,7 @@ use datafusion_expr::{BinaryExpr, lit};
 use datafusion_expr::{Cast, Expr, Operator, TryCast, simplify::SimplifyContext};
 use datafusion_expr_common::casts::{
     is_date_narrowing_cast, is_supported_type, is_timestamp_precision_narrowing_cast,
-    try_cast_literal_to_type,
+    try_cast_comparison_literal_to_type,
 };
 
 pub(super) fn unwrap_cast_in_comparison_for_binary(
@@ -90,7 +90,9 @@ pub(super) fn unwrap_cast_in_comparison_for_binary(
 
             // if the lit_value can be casted to the type of internal_left_expr
             // we need to unwrap the cast for cast/try_cast expr, and add cast to the literal
-            let Some(value) = try_cast_literal_to_type(&lit_value, &expr_type) else {
+            let Some(value) =
+                try_cast_comparison_literal_to_type(&lit_value, &expr_type, op)
+            else {
                 return internal_err!(
                     "Can't cast the literal expr {:?} to type {}",
                     &lit_value,
@@ -145,7 +147,7 @@ pub(super) fn is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary(
                 return true;
             }
 
-            try_cast_literal_to_type(lit_val, &expr_type).is_some()
+            try_cast_comparison_literal_to_type(lit_val, &expr_type, op).is_some()
                 && is_supported_type(&expr_type)
                 && is_supported_type(&lit_type)
         }
@@ -197,7 +199,12 @@ pub(super) fn is_cast_expr_and_support_unwrap_cast_in_comparison_for_inlist(
 
         match right {
             Expr::Literal(lit_val, _)
-                if try_cast_literal_to_type(lit_val, &expr_type).is_some() => {}
+                if try_cast_comparison_literal_to_type(
+                    lit_val,
+                    &expr_type,
+                    Operator::Eq,
+                )
+                .is_some() => {}
             _ => return false,
         }
     }
@@ -261,7 +268,7 @@ mod tests {
     use arrow::datatypes::{Field, TimeUnit};
     use datafusion_common::{DFSchema, DFSchemaRef};
     use datafusion_expr::simplify::SimplifyContext;
-    use datafusion_expr::{cast, col, in_list, try_cast};
+    use datafusion_expr::{binary_expr, cast, col, in_list, try_cast};
 
     #[test]
     fn test_not_unwrap_cast_comparison() {
@@ -626,6 +633,43 @@ mod tests {
         let expected = col("ts_millis_none").eq(lit_timestamp_millis_none(1));
 
         assert_eq!(optimize_test(expr_input, &schema), expected);
+    }
+
+    #[test]
+    fn test_unwrap_cast_rounds_timestamp_literal_by_operator() {
+        let schema = expr_test_schema();
+        let ts = || cast(col("ts_millis_none"), timestamp_nano_none_type());
+        let literal = |value| lit_timestamp_nano_none(value);
+        let expected = |op, value| {
+            binary_expr(col("ts_millis_none"), op, lit_timestamp_millis_none(value))
+        };
+
+        for (op, swapped, rounded) in [
+            (Operator::Lt, Operator::Gt, 2),
+            (Operator::GtEq, Operator::LtEq, 2),
+            (Operator::LtEq, Operator::GtEq, 1),
+            (Operator::Gt, Operator::Lt, 1),
+        ] {
+            let expr = binary_expr(ts(), op, literal(1_600_000));
+            assert_eq!(optimize_test(expr, &schema), expected(op, rounded));
+            let expr = binary_expr(literal(1_600_000), swapped, ts());
+            assert_eq!(optimize_test(expr, &schema), expected(op, rounded));
+        }
+        for op in [Operator::Eq, Operator::NotEq] {
+            let expr = binary_expr(ts(), op, literal(1_600_000));
+            assert_eq!(optimize_test(expr.clone(), &schema), expr);
+        }
+
+        // Rounding away from zero leaves the range, so the cast stays
+        for (value, op) in [
+            (i64::MAX, Operator::Gt),
+            (i64::MAX, Operator::LtEq),
+            (i64::MIN, Operator::Lt),
+            (i64::MIN, Operator::GtEq),
+        ] {
+            let expr = binary_expr(literal(value), op, ts());
+            assert_eq!(optimize_test(expr.clone(), &schema), expr);
+        }
     }
 
     fn optimize_test(expr: Expr, schema: &DFSchemaRef) -> Expr {

@@ -1947,10 +1947,12 @@ impl TreeNodeRewriter for Simplifier<'_> {
             // -->
             // try_cast/cast(expr as data_type) op_swap literal
             Expr::BinaryExpr(BinaryExpr { left, op, right })
-                if is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary(
-                    info, &right, op, &left,
-                ) && op.supports_propagation()
-                    && op.swap().is_some() =>
+                if op.supports_propagation()
+                    && op.swap().is_some_and(|swapped| {
+                        is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary(
+                            info, &right, swapped, &left,
+                        )
+                    }) =>
             {
                 unwrap_cast_in_comparison_for_binary(
                     info,

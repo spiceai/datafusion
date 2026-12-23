@@ -38,7 +38,7 @@ use datafusion_common::{Result, ScalarValue, tree_node::Transformed};
 use datafusion_expr::Operator;
 use datafusion_expr_common::casts::{
     is_date_narrowing_cast, is_timestamp_precision_narrowing_cast,
-    try_cast_literal_to_type,
+    try_cast_comparison_literal_to_type,
 };
 
 use crate::PhysicalExpr;
@@ -137,7 +137,9 @@ fn try_unwrap_cast_comparison(
     }
 
     // Try to cast the literal to the inner expression's type
-    if let Some(casted_literal) = try_cast_literal_to_type(literal_value, &inner_type) {
+    if let Some(casted_literal) =
+        try_cast_comparison_literal_to_type(literal_value, &inner_type, op)
+    {
         let literal_expr = lit(casted_literal);
         let binary_expr = BinaryExpr::new(inner_expr, op, literal_expr);
         return Ok(Some(Arc::new(binary_expr)));
@@ -628,6 +630,43 @@ mod tests {
             right_literal.value(),
             &ScalarValue::TimestampMillisecond(Some(1), None)
         );
+    }
+
+    #[test]
+    fn test_unwrap_timestamp_rounds_literal_by_operator() {
+        let schema = Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+        let ts: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            col("ts", &schema).unwrap(),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            None,
+        ));
+        let literal = lit(ScalarValue::TimestampNanosecond(Some(1_600_000), None));
+
+        for (op, swapped, rounded) in [
+            (Operator::Lt, Operator::Gt, Some(2)),
+            (Operator::GtEq, Operator::LtEq, Some(2)),
+            (Operator::LtEq, Operator::GtEq, Some(1)),
+            (Operator::Gt, Operator::Lt, Some(1)),
+            (Operator::Eq, Operator::Eq, None),
+        ] {
+            for expr in [
+                BinaryExpr::new(Arc::clone(&ts), op, Arc::clone(&literal)),
+                BinaryExpr::new(Arc::clone(&literal), swapped, Arc::clone(&ts)),
+            ] {
+                let result = unwrap_cast_in_comparison(Arc::new(expr), &schema).unwrap();
+                assert_eq!(result.transformed, rounded.is_some());
+                if result.transformed {
+                    let expected = lit(ScalarValue::TimestampMillisecond(rounded, None));
+                    let expected =
+                        BinaryExpr::new(col("ts", &schema).unwrap(), op, expected);
+                    assert_eq!(result.data.downcast_ref(), Some(&expected));
+                }
+            }
+        }
     }
 
     #[test]
