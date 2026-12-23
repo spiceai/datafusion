@@ -242,6 +242,42 @@ set datafusion.execution.target_partitions = 4;
 statement ok
 reset datafusion.explain.physical_plan_only;
 
+# TRY_CAST returns NULL for the year 2500, which nanoseconds cannot hold, so the
+# first row group has only one row for the limit.
+statement ok
+set datafusion.execution.parquet.pushdown_filters = true;
+
+query I
+COPY (
+  SELECT arrow_cast(ts, 'Timestamp(Microsecond, None)') AS ts
+  FROM (VALUES
+    (1, arrow_cast(946684800, 'Timestamp(Second, None)')),
+    (2, arrow_cast(16725225600, 'Timestamp(Second, None)')),
+    (3, arrow_cast(978307200, 'Timestamp(Second, None)')),
+    (4, arrow_cast(978393600, 'Timestamp(Second, None)'))
+  ) v(i, ts)
+  ORDER BY i
+) TO 'test_files/scratch/limit_pruning/try_cast.parquet'
+STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2');
+----
+4
+
+statement ok
+CREATE EXTERNAL TABLE try_cast_t STORED AS PARQUET
+LOCATION 'test_files/scratch/limit_pruning/try_cast.parquet';
+
+query II
+SELECT count(*), count(TRY_CAST(ts AS TIMESTAMP(9))) FROM (
+  SELECT ts FROM try_cast_t
+  WHERE TRY_CAST(ts AS TIMESTAMP(9)) <> TIMESTAMP '1970-01-01 00:00:00.0000001'
+  LIMIT 2
+);
+----
+2 2
+
+statement ok
+drop table try_cast_t;
+
 # Config reset
 statement ok
 RESET datafusion.execution.parquet.pushdown_filters;
