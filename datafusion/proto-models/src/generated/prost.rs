@@ -129,6 +129,9 @@ pub struct ListingTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "18")]
     pub skip: ::core::option::Option<u64>,
+    /// As in `FileScanExecConf`.
+    #[prost(enumeration = "ObjectVersionType", optional, tag = "1001")]
+    pub object_versioning_type: ::core::option::Option<i32>,
     #[prost(
         oneof = "listing_table_scan_node::FileFormatType",
         tags = "10, 11, 12, 15, 16, 1000"
@@ -2119,6 +2122,10 @@ pub struct FileScanExecConf {
     /// legacy behavior of deriving this from output_ordering.
     #[prost(bool, optional, tag = "17")]
     pub preserve_order: ::core::option::Option<bool>,
+    /// Which identity a read pins its object to. Absent means unpinned.
+    /// Fork-only field, numbered well away from upstream's.
+    #[prost(enumeration = "ObjectVersionType", optional, tag = "1000")]
+    pub object_versioning_type: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ParquetScanExecNode {
@@ -2634,6 +2641,12 @@ pub struct PartitionedFile {
     pub statistics: ::core::option::Option<super::datafusion_common::Statistics>,
     #[prost(message, optional, tag = "7")]
     pub arrow_schema: ::core::option::Option<super::datafusion_common::Schema>,
+    /// Object identity a pinned read asks the store for.
+    /// Fork-only fields, numbered well away from upstream's.
+    #[prost(string, optional, tag = "1000")]
+    pub e_tag: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "1001")]
+    pub version: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FileRange {
@@ -3120,6 +3133,32 @@ impl PhysicalDurationFormat {
         match value {
             "PHYSICAL_DURATION_FORMAT_ISO8601" => Some(Self::Iso8601),
             "PHYSICAL_DURATION_FORMAT_PRETTY" => Some(Self::Pretty),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ObjectVersionType {
+    ETag = 0,
+    Version = 1,
+}
+impl ObjectVersionType {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::ETag => "OBJECT_VERSION_TYPE_E_TAG",
+            Self::Version => "OBJECT_VERSION_TYPE_VERSION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "OBJECT_VERSION_TYPE_E_TAG" => Some(Self::ETag),
+            "OBJECT_VERSION_TYPE_VERSION" => Some(Self::Version),
             _ => None,
         }
     }

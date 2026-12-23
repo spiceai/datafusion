@@ -399,6 +399,50 @@ async fn roundtrip_custom_listing_tables() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_listing_table_keeps_the_object_version_pin() -> Result<()> {
+    use datafusion::datasource::file_format::parquet::ParquetFormat;
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::parquet::arrow::async_reader::ObjectVersionType;
+
+    let ctx = SessionContext::new();
+    for pin in [
+        None,
+        Some(ObjectVersionType::ETag),
+        Some(ObjectVersionType::Version),
+    ] {
+        let config = ListingTableConfig::new(ListingTableUrl::parse("file:///t/")?)
+            .with_listing_options(
+                ListingOptions::new(Arc::new(ParquetFormat::default()))
+                    .with_object_versioning_type(pin.clone()),
+            )
+            .with_schema(Arc::new(Schema::new(vec![Field::new(
+                "v",
+                DataType::Int64,
+                false,
+            )])));
+        let plan = ctx
+            .read_table(Arc::new(ListingTable::try_new(config)?))?
+            .into_unoptimized_plan();
+        let decoded =
+            logical_plan_from_bytes(&logical_plan_to_bytes(&plan)?, &ctx.task_ctx())?;
+        let LogicalPlan::TableScan(scan) = &decoded else {
+            panic!("expected a table scan, got {decoded}");
+        };
+        let provider = datafusion::datasource::source_as_provider(&scan.source)?;
+        let table = provider
+            .downcast_ref::<ListingTable>()
+            .expect("a listing table");
+        assert_eq!(
+            format!("{:?}", table.options().object_versioning_type),
+            format!("{pin:?}")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_create_external_table_multiple_locations() -> Result<()> {
     let ctx = SessionContext::new();
 

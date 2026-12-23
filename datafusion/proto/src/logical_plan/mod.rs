@@ -69,6 +69,7 @@ use datafusion_catalog::default_table_source::{provider_as_source, source_as_pro
 use datafusion_catalog::view::ViewTable;
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
 use datafusion_datasource::ListingTableUrl;
+use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_execution::TaskContext;
 use prost::Message;
 use prost::bytes::BufMut;
@@ -691,7 +692,12 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let options = ListingOptions::new(file_format)
                     .with_file_extension(&scan.file_extension)
                     .with_table_partition_cols(partition_columns)
-                    .with_file_sort_order(all_sort_orders);
+                    .with_file_sort_order(all_sort_orders)
+                    .with_object_versioning_type(
+                        FileScanConfig::parse_object_versioning_type_from_proto(
+                            scan.object_versioning_type,
+                        )?,
+                    );
 
                 let config =
                     ListingTableConfig::new_with_multi_paths(table_paths.clone())
@@ -1617,6 +1623,10 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 file_sort_order: exprs_vec,
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
+                                object_versioning_type:
+                                    FileScanConfig::object_versioning_type_to_proto(
+                                        options.object_versioning_type.as_ref(),
+                                    ),
                             },
                         )),
                     })

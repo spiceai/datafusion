@@ -1326,8 +1326,14 @@ impl ParquetSource {
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache();
-        let reader_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let reader_factory = Arc::new(
+            CachedParquetFileReaderFactory::new(store, metadata_cache)
+                .with_object_versioning_type(
+                    FileScanConfig::parse_object_versioning_type_from_proto(
+                        base_conf.object_versioning_type,
+                    )?,
+                ),
+        );
 
         let mut source = ParquetSource::new(table_schema)
             .with_parquet_file_reader_factory(reader_factory)

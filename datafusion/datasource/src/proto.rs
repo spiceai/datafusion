@@ -76,6 +76,8 @@ impl TryFrom<&PartitionedFile> for protobuf::PartitionedFile {
                 .collect::<Result<Vec<_>, _>>()?,
             range: file.range.as_ref().map(TryInto::try_into).transpose()?,
             statistics: file.statistics.as_ref().map(|s| s.as_ref().into()),
+            e_tag: file.object_meta.e_tag.clone(),
+            version: file.object_meta.version.clone(),
         })
     }
 }
@@ -90,8 +92,8 @@ impl TryFrom<&protobuf::PartitionedFile> for PartitionedFile {
             })?,
             last_modified: Utc.timestamp_nanos(file.last_modified_ns as i64),
             size: file.size,
-            e_tag: None,
-            version: None,
+            e_tag: file.e_tag.clone(),
+            version: file.version.clone(),
         })
         .with_partition_values(
             file.partition_values
