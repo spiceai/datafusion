@@ -4846,6 +4846,41 @@ select o.k, s.x, s.c from set_cmp_agg_inner o cross join lateral (select (select
 1 7 2
 2 7 1
 
+# The value of a nested subquery over no rows is not known to the rewrite, so an
+# output that needs it is refused: with this HAVING, through a derived table, and
+# below a filter that reads it.
+query error Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column
+select o.k, (select (select 7) from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+
+query error Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column
+select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) a) from set_cmp_agg_outer o order by o.k;
+
+query error Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column
+select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) a where x > 0) from set_cmp_agg_outer o order by o.k;
+
+# It is answered where a row without a match is NULL either way: this HAVING
+# rejects no rows, and a GROUP BY gives no row over no rows.
+query II
+select o.k, (select (select 7) from set_cmp_agg_inner i where i.k = o.k having count(*) > 1) from set_cmp_agg_outer o order by o.k;
+----
+1 7
+2 NULL
+3 NULL
+
+query II
+select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k group by i.k) a) from set_cmp_agg_outer o order by o.k;
+----
+1 7
+2 7
+3 NULL
+
+query II
+select o.k, (select 7 from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 NULL
+3 7
+
 # A correlated scalar subquery over a groupless aggregate with a HAVING, through
 # a derived table. A second filter above the HAVING fails at planning, rather
 # than answer without the HAVING (expected `(1, NULL) (2, 1) (3, NULL)`).

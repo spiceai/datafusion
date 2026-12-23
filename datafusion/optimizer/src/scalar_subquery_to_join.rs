@@ -372,6 +372,19 @@ fn build_join(
     // in the ON, which is correct there because an unmatched row is NULL
     // either way. Rather than guess, reject the query.
     let output_name = subquery_plan.schema().field(0).name();
+
+    // An outer row without a match would get NULL, and with a pulled up HAVING a
+    // row it rejects would get the value.
+    if pull_up
+        .unknown_on_empty_map
+        .get(&decorrelated_subquery)
+        .is_some_and(|unknown| unknown.contains(output_name))
+    {
+        return plan_err!(
+            "Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column whose value over no rows cannot be computed. Move it outside the subquery"
+        );
+    }
+
     let output_needs_compensation = !pull_up.having_like_join_filters.is_empty()
         && match collected_count_expr_map
             .as_ref()

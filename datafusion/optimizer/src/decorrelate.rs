@@ -4,7 +4,7 @@
 
 //! [`PullUpCorrelatedExpr`] converts correlated subqueries to `Joins`
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::push_down_filter::lr_is_preserved;
@@ -66,6 +66,9 @@ pub struct PullUpCorrelatedExpr {
     pub need_handle_count_bug: bool,
     /// mapping from the plan to its expressions' evaluation result on empty batch
     pub collected_count_expr_map: HashMap<LogicalPlan, ExprResultMap>,
+    /// output columns of a pulled up scalar aggregate whose value over no rows
+    /// cannot be computed, for example a nested subquery
+    pub unknown_on_empty_map: HashMap<LogicalPlan, HashSet<String>>,
     /// pull up having expr, which must be evaluated after the Join
     pub pull_up_having_expr: Option<Expr>,
     /// Outer-reference conditions from a `Filter` that sits above a count-bug
@@ -132,6 +135,7 @@ impl PullUpCorrelatedExpr {
             can_extend_partition_by: true,
             need_handle_count_bug: false,
             collected_count_expr_map: HashMap::new(),
+            unknown_on_empty_map: HashMap::new(),
             pull_up_having_expr: None,
             having_like_join_filters: Vec::new(),
             pulled_up_scalar_agg: false,
@@ -422,6 +426,18 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 }
                 let (mut join_filters, subquery_filters) =
                     find_join_exprs(subquery_filter_exprs);
+                let filter_is_evaluated = self
+                    .collected_count_expr_map
+                    .contains_key(&*plan_filter.input)
+                    && self
+                        .unknown_on_empty_map
+                        .get(&*plan_filter.input)
+                        .is_none_or(|unknown| {
+                            subquery_filters
+                                .iter()
+                                .flat_map(|expr| expr.column_refs())
+                                .all(|column| !unknown.contains(&column.name))
+                        });
                 if let Some(in_predicate) = &self.in_predicate_opt {
                     // in_predicate may be already included in the join filters, remove it from the join filters first.
                     join_filters = remove_duplicated_filter(join_filters, in_predicate)?;
@@ -536,6 +552,11 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                             plan = plan.filter(expr)?
                         }
                         let new_plan = plan.build()?;
+                        // A filter over known values was evaluated above, and it
+                        // drops the row an aggregate gives over no rows.
+                        if !filter_is_evaluated {
+                            self.carry_unknown_on_empty(&plan_filter.input, &new_plan);
+                        }
                         self.correlated_subquery_cols_map
                             .entry(new_plan.clone())
                             .or_default()
@@ -583,6 +604,21 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 let new_plan = LogicalPlanBuilder::from((*projection.input).clone())
                     .project(missing_exprs)?
                     .build()?;
+                if self
+                    .collected_count_expr_map
+                    .contains_key(&*projection.input)
+                    || self.unknown_on_empty_map.contains_key(&*projection.input)
+                {
+                    let unknown: HashSet<_> = projection
+                        .expr
+                        .iter()
+                        .map(output_name)
+                        .filter(|name| !expr_result_map_for_count_bug.contains_key(name))
+                        .collect();
+                    if !unknown.is_empty() {
+                        self.unknown_on_empty_map.insert(new_plan.clone(), unknown);
+                    }
+                }
                 if !expr_result_map_for_count_bug.is_empty() {
                     self.collected_count_expr_map
                         .insert(new_plan.clone(), expr_result_map_for_count_bug);
@@ -741,6 +777,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     self.collected_count_expr_map
                         .insert(new_plan.clone(), input_map.clone());
                 }
+                self.carry_unknown_on_empty(&alias.input, &new_plan);
 
                 if new_plan != plan {
                     Ok(Transformed::yes(new_plan))
@@ -755,6 +792,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     self.collected_count_expr_map
                         .insert(plan.clone(), input_map);
                 }
+                self.carry_unknown_on_empty(&limit.input, &plan);
                 Ok(Transformed::no(plan))
             }
             LogicalPlan::Window(window) => {
@@ -797,6 +835,13 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
 }
 
 impl PullUpCorrelatedExpr {
+    /// `plan` passes the columns of `input` through.
+    fn carry_unknown_on_empty(&mut self, input: &LogicalPlan, plan: &LogicalPlan) {
+        if let Some(unknown) = self.unknown_on_empty_map.get(input).cloned() {
+            self.unknown_on_empty_map.insert(plan.clone(), unknown);
+        }
+    }
+
     /// Keeps the correlated expressions below `plan` where they are. The caller
     /// then keeps the subquery correlated.
     fn stop_pull_up(&mut self, plan: LogicalPlan) -> Transformed<LogicalPlan> {
@@ -1324,6 +1369,16 @@ fn agg_exprs_evaluation_result_on_empty_batch(
     Ok(())
 }
 
+/// The name of `expr` in the output of its projection.
+fn output_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Alias(Alias { name, .. }) | Expr::Column(Column { name, .. }) => {
+            name.clone()
+        }
+        _ => expr.schema_name().to_string(),
+    }
+}
+
 fn proj_exprs_evaluation_result_on_empty_batch(
     proj_expr: &[Expr],
     schema: &DFSchemaRef,
@@ -1375,16 +1430,7 @@ fn proj_exprs_evaluation_result_on_empty_batch(
                 .build();
             let simplifier = ExprSimplifier::new(info);
             let result_expr = simplifier.simplify(result_expr)?;
-            let expr_name = match expr {
-                Expr::Alias(Alias { name, .. }) => name.to_string(),
-                Expr::Column(Column {
-                    relation: _,
-                    name,
-                    spans: _,
-                }) => name.to_string(),
-                _ => expr.schema_name().to_string(),
-            };
-            expr_result_map_for_count_bug.insert(expr_name, result_expr);
+            expr_result_map_for_count_bug.insert(output_name(expr), result_expr);
         }
     }
     Ok(())
