@@ -240,6 +240,24 @@ mod tests {
     }
 
     #[test]
+    fn partitioned_file_roundtrip_keeps_the_object_identity() -> Result<()> {
+        for (e_tag, version) in [
+            (None, None),
+            (Some("etag"), None),
+            (None, Some("v1")),
+            (Some("etag"), Some("v1")),
+        ] {
+            let mut file = PartitionedFile::new("a.parquet", 1);
+            file.object_meta.e_tag = e_tag.map(str::to_string);
+            file.object_meta.version = version.map(str::to_string);
+            let decoded =
+                PartitionedFile::try_from(&protobuf::PartitionedFile::try_from(&file)?)?;
+            assert_eq!(decoded.object_meta, file.object_meta);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn partitioned_file_from_proto_rejects_invalid_path() {
         let proto = protobuf::PartitionedFile {
             path: "foo//bar.parquet".to_string(),
