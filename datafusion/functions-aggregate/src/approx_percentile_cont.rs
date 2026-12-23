@@ -529,7 +529,9 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
-    use crate::approx_percentile_cont::ApproxPercentileAccumulator;
+    use crate::approx_percentile_cont::{
+        ApproxPercentileAccumulator, STATE_PERCENTILE_IDX,
+    };
     use crate::utils::{PercentileParam, PercentileParamState};
 
     fn make_accumulator() -> ApproxPercentileAccumulator {
@@ -617,7 +619,17 @@ mod tests {
                     .iter()
                     .map(|column| ScalarValue::try_from_array(column, row))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(digest_bits(&TDigest::from_scalar_state(&row)))
+                let (digest, percentile) = row.split_at(STATE_PERCENTILE_IDX);
+                let mut bits = digest_bits(&TDigest::from_scalar_state(digest));
+                for value in percentile {
+                    let ScalarValue::Float64(value) = value else {
+                        return datafusion_common::internal_err!(
+                            "percentile state is {value}"
+                        );
+                    };
+                    bits.push(value.map_or(0, f64::to_bits));
+                }
+                Ok(bits)
             })
             .collect()
     }

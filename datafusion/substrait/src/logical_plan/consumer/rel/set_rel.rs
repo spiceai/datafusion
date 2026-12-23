@@ -114,13 +114,12 @@ async fn intersect_rels(
 /// holds for the plan this function returns and for any rewrite of it.
 ///
 /// Schema-level (as opposed to per-field) metadata gets no such treatment:
-/// [`build_join_schema`](datafusion::logical_expr::build_join_schema) merges
-/// the two inputs' schema metadata with the left's value winning a
-/// conflicting key, and that merged map is what the projection built on top
-/// of the join reports - the same as the semi join
-/// [`LogicalPlanBuilder::intersect`] takes for the cases this function
-/// doesn't rewrite. A key only the right input's schema carries can
-/// therefore still appear in the result's schema-level metadata.
+/// [`build_join_schema`](datafusion::logical_expr::build_join_schema) drops a
+/// key whose value differs between the inputs of an inner join, so that the
+/// result does not depend on the order of the sides. The semi join
+/// [`LogicalPlanBuilder::intersect`] takes for the cases this function doesn't
+/// rewrite keeps the left value. A key only the right input's schema carries
+/// can appear in the result's schema-level metadata.
 ///
 /// [Set Operation rules]: https://substrait.io/relations/logical_relations/#set-operation
 fn intersect_rel(

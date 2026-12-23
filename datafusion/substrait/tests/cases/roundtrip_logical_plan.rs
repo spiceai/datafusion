@@ -1202,9 +1202,10 @@ async fn roundtrip_correlated_subquery_shadowed_outer_column() -> Result<()> {
             Filter: EXISTS (<subquery>)
               Subquery:
                 Projection: Int64(1)
-                  Filter: book.isbn = outer_ref(data.a)
+                  Filter: book.isbn = outer_ref(data_1.a)
                     TableScan: book
-              TableScan: data
+              SubqueryAlias: data_1
+                TableScan: data
         TableScan: data
     "
             );

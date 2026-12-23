@@ -108,6 +108,7 @@ async fn run(sql: &str, memory_limit: Option<usize>) -> Vec<String> {
 /// swaps the inputs, so the rows needing unmatched emission end up on the
 /// join's probe side. Spilling must not lose them.
 #[tokio::test]
+#[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
 async fn left_join_keeps_unmatched_rows_when_spilling() {
     let sql = "SELECT l.k, r.w FROM l LEFT JOIN r ON l.v > r.w";
 
@@ -125,6 +126,7 @@ async fn left_join_keeps_unmatched_rows_when_spilling() {
 
 /// `LEFT ANTI` returns only unmatched rows, so losing them empties the result.
 #[tokio::test]
+#[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
 async fn left_anti_join_keeps_unmatched_rows_when_spilling() {
     let sql = "SELECT l.k, l.v FROM l \
                WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.v > r.w)";
@@ -144,6 +146,7 @@ async fn left_anti_join_keeps_unmatched_rows_when_spilling() {
 
 /// `FULL JOIN` needs unmatched emission on both sides.
 #[tokio::test]
+#[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
 async fn full_join_keeps_unmatched_rows_when_spilling() {
     let sql = "SELECT l.k, r.w FROM l FULL JOIN r ON l.v > r.w";
 

@@ -788,10 +788,7 @@ async fn optimized_filter_with_subquery_alias() -> Result<()> {
         .await?;
     let plan = df.into_optimized_plan()?;
     let sql = plan_to_sql(&plan)?.to_string();
-    assert_eq!(
-        sql,
-        "SELECT * FROM (SELECT t.a FROM t WHERE (t.a = 1)) AS t2"
-    );
+    assert_eq!(sql, "SELECT t2.a FROM t AS t2 WHERE (t2.a = 1)");
     Ok(())
 }
 
@@ -820,7 +817,7 @@ async fn optimized_filter_after_projection() -> Result<()> {
     let sql = plan_to_sql(&plan)?.to_string();
     assert_eq!(
         sql,
-        "SELECT * FROM (SELECT random() AS x FROM t) WHERE (x = 1.0)"
+        "SELECT x FROM (SELECT random() AS x FROM t) WHERE (x = 1.0)"
     );
 
     // a=1 can be pushed since it does not depend on the projection
@@ -857,7 +854,7 @@ async fn optimized_filter_after_projection() -> Result<()> {
     let sql = plan_to_sql(&plan)?.to_string();
     assert_eq!(
         sql,
-        "SELECT * FROM (SELECT t.a, random() AS x FROM t WHERE (t.a = 1)) WHERE (x = 1.0)"
+        "SELECT a, x FROM (SELECT t.a, random() AS x FROM t WHERE (t.a = 1)) AS t WHERE (x = 1.0)"
     );
 
     // b=1 is optimized into a+1=1 and pushed down

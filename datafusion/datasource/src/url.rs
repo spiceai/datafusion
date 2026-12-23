@@ -976,6 +976,7 @@ mod tests {
             vec![Some(Path::from("table/year=2024/month=06"))]
         );
 
+        // A prefix listing is not cached, so it is listed again.
         let results: Vec<String> = url
             .list_prefixed_files(&session, &store, Some(prefix), "parquet")
             .await?
@@ -988,7 +989,7 @@ mod tests {
         assert_eq!(results, vec!["table/year=2024/month=06/data2.parquet"]);
         assert_eq!(
             store.list_prefixes(),
-            vec![Some(Path::from("table/year=2024/month=06"))]
+            vec![Some(Path::from("table/year=2024/month=06")); 2]
         );
 
         Ok(())
