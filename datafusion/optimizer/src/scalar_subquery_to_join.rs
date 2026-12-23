@@ -381,7 +381,7 @@ fn build_join(
         .is_some_and(|unknown| unknown.contains(output_name))
     {
         return plan_err!(
-            "Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column whose value over no rows cannot be computed. Move it outside the subquery"
+            "Unsupported correlated scalar subquery: its output holds a nested subquery, an async call or an outer column whose value over no rows cannot be computed. Move it outside the subquery"
         );
     }
 

@@ -4947,13 +4947,13 @@ select count(*) from set_cmp_agg_outer o where 0 < any (select count(*) from set
 # The value of a nested subquery over no rows is not known to the rewrite, so an
 # output that needs it is refused: with this HAVING, through a derived table, and
 # below a filter that reads it.
-query error Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column
+query error Unsupported correlated scalar subquery: its output holds a nested subquery, an async call or an outer column
 select o.k, (select (select 7) from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
 
-query error Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column
+query error Unsupported correlated scalar subquery: its output holds a nested subquery, an async call or an outer column
 select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) a) from set_cmp_agg_outer o order by o.k;
 
-query error Unsupported correlated scalar subquery: its output holds a nested subquery or an outer column
+query error Unsupported correlated scalar subquery: its output holds a nested subquery, an async call or an outer column
 select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) a where x > 0) from set_cmp_agg_outer o order by o.k;
 
 # It is answered where a row without a match is NULL either way: this HAVING
