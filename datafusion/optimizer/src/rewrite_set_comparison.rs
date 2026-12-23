@@ -9,15 +9,17 @@
 use crate::utils::{NamePreserver, merge_into_schema};
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, ExprSchema, Result, ScalarValue, plan_err};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::{
+    Column, DFSchema, ExprSchema, Result, ScalarValue, not_impl_err, plan_err,
+};
 use datafusion_expr::expr::{self, Exists, SetComparison, SetQuantifier};
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::logical_plan::{Filter, Projection, Subquery, SubqueryAlias};
 use datafusion_expr::{Expr, LogicalPlan, Operator, lit};
 use std::sync::Arc;
 
-use datafusion_expr::utils::merge_schema;
+use datafusion_expr::utils::{conjunction, merge_schema};
 
 /// Rewrite `SetComparison` expressions to scalar subqueries that return the
 /// correct boolean value (including SQL NULL semantics). After this rule
@@ -199,6 +201,42 @@ fn build_set_comparison_subquery(
         }));
     }
 
+    // The other HAVINGs and SELECT lists over a correlated aggregate are read in
+    // the outer query, over a scalar subquery for each aggregate value they use.
+    // The CASE evaluates the value only where the HAVING holds. The EXISTS form
+    // would lose the row the aggregate returns over no input.
+    if !subquery.outer_ref_columns.is_empty()
+        && let Some(over_aggregate) = OverAggregate::try_new(&subquery.subquery)
+        && let Some(having) = over_aggregate.having()
+    {
+        let value = over_aggregate.outputs[0].clone();
+        let (Some(having), Some(value)) = (
+            over_aggregate.in_outer_query(having, outer_schema, &subquery)?,
+            over_aggregate.in_outer_query(value, outer_schema, &subquery)?,
+        ) else {
+            return not_impl_err!(
+                "ANY or ALL over a correlated aggregate whose HAVING or SELECT list holds a subquery or a volatile function"
+            );
+        };
+        if !scalar_allowed {
+            return not_impl_err!(
+                "ANY or ALL over a correlated aggregate with a HAVING outside of a WHERE clause or a SELECT list"
+            );
+        }
+        return Ok(Expr::Case(expr::Case {
+            expr: None,
+            when_then_expr: vec![(
+                Box::new(having),
+                Box::new(Expr::BinaryExpr(expr::BinaryExpr::new(
+                    expr,
+                    op,
+                    Box::new(value),
+                ))),
+            )],
+            else_expr: Some(Box::new(lit(matches!(quantifier, SetQuantifier::All)))),
+        }));
+    }
+
     let left_expr = to_outer_reference(*expr, outer_schema)?;
     // The subquery can read a relation with the outer query's name, as in
     // `x = ANY (SELECT x FROM t)` over `t`. Decorrelation drops the outer
@@ -282,6 +320,104 @@ fn split_having_over_one_row(plan: &LogicalPlan) -> Option<(Expr, LogicalPlan)> 
             Some((filter.predicate.clone(), filter.input.as_ref().clone()))
         }
         _ => None,
+    }
+}
+
+/// The outputs and filters of a plan, as expressions over the output of the
+/// aggregate without `GROUP BY` below it.
+struct OverAggregate {
+    outputs: Vec<Expr>,
+    filters: Vec<Expr>,
+    aggregate: LogicalPlan,
+}
+
+impl OverAggregate {
+    fn try_new(plan: &LogicalPlan) -> Option<Self> {
+        match plan {
+            LogicalPlan::Projection(projection) => {
+                let below = Self::try_new(&projection.input)?;
+                let outputs = projection
+                    .expr
+                    .iter()
+                    .map(|expr| below.over_aggregate(expr, &projection.input))
+                    .collect::<Option<_>>()?;
+                Some(Self { outputs, ..below })
+            }
+            LogicalPlan::SubqueryAlias(alias) => Self::try_new(&alias.input),
+            LogicalPlan::Filter(filter) => {
+                let mut below = Self::try_new(&filter.input)?;
+                let predicate = below.over_aggregate(&filter.predicate, &filter.input)?;
+                below.filters.push(predicate);
+                Some(below)
+            }
+            LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty() => {
+                Some(Self {
+                    outputs: plan
+                        .schema()
+                        .columns()
+                        .into_iter()
+                        .map(Expr::from)
+                        .collect(),
+                    filters: vec![],
+                    aggregate: plan.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Replaces the columns of `input`, which this describes.
+    fn over_aggregate(&self, expr: &Expr, input: &LogicalPlan) -> Option<Expr> {
+        expr.clone()
+            .transform_up(|expr| match &expr {
+                Expr::Column(column) => {
+                    let index = input.schema().index_of_column(column)?;
+                    Ok(Transformed::yes(self.outputs[index].clone().unalias()))
+                }
+                _ => Ok(Transformed::no(expr)),
+            })
+            .data()
+            .ok()
+    }
+
+    fn having(&self) -> Option<Expr> {
+        conjunction(self.filters.iter().cloned())
+    }
+
+    /// `expr` for the outer query, or `None` if it cannot be moved there.
+    fn in_outer_query(
+        &self,
+        expr: Expr,
+        outer_schema: &DFSchema,
+        subquery: &Subquery,
+    ) -> Result<Option<Expr>> {
+        let mut movable = !expr.is_volatile();
+        let moved = expr.transform_up(|expr| match expr {
+            Expr::Column(column) => {
+                let value = LogicalPlanBuilder::from(self.aggregate.clone())
+                    .project(vec![Expr::Column(column)])?
+                    .build()?;
+                Ok(Transformed::yes(scalar_subquery(value, subquery)))
+            }
+            Expr::OuterReferenceColumn(field, column) => {
+                if outer_schema.has_column(&column) {
+                    Ok(Transformed::yes(Expr::Column(column)))
+                } else {
+                    movable = false;
+                    Ok(Transformed::no(Expr::OuterReferenceColumn(field, column)))
+                }
+            }
+            Expr::ScalarSubquery(ref subquery) => {
+                movable &= subquery.outer_ref_columns.is_empty();
+                Ok(Transformed::no(expr))
+            }
+            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => {
+                movable = false;
+                Ok(Transformed::no(expr))
+            }
+            expr => Ok(Transformed::no(expr)),
+        })?;
+        Ok(movable.then_some(moved.data))
     }
 }
 
