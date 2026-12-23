@@ -5529,3 +5529,88 @@ query P
 SELECT date_bin(NULL, TIMESTAMP '2023-01-01 12:30:00', TIMESTAMP '2023-01-01 12:00:00')
 ----
 NULL
+
+##########
+## Compare a column with a literal of a finer unit
+##########
+
+statement ok
+CREATE TABLE ts_coarse AS
+SELECT
+  arrow_cast(column1, 'Timestamp(Second, None)') AS s,
+  arrow_cast(column1, 'Timestamp(Millisecond, None)') AS ms
+FROM (VALUES (-2), (-1), (0), (1), (2), (3), (NULL));
+
+# The literal lies between two values of the column
+query IIIIIIII
+SELECT
+  count(*) FILTER (WHERE s < TIMESTAMP '1970-01-01 00:00:01.6'),
+  count(*) FILTER (WHERE s <= TIMESTAMP '1970-01-01 00:00:01.6'),
+  count(*) FILTER (WHERE s > TIMESTAMP '1970-01-01 00:00:01.6'),
+  count(*) FILTER (WHERE s >= TIMESTAMP '1970-01-01 00:00:01.6'),
+  count(*) FILTER (WHERE s = TIMESTAMP '1970-01-01 00:00:01.6'),
+  count(*) FILTER (WHERE s <> TIMESTAMP '1970-01-01 00:00:01.6'),
+  count(*) FILTER (WHERE s IS DISTINCT FROM TIMESTAMP '1970-01-01 00:00:01.6'),
+  count(*) FILTER (WHERE s IN (TIMESTAMP '1970-01-01 00:00:01.6'))
+FROM ts_coarse;
+----
+4 4 2 2 0 6 7 0
+
+# Before 1970 it rounds to the same sides
+query IIII
+SELECT
+  count(*) FILTER (WHERE s < TIMESTAMP '1969-12-31 23:59:58.4'),
+  count(*) FILTER (WHERE s <= TIMESTAMP '1969-12-31 23:59:58.4'),
+  count(*) FILTER (WHERE s > TIMESTAMP '1969-12-31 23:59:58.4'),
+  count(*) FILTER (WHERE s >= TIMESTAMP '1969-12-31 23:59:58.4')
+FROM ts_coarse;
+----
+1 1 5 5
+
+query I
+SELECT count(*) FROM ts_coarse WHERE ms < TIMESTAMP '1970-01-01 00:00:00.0016';
+----
+4
+
+query I
+SELECT count(*) FROM ts_coarse WHERE TIMESTAMP '1970-01-01 00:00:00.0016' > ms;
+----
+4
+
+query I
+SELECT count(*) FROM ts_coarse WHERE ms = TIMESTAMP '1970-01-01 00:00:00.0016';
+----
+0
+
+query I
+SELECT count(*) FROM ts_coarse WHERE ms NOT IN (TIMESTAMP '1970-01-01 00:00:00.0016');
+----
+6
+
+# Longer lists stay lists
+query I
+SELECT count(*) FROM ts_coarse WHERE s IN (
+  TIMESTAMP '1970-01-01 00:00:01.6', TIMESTAMP '1970-01-01 00:00:02', TIMESTAMP '1970-01-01 00:00:03',
+  TIMESTAMP '1970-01-01 00:00:04', TIMESTAMP '1970-01-01 00:00:05'
+);
+----
+2
+
+query I
+SELECT count(*) FROM ts_coarse WHERE s < '1970-01-01T00:00:01.6';
+----
+4
+
+# A range filter still compares the column itself, with the literal rounded
+query TT
+EXPLAIN SELECT ms FROM ts_coarse WHERE ms >= TIMESTAMP '1970-01-01 00:00:00.0016';
+----
+logical_plan
+01)Filter: ts_coarse.ms >= TimestampMillisecond(2, None)
+02)--TableScan: ts_coarse projection=[ms]
+physical_plan
+01)FilterExec: ms@0 >= 2
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE ts_coarse;
