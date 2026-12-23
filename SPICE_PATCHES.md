@@ -36,12 +36,15 @@ A change that adds, drops or upstreams a patch updates its row here.
 | A predicate with `TRY_CAST` never marks a Parquet row group or page as fully matched | 56.0.0 skips the row filter there and returns rows whose `TRY_CAST` is NULL |
 | A correlated scalar subquery with a filter above its `HAVING` is rejected | 56.0.0 drops the `HAVING` and returns a value |
 | A null-aware join is unparsed as `NOT IN`, or as `NOT EXISTS` with the NULL cases written out; Substrait gets the NULL cases in the join expression. A null-aware mark join that has no such form is rejected | 56.0.0 plans `NOT IN` as a null-aware join, and both converters dropped the flag and returned rows that `NOT IN` excludes |
-| Pretty SQL keeps the parentheses of an `OR` that is combined with `AND` | without them the SQL had another meaning |
+| Pretty SQL keeps the parentheses of an `OR` that is combined with `AND`, and of a boolean `NOT IN` probe | without them the SQL had another meaning |
 | Eager aggregation keeps the null-aware keys of the join it rebuilds | 56.0.0 joins can have them; the rule failed to plan the query |
 | A comparison through `TRY_CAST`, or a physical cast with `safe`, is not rewritten when the cast can overflow to NULL | the rewrite returned rows whose `TRY_CAST` is NULL |
 | A named-argument call with a gap is rejected unless the function resolves names itself (`TypeSignature::UserDefined`) | the next argument was used at the wrong position |
-| A correlated scalar, `IN`, `EXISTS` or `LATERAL` subquery over an aggregate is rejected when its value for an unmatched row cannot be computed | the query returned a wrong value for unmatched rows |
-| `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input, or is rejected (also for a volatile function) | the comparison was wrong for outer rows with no match |
+| A correlated scalar, `IN`, `EXISTS` or `LATERAL` subquery over an aggregate is rejected when its value for an unmatched row, or whether a `HAVING` keeps that row, cannot be computed | the query returned a wrong value for unmatched rows, or lost them |
+| `LATERAL` drops an outer row when the `HAVING` rejects the aggregate's row over no input | the join returned the outer row with NULLs |
+| A correlated aggregate is not grouped by a correlation column under a lossy cast | one outer row matched several groups |
+| No filter moves below an aggregate without `GROUP BY` | the aggregate returned a row that the filter rejects |
+| `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input, or is rejected (also for a volatile function, or a filter above the `HAVING` that can fail) | the comparison was wrong for outer rows with no match |
 | The object version pin, and each file's ETag and version, are encoded in plans (protobuf tags from 1000) | a decoded scan read the current object instead of the listed one |
 | A Vortex, Avro or Parquet scan node without its feature is an error | decoding it panicked |
 | Sort spill compaction subtracts view data buffers | arrow 60 counts them in `get_slice_memory_size` |
@@ -53,8 +56,8 @@ A change that adds, drops or upstreams a patch updates its row here.
   apache/datafusion#24677, apache/datafusion#24746), so it may be droppable.
 - The vortex variant of `ListingTableScanNode` has protobuf tag 1000, because
   upstream uses 17 for `fetch`. Other fork-only fields also start at 1000.
-- `vortex-datafusion` is pinned to a revision for DataFusion 55. The `vortex`
-  feature needs its port.
+- `vortex-datafusion` is pinned to the head of spiceai/vortex#123. Repin it to
+  the merged commit.
 
 ## Patches
 
