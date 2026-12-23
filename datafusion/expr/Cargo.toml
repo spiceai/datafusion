@@ -70,6 +70,15 @@ serde_json = { workspace = true }
 sqlparser = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 ctor = { workspace = true }
 env_logger = { workspace = true }
 insta = { workspace = true }
+
+[[bench]]
+name = "find_valid_equijoin_key_pair"
+harness = false
+
+[[bench]]
+name = "normalize_columns"
+harness = false

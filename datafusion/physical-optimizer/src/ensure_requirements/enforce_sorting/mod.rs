@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Sort enforcement helpers. The standalone `EnforceSorting` rule that
 //! previously lived here has been retired in favour of `EnsureRequirements`
@@ -49,6 +36,7 @@ pub mod sort_pushdown;
 use std::sync::Arc;
 
 use crate::output_requirements::OutputRequirementExec;
+use crate::row_bound::{RowBound, limit_node};
 use crate::utils::{
     add_sort_above, add_sort_above_with_check, is_coalesce_partitions, is_limit,
     is_repartition, is_sort, is_sort_preserving_merge, is_window,
@@ -60,7 +48,7 @@ use datafusion_common::tree_node::Transformed;
 use datafusion_physical_expr::{Distribution, Partitioning};
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, LexRequirement};
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::limit::LocalLimitExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::partial_sort::PartialSortExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
@@ -215,7 +203,7 @@ pub fn replace_with_partial_sort(
 
     let mut common_prefix_length = 0;
     while child_eq_properties
-        .ordering_satisfy(sort_exprs[0..common_prefix_length + 1].to_vec())?
+        .ordering_satisfy(sort_exprs[0..=common_prefix_length].iter().cloned())?
     {
         common_prefix_length += 1;
     }
@@ -421,7 +409,7 @@ pub fn ensure_sorting(
     };
 
     let plan = &requirements.plan;
-    let mut updated_children = vec![];
+    let mut updated_children = Vec::with_capacity(requirements.children.len());
     for (idx, (required_ordering, mut child)) in plan
         .required_input_ordering()
         .into_iter()
@@ -468,8 +456,7 @@ pub fn ensure_sorting(
         // single partition.
         let child_node = requirements.children.swap_remove(0);
         if let Some(fetch) = requirements.plan.fetch() {
-            let mut limit = LocalLimitExec::new(Arc::clone(&child_node.plan), fetch);
-            limit.set_required_ordering(requirements.plan.output_ordering().cloned());
+            let limit = LocalLimitExec::new(Arc::clone(&child_node.plan), fetch);
             return Ok(Transformed::yes(PlanContext::new(
                 Arc::new(limit),
                 false,
@@ -514,23 +501,13 @@ fn analyze_immediate_sort_removal(
             .with_fetch(sort_exec.fetch()),
         ) as _
     } else {
-        // Remove the sort:
+        // Remove the sort, keeping its fetch as a limit:
         node.children = node.children.swap_remove(0).children;
-        if let Some(fetch) = sort_exec.fetch() {
-            let required_ordering = sort_exec.properties().output_ordering().cloned();
-            // If the sort has a fetch, we need to add a limit:
-            if properties.output_partitioning().partition_count() == 1 {
-                let mut global_limit =
-                    GlobalLimitExec::new(Arc::clone(sort_input), 0, Some(fetch));
-                global_limit.set_required_ordering(required_ordering);
-                Arc::new(global_limit)
-            } else {
-                let mut local_limit = LocalLimitExec::new(Arc::clone(sort_input), fetch);
-                local_limit.set_required_ordering(required_ordering);
-                Arc::new(local_limit)
+        match sort_exec.fetch() {
+            Some(fetch) => {
+                limit_node(Arc::clone(sort_input), RowBound::fetch(Some(fetch)))
             }
-        } else {
-            Arc::clone(sort_input)
+            None => Arc::clone(sort_input),
         }
     };
     for child in node.children.iter_mut() {
@@ -783,7 +760,7 @@ fn remove_corresponding_sort_from_sub_plan(
                 repartition.properties().output_partitioning().clone(),
             )?) as _;
         }
-    };
+    }
     // Deleting a merging sort may invalidate distribution requirements.
     // Ensure that we stay compliant with such requirements:
     if requires_single_partition && node.plan.output_partitioning().partition_count() > 1

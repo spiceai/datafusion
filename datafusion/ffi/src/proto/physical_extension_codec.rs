@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::any::Any;
 use std::ffi::c_void;
@@ -127,9 +114,9 @@ impl FFI_PhysicalExtensionCodec {
         unsafe { &(*private_data).codec }
     }
 
-    fn runtime(&self) -> &Option<Handle> {
+    fn runtime(&self) -> Option<&Handle> {
         let private_data = self.private_data as *const PhysicalExtensionCodecPrivateData;
-        unsafe { &(*private_data).runtime }
+        unsafe { (*private_data).runtime.as_ref() }
     }
 }
 
@@ -138,7 +125,7 @@ unsafe extern "C" fn try_decode_fn_wrapper(
     buf: SSlice<u8>,
     inputs: SVec<FFI_ExecutionPlan>,
 ) -> FFI_Result<FFI_ExecutionPlan> {
-    let runtime = codec.runtime().clone();
+    let runtime = codec.runtime().cloned();
     let task_ctx: Arc<TaskContext> =
         sresult_return!((&codec.task_ctx_provider).try_into());
     let codec = codec.inner();
@@ -257,8 +244,11 @@ unsafe extern "C" fn try_encode_udwf_fn_wrapper(
 
 unsafe extern "C" fn release_fn_wrapper(codec: &mut FFI_PhysicalExtensionCodec) {
     unsafe {
-        let private_data =
-            Box::from_raw(codec.private_data as *mut PhysicalExtensionCodecPrivateData);
+        let private_data = Box::from_raw(
+            codec
+                .private_data
+                .cast::<PhysicalExtensionCodecPrivateData>(),
+        );
         drop(private_data);
     }
 }
@@ -267,7 +257,7 @@ unsafe extern "C" fn clone_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
 ) -> FFI_PhysicalExtensionCodec {
     let old_codec = Arc::clone(codec.inner());
-    let runtime = codec.runtime().clone();
+    let runtime = codec.runtime().cloned();
 
     FFI_PhysicalExtensionCodec::new(old_codec, runtime, codec.task_ctx_provider.clone())
 }
@@ -319,7 +309,7 @@ impl FFI_PhysicalExtensionCodec {
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
             version: crate::version,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -534,7 +524,7 @@ pub(crate) mod tests {
             let udf = node.inner();
             if !udf.is::<AbsFunc>() {
                 return exec_err!("TestExtensionCodec only expects Abs UDF");
-            };
+            }
 
             buf.push(Self::ABS_FUNC_SERIALIZED);
 

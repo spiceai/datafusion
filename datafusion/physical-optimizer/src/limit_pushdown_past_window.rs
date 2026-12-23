@@ -1,44 +1,22 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::PhysicalOptimizerRule;
-use datafusion_common::ScalarValue;
+use crate::row_bound::RowBound;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_expr::{LimitEffect, WindowFrameBound, WindowFrameUnits};
-use datafusion_physical_expr::window::{
-    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
-    StandardWindowFunctionExpr, WindowExpr,
-};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_physical_expr::{AcrossPartitions, physical_exprs_contains};
-use datafusion_physical_plan::execution_plan::CardinalityEffect;
-use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
-use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
-use std::cmp;
+use datafusion_physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, LimitBehavior, Partitioning, WindowLookahead,
+};
 use std::sync::Arc;
 
 /// This rule inspects [`ExecutionPlan`]'s attempting to find fetch limits that were not pushed
-/// down by `LimitPushdown` because [BoundedWindowAggExec]s were "in the way". If the window is
-/// bounded by [WindowFrameUnits::Rows] then we calculate the adjustment needed to grow the limit
-/// and continue pushdown.
+/// down by `LimitPushdown` because windows ([`LimitBehavior::Window`]) were "in the way". If a
+/// window's lookahead is known, the limit grows by it and pushdown continues.
 #[derive(Default, Clone, Debug)]
 pub struct LimitPushPastWindows;
 
@@ -48,8 +26,9 @@ impl LimitPushPastWindows {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Eq, PartialEq, Default)]
 enum Phase {
+    #[default]
     FindOrGrow,
     Apply,
 }
@@ -61,17 +40,24 @@ struct TraverseState {
     /// Whether rows that tie on the ordering of the merge the limit came from
     /// share one of its input partitions.
     pub ties_in_one_partition: bool,
+    pub phase: Phase,
 }
 
 impl TraverseState {
+    /// Forget the chain we were walking: no limit in hand, nothing to grow by,
+    /// and back to looking for the next limit.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Start a chain from a limit we just found, abandoning whatever chain we
+    /// were walking: that one never found a sort to apply to, and this limit is
+    /// the one that governs everything below here.
     pub fn reset_limit(&mut self, limit: Option<usize>, ties_in_one_partition: bool) {
         self.limit = limit;
         self.lookahead = 0;
         self.ties_in_one_partition = ties_in_one_partition;
-    }
-
-    pub fn max_lookahead(&mut self, new_val: usize) {
-        self.lookahead = self.lookahead.max(new_val);
+        self.phase = Phase::FindOrGrow;
     }
 }
 
@@ -85,7 +71,6 @@ impl PhysicalOptimizerRule for LimitPushPastWindows {
             return Ok(original);
         }
         let mut ctx = TraverseState::default();
-        let mut phase = Phase::FindOrGrow;
         let result = original.transform_down(|node| {
             // helper closure to DRY out most the early return cases
             let reset = |node,
@@ -93,7 +78,7 @@ impl PhysicalOptimizerRule for LimitPushPastWindows {
              -> datafusion_common::Result<
                 Transformed<Arc<dyn ExecutionPlan>>,
             > {
-                ctx.reset_limit(None, false);
+                ctx.reset();
                 Ok(Transformed::no(node))
             };
 
@@ -102,43 +87,41 @@ impl PhysicalOptimizerRule for LimitPushPastWindows {
                 return reset(node, &mut ctx);
             }
 
-            // grab the latest limit we see
-            if phase == Phase::FindOrGrow && get_limit(&node, &mut ctx) {
+            // Grab the latest limit we see. The phase only has to hold us back at
+            // a `SortPreservingMergeExec`, which is both a limit source and an
+            // apply target; a plain limit node is never an apply target, so
+            // reading it is always safe -- and it is more current than the chain
+            // we were on, which has not found a sort to apply to.
+            if (ctx.phase == Phase::FindOrGrow || !node.is::<SortPreservingMergeExec>())
+                && get_limit(&node, &mut ctx)
+            {
                 return Ok(Transformed::no(node));
             }
 
             // grow the limit if we hit a window function
-            if let Some(window) = node.downcast_ref::<BoundedWindowAggExec>() {
-                phase = Phase::Apply;
-                if !grow_limit(window, &mut ctx) {
+            if let LimitBehavior::Window(lookahead) = node.limit_behavior() {
+                ctx.phase = Phase::Apply;
+                if !grow_limit(lookahead, &mut ctx) {
                     return reset(node, &mut ctx);
                 }
                 return Ok(Transformed::no(node));
             }
 
             // Apply the limit if we hit a sortpreservingmerge node
-            if phase == Phase::Apply
+            if ctx.phase == Phase::Apply
                 && let Some(out) = apply_limit(&node, &mut ctx)
             {
                 return Ok(out);
             }
 
             // nodes along the way
-            if !node.supports_limit_pushdown() {
-                return reset(node, &mut ctx);
-            }
-            if let Some(part) = node.downcast_ref::<RepartitionExec>() {
-                let output = part.partitioning().partition_count();
-                let input = part.input().output_partitioning().partition_count();
-                if output < input {
-                    return reset(node, &mut ctx);
-                }
-            }
-            match node.cardinality_effect() {
-                CardinalityEffect::Unknown => return reset(node, &mut ctx),
-                CardinalityEffect::LowerEqual => return reset(node, &mut ctx),
-                CardinalityEffect::Equal => {}
-                CardinalityEffect::GreaterEqual => {}
+            match node.limit_behavior() {
+                LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput => {}
+                LimitBehavior::Merge if node.fetch().is_none() => {}
+                LimitBehavior::Stops
+                | LimitBehavior::Limit { .. }
+                | LimitBehavior::Merge
+                | LimitBehavior::Window(_) => return reset(node, &mut ctx),
             }
 
             Ok(Transformed::no(node))
@@ -155,36 +138,28 @@ impl PhysicalOptimizerRule for LimitPushPastWindows {
     }
 }
 
-fn grow_limit(window: &BoundedWindowAggExec, ctx: &mut TraverseState) -> bool {
-    let mut max_rel = 0;
-    for expr in window.window_expr().iter() {
-        // grow based on function requirements
-        match get_limit_effect(expr) {
-            LimitEffect::None => {}
-            LimitEffect::Unknown => return false,
-            LimitEffect::Relative(rel) => max_rel = max_rel.max(rel),
-            LimitEffect::Absolute(val) => {
-                let cur = ctx.limit.unwrap_or(0);
-                ctx.limit = Some(cur.max(val))
-            }
-        }
-
-        // grow based on frames
-        let frame = expr.get_window_frame();
-        if frame.units != WindowFrameUnits::Rows {
-            return false; // expression-based limits not statically evaluatable
-        }
-        let Some(end_bound) = bound_to_usize(&frame.end_bound) else {
-            return false; // can't optimize unbounded window expressions
-        };
-        ctx.max_lookahead(end_bound);
+fn grow_limit(lookahead: Option<WindowLookahead>, ctx: &mut TraverseState) -> bool {
+    let Some(lookahead) = lookahead else {
+        return false;
+    };
+    // Only raise a limit we actually have. With nothing in hand there is no
+    // limit to raise, and inventing one truncates a sort that has no `LIMIT`
+    // above it at all.
+    if let (Some(min_rows), Some(cur)) = (lookahead.min_rows, ctx.limit) {
+        ctx.limit = Some(cur.max(min_rows));
     }
-
-    // finish grow
-    ctx.max_lookahead(ctx.lookahead.saturating_add(max_rel));
-    // A limit that overflows with the lookahead bounds nothing.
-    let limit = ctx.limit.unwrap_or(0);
-    limit.checked_add(ctx.lookahead).is_some()
+    // A window reads ahead of every row the windows above it need, so stacked
+    // windows add their lookaheads. Expressions within one window share theirs,
+    // which `WindowLookahead` has already taken the maximum over.
+    //
+    // Frame bounds come straight from the query and can be as large as
+    // `u64::MAX`, so saturate instead of overflowing. A saturated lookahead
+    // makes the `checked_add` in `apply_limit` fail, which skips the pushdown.
+    ctx.lookahead = ctx
+        .lookahead
+        .saturating_add(lookahead.frame_end)
+        .saturating_add(lookahead.relative);
+    true
 }
 
 fn apply_limit(
@@ -194,38 +169,48 @@ fn apply_limit(
     if !node.is::<SortExec>() && !node.is::<SortPreservingMergeExec>() {
         return None;
     }
-    let latest = ctx.limit.take();
-    let Some(fetch) = latest else {
-        ctx.reset_limit(None, false);
+    // Taking the state both reads the chain we were walking and forgets it.
+    let TraverseState {
+        limit,
+        lookahead,
+        ties_in_one_partition,
+        ..
+    } = std::mem::take(ctx);
+    // A fetch that overflows can't drop any rows, so skip the pushdown rather
+    // than turning the sort into a TopK that holds every row and can't spill.
+    let fetch = limit
+        .and_then(|limit| limit.checked_add(lookahead))
+        .map(|fetch| node.fetch().map_or(fetch, |existing| existing.min(fetch)));
+    // A `SortPreservingMergeExec` emits its input's first rows in order, so its
+    // fetch bounds every partition below it too: start the next chain from it.
+    // This sits before the early return below on purpose -- with no limit in hand
+    // the merge is left alone, but its own fetch is still a bound to carry down.
+    if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
+        ctx.reset_limit(
+            fetch.or_else(|| node.fetch()),
+            ties_stay_in_one_partition(merge),
+        );
+    }
+    let Some(fetch) = fetch else {
         return Some(Transformed::no(Arc::clone(node)));
     };
     // A node with more than one output partition keeps the globally first
     // `fetch` rows, not the first rows of each partition the window reads. An
     // ordered merge above the window makes it a bound again: a row the window
     // got wrong lost to `fetch` rows that all reach the merge before it.
-    if node.output_partitioning().partition_count() > 1 && !ctx.ties_in_one_partition {
-        return Some(Transformed::new(
-            Arc::clone(node),
-            false,
-            TreeNodeRecursion::Stop,
-        ));
+    if node.output_partitioning().partition_count() > 1 && !ties_in_one_partition {
+        return Some(Transformed::no(Arc::clone(node)));
     }
-    let fetch = match node.fetch() {
-        None => fetch + ctx.lookahead,
-        Some(existing) => cmp::min(existing, fetch + ctx.lookahead),
-    };
-    Some(Transformed::complete(node.with_fetch(Some(fetch)).unwrap()))
+    // Carry on past this sort rather than stopping: the subtree below may hold
+    // another independent limit over another window.
+    Some(Transformed::yes(node.with_fetch(Some(fetch)).unwrap()))
 }
 
 fn get_limit(node: &Arc<dyn ExecutionPlan>, ctx: &mut TraverseState) -> bool {
-    if let Some(limit) = node.downcast_ref::<GlobalLimitExec>() {
-        ctx.reset_limit(limit.fetch().map(|fetch| fetch + limit.skip()), false);
-        return true;
-    }
     // In distributed execution, GlobalLimitExec becomes LocalLimitExec
     // per partition. Handle it the same way (LocalLimitExec has no skip).
-    if let Some(limit) = node.downcast_ref::<LocalLimitExec>() {
-        ctx.reset_limit(Some(limit.fetch()), false);
+    if let Some(limit) = RowBound::of_limit_node(node) {
+        ctx.reset_limit(limit.input_rows(), false);
         return true;
     }
     if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
@@ -259,63 +244,24 @@ fn ties_stay_in_one_partition(merge: &SortPreservingMergeExec) -> bool {
     })
 }
 
-/// Examines the `WindowExpr` and decides:
-/// 1. The expression does not change the window size
-/// 2. The expression grows it by X amount
-/// 3. We don't know
-///
-/// # Arguments
-///
-/// * `expr` the expression to examine
-///
-/// # Returns
-///
-/// The effect on the limit
-fn get_limit_effect(expr: &Arc<dyn WindowExpr>) -> LimitEffect {
-    // White list aggregates
-    if expr.as_any().is::<PlainAggregateWindowExpr>()
-        || expr.as_any().is::<SlidingAggregateWindowExpr>()
-    {
-        return LimitEffect::None;
-    }
-
-    // Grab the window function
-    let Some(swe) = expr.as_any().downcast_ref::<StandardWindowExpr>() else {
-        return LimitEffect::Unknown; // should be only remaining type
-    };
-    let swfe = swe.get_standard_func_expr();
-    let Some(udf) = swfe.as_any().downcast_ref::<WindowUDFExpr>() else {
-        return LimitEffect::Unknown; // should be only remaining type
-    };
-    udf.limit_effect()
-}
-
-fn bound_to_usize(bound: &WindowFrameBound) -> Option<usize> {
-    match bound {
-        WindowFrameBound::Preceding(_) => Some(0),
-        WindowFrameBound::CurrentRow => Some(0),
-        WindowFrameBound::Following(ScalarValue::UInt64(Some(scalar))) => {
-            Some(*scalar as usize)
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, FieldRef, Schema};
     use datafusion_common::ScalarValue;
     use datafusion_expr::Operator;
     use datafusion_expr::WindowFrame;
-    use datafusion_expr::{WindowFrameBound, WindowFrameUnits, WindowUDF};
-    use datafusion_functions_window::row_number::row_number_udwf;
+    use datafusion_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
+    use datafusion_expr::{
+        LimitEffect, PartitionEvaluator, Signature, WindowFrameBound, WindowFrameUnits,
+        WindowUDF, WindowUDFImpl,
+    };
+    use datafusion_functions_window::row_number::{RowNumber, row_number_udwf};
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{BinaryExpr, Column, col, lit};
     use datafusion_physical_expr::window::StandardWindowExpr;
     use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion_physical_plan::InputOrderMode;
-    use datafusion_physical_plan::Partitioning;
     use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion_physical_plan::displayable;
     use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
@@ -851,6 +797,145 @@ mod tests {
                 SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
                   RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
                     PlaceholderRowExec
+        "#);
+    }
+
+    /// A window whose input is not grouped by partition key reads ahead by an
+    /// amount no frame bound describes, so the rule has to leave the sort below it
+    /// alone. This is the plan from [`global_limit_pushes_past_window`] with only
+    /// the input order mode changed.
+    #[test]
+    fn interleaved_partitions_block_the_pushdown() {
+        let input: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(schema()));
+        let window = sort_then_window(
+            &row_number_udwf(),
+            "row_number",
+            input,
+            InputOrderMode::Linear,
+        )
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(window, 0, Some(100)));
+        let optimized = optimize(plan);
+        assert_snapshot!(plan_str(optimized.as_ref()), @r#"
+        GlobalLimitExec: skip=0, fetch=100
+          BoundedWindowAggExec: wdw=[row_number: Field { "row_number": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Linear]
+            SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+              PlaceholderRowExec
+        "#);
+    }
+
+    /// A `row_number` wrapper that claims it always needs at least 200 input rows.
+    /// No in-tree window function returns [`LimitEffect::Absolute`], so wrapping one
+    /// is the only way to reach that arm of `grow_limit`.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct AtLeast200(RowNumber);
+
+    impl WindowUDFImpl for AtLeast200 {
+        fn name(&self) -> &str {
+            "at_least_200"
+        }
+
+        fn signature(&self) -> &Signature {
+            self.0.signature()
+        }
+
+        fn partition_evaluator(
+            &self,
+            args: PartitionEvaluatorArgs,
+        ) -> datafusion_common::Result<Box<dyn PartitionEvaluator>> {
+            self.0.partition_evaluator(args)
+        }
+
+        fn field(&self, args: WindowUDFFieldArgs) -> datafusion_common::Result<FieldRef> {
+            self.0.field(args)
+        }
+
+        fn limit_effect(&self, _args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+            LimitEffect::Absolute(200)
+        }
+    }
+
+    /// Build `[GlobalLimitExec(100) →] BoundedWindowAggExec(at_least_200) → SortExec
+    /// → PlaceholderRowExec`. Without the limit there is no fetch anywhere in the plan.
+    fn build_absolute_plan(
+        with_limit: bool,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let input: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(schema()));
+        let udwf = Arc::new(WindowUDF::from(AtLeast200(RowNumber::new())));
+        let window =
+            sort_then_window(&udwf, "at_least_200", input, InputOrderMode::Sorted)?;
+
+        Ok(if with_limit {
+            Arc::new(GlobalLimitExec::new(window, 0, Some(100)))
+        } else {
+            window
+        })
+    }
+
+    /// Build `GlobalLimitExec(100) → BoundedWindowAggExec(row_number) → SortExec
+    /// → BoundedWindowAggExec(at_least_200) → SortExec → PlaceholderRowExec`.
+    ///
+    /// The outer sort consumes the limit, so the inner window is reached with
+    /// nothing in hand and the inner sort has no limit above it at all. Only this
+    /// PR makes the shape reachable: before it, applying a fetch ended the walk,
+    /// so nothing below the outer sort was ever visited.
+    fn build_nested_absolute_plan() -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let input: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(schema()));
+        let udwf = Arc::new(WindowUDF::from(AtLeast200(RowNumber::new())));
+        let inner =
+            sort_then_window(&udwf, "at_least_200", input, InputOrderMode::Sorted)?;
+        let outer = sort_then_window(
+            &row_number_udwf(),
+            "row_number",
+            inner,
+            InputOrderMode::Sorted,
+        )?;
+
+        Ok(Arc::new(GlobalLimitExec::new(outer, 0, Some(100))))
+    }
+
+    /// With no limit in the plan there is nothing to raise, so the sort must stay a
+    /// full sort. Turning it into a TopK here would drop rows the query asked for.
+    #[test]
+    fn absolute_limit_effect_does_not_invent_a_limit() {
+        let plan = build_absolute_plan(false).unwrap();
+        let optimized = optimize(plan);
+        assert_snapshot!(plan_str(optimized.as_ref()), @r#"
+        BoundedWindowAggExec: wdw=[at_least_200: Field { "at_least_200": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+          SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+            PlaceholderRowExec
+        "#);
+    }
+
+    /// A limit that is in the plan is still raised to the window's floor: 100 rows
+    /// are asked for, the window needs 200, so the sort fetches 200.
+    #[test]
+    fn absolute_limit_effect_raises_an_existing_limit() {
+        let plan = build_absolute_plan(true).unwrap();
+        let optimized = optimize(plan);
+        assert_snapshot!(plan_str(optimized.as_ref()), @r#"
+        GlobalLimitExec: skip=0, fetch=100
+          BoundedWindowAggExec: wdw=[at_least_200: Field { "at_least_200": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+            SortExec: TopK(fetch=200), expr=[a@0 ASC], preserve_partitioning=[true]
+              PlaceholderRowExec
+        "#);
+    }
+
+    /// The nested variant: the limit is spent on the outer sort, so the inner
+    /// window's `Absolute(200)` has nothing to raise. It must not become a fetch
+    /// on the inner sort, which no `LIMIT` sits above.
+    #[test]
+    fn absolute_limit_effect_does_not_invent_a_limit_below_an_applied_sort() {
+        let plan = build_nested_absolute_plan().unwrap();
+        let optimized = optimize(plan);
+        assert_snapshot!(plan_str(optimized.as_ref()), @r#"
+        GlobalLimitExec: skip=0, fetch=100
+          BoundedWindowAggExec: wdw=[row_number: Field { "row_number": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+            SortExec: TopK(fetch=100), expr=[a@0 ASC], preserve_partitioning=[true], sort_prefix=[a@0 ASC]
+              BoundedWindowAggExec: wdw=[at_least_200: Field { "at_least_200": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+                  PlaceholderRowExec
         "#);
     }
 }

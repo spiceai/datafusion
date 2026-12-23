@@ -1,21 +1,8 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::{cmp::Ordering, collections::HashSet, sync::Arc, vec};
+use std::{cmp::Ordering, collections::HashSet, str::FromStr, sync::Arc, vec};
 
 use super::{
     Unparser,
@@ -38,6 +25,7 @@ use datafusion_expr::{
     utils::{conjunction, grouping_set_to_exprlist},
 };
 
+use arrow::compute::DatePart;
 use indexmap::IndexSet;
 use sqlparser::ast;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -1891,6 +1879,11 @@ pub(crate) fn try_transform_to_simple_table_scan_with_filters(
                 plan_stack.push(filter.input.as_ref());
             }
             LogicalPlan::TableScan(table_scan) => {
+                // The caller re-emits the filters and the `fetch`, but not an
+                // offset, so a scan that skips rows is unparsed whole.
+                if table_scan.skip.is_some() {
+                    return Ok(None);
+                }
                 let table_schema = table_scan.source.schema();
                 let filter_schema = DFSchema::try_from_qualified_schema(
                     table_scan.table_name.clone(),
@@ -2003,13 +1996,13 @@ pub(crate) fn date_part_to_sql(
         (DateFieldExtractStyle::Extract, 2) => {
             let date_expr = unparser.expr_to_sql_with_nesting(&date_part_args[1])?;
             if let Expr::Literal(ScalarValue::Utf8(Some(field)), _) = &date_part_args[0] {
-                let field = match field.to_lowercase().as_str() {
-                    "year" => ast::DateTimeField::Year,
-                    "month" => ast::DateTimeField::Month,
-                    "day" => ast::DateTimeField::Day,
-                    "hour" => ast::DateTimeField::Hour,
-                    "minute" => ast::DateTimeField::Minute,
-                    "second" => ast::DateTimeField::Second,
+                let field = match DatePart::from_str(field) {
+                    Ok(DatePart::Year) => ast::DateTimeField::Year,
+                    Ok(DatePart::Month) => ast::DateTimeField::Month,
+                    Ok(DatePart::Day) => ast::DateTimeField::Day,
+                    Ok(DatePart::Hour) => ast::DateTimeField::Hour,
+                    Ok(DatePart::Minute) => ast::DateTimeField::Minute,
+                    Ok(DatePart::Second) => ast::DateTimeField::Second,
                     _ => return Ok(None),
                 };
 
@@ -2024,13 +2017,13 @@ pub(crate) fn date_part_to_sql(
             let column = unparser.expr_to_sql_with_nesting(&date_part_args[1])?;
 
             if let Expr::Literal(ScalarValue::Utf8(Some(field)), _) = &date_part_args[0] {
-                let field = match field.to_lowercase().as_str() {
-                    "year" => "%Y",
-                    "month" => "%m",
-                    "day" => "%d",
-                    "hour" => "%H",
-                    "minute" => "%M",
-                    "second" => "%S",
+                let field = match DatePart::from_str(field) {
+                    Ok(DatePart::Year) => "%Y",
+                    Ok(DatePart::Month) => "%m",
+                    Ok(DatePart::Day) => "%d",
+                    Ok(DatePart::Hour) => "%H",
+                    Ok(DatePart::Minute) => "%M",
+                    Ok(DatePart::Second) => "%S",
                     _ => return Ok(None),
                 };
 
@@ -2067,7 +2060,7 @@ pub(crate) fn date_part_to_sql(
             ));
         }
         _ => {}
-    };
+    }
 
     Ok(None)
 }
@@ -2404,7 +2397,7 @@ pub(crate) fn bigquery_percentile_to_sql(
                 ast::FunctionArgumentClause::OrderBy(vec![ast::OrderByExpr {
                     expr: value_sql,
                     options: ast::OrderByOptions {
-                        asc: None,
+                        sort: None,
                         nulls_first: None,
                     },
                     with_fill: None,
@@ -2527,7 +2520,6 @@ fn cast_to(expr: ast::Expr, data_type: ast::DataType) -> ast::Expr {
         expr: Box::new(expr),
         data_type,
         format: None,
-        array: false,
     }
 }
 
@@ -2745,7 +2737,6 @@ pub(crate) fn bigquery_string_to_date_to_sql(value: ast::Expr) -> ast::Expr {
         kind: ast::CastKind::Cast,
         expr: Box::new(bigquery_string_to_timestamp_to_sql(value, true)),
         data_type: ast::DataType::Date,
-        array: false,
         format: None,
     }
 }

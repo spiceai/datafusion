@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Helper functions for the table implementation
 
@@ -32,7 +19,7 @@ use datafusion_expr::{BinaryExpr, Operator, lit, utils};
 
 use arrow::{
     array::{Array, AsArray},
-    datatypes::{DataType, Field, SchemaRef},
+    datatypes::{DataType, Field, Metadata, SchemaRef},
     record_batch::RecordBatch,
 };
 use datafusion_expr::execution_props::ExecutionProps;
@@ -52,8 +39,6 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 
 const PARTITION_VALUE_ENCODE_SET: &AsciiSet =
     &CONTROLS.add(b' ').add(b'%').add(b'/').add(b'?').add(b'#');
-
-const HIVE_DEFAULT_PARTITION_NAME: &str = "__HIVE_DEFAULT_PARTITION__";
 
 /// Check whether the given expression can be resolved using only the columns `col_names`.
 /// This means that if this function returns true:
@@ -277,7 +262,7 @@ pub fn evaluate_partition_prefix<'a>(
         return None;
     }
 
-    let mut parts = vec![];
+    let mut parts = Vec::with_capacity(partition_cols.len());
     for (p, _) in partition_cols {
         match partition_values.get(p.as_str()) {
             Some(PartitionValue::Single(val)) => {
@@ -357,11 +342,15 @@ pub fn filter_partitioned_file(
 /// (e.g. a stale file in the table root directory), as there is no value to
 /// assign for non-partitioned files.
 ///
-/// A partition value named `__HIVE_DEFAULT_PARTITION__` is read as NULL.
+/// A partition directory named `null_partition_name` is read as NULL; see
+/// [`ExecutionOptions::listing_table_hive_default_partition_name`].
+///
+/// [`ExecutionOptions::listing_table_hive_default_partition_name`]: datafusion_common::config::ExecutionOptions::listing_table_hive_default_partition_name
 fn try_into_partitioned_file(
     object_meta: ObjectMeta,
     partition_cols: &[(String, DataType)],
     table_path: &ListingTableUrl,
+    null_partition_name: &str,
 ) -> Result<Option<PartitionedFile>> {
     let cols = partition_cols.iter().map(|(name, _)| name.as_str());
     let parsed = parse_partitions_for_path(table_path, &object_meta.location, cols);
@@ -375,7 +364,7 @@ fn try_into_partitioned_file(
         .into_iter()
         .zip(partition_cols)
         .map(|(parsed, (_, datatype))| {
-            if parsed == HIVE_DEFAULT_PARTITION_NAME {
+            if !null_partition_name.is_empty() && parsed == null_partition_name {
                 return ScalarValue::try_new_null(datatype);
             }
             ScalarValue::try_from_string(parsed.into_owned(), datatype)
@@ -490,7 +479,7 @@ pub async fn pruned_partition_list_with_metadata<'a>(
             .try_filter_map(|object_meta| {
                 futures::future::ready(object_meta_to_partitioned_file(
                     object_meta,
-                    table_path.get_table_ref(),
+                    table_path.get_table_ref().as_ref(),
                 ))
             })
             .boxed())
@@ -500,8 +489,14 @@ pub async fn pruned_partition_list_with_metadata<'a>(
                 .iter()
                 .map(|(n, d)| Field::new(n, d.clone(), true))
                 .collect(),
-            Default::default(),
+            Metadata::new(),
         )?;
+
+        let null_partition_name = ctx
+            .config_options()
+            .execution
+            .listing_table_hive_default_partition_name
+            .as_str();
 
         Ok(objects
             .try_filter_map(move |object_meta| {
@@ -509,6 +504,7 @@ pub async fn pruned_partition_list_with_metadata<'a>(
                     object_meta,
                     partition_cols,
                     table_path,
+                    null_partition_name,
                 ))
             })
             .try_filter_map(move |pf| {
@@ -554,7 +550,7 @@ impl<'a> MetadataPredicate<'a> {
 
         let df_schema = DFSchema::from_unqualified_fields(
             cols.iter().map(MetadataColumn::field).collect(),
-            Default::default(),
+            Metadata::default(),
         )?;
         let expr = create_physical_expr(
             &filter,
@@ -616,7 +612,7 @@ pub fn filter_by_metadata(
 
 fn object_meta_to_partitioned_file(
     object_meta: ObjectMeta,
-    table_ref: &Option<TableReference>,
+    table_ref: Option<&TableReference>,
 ) -> Result<Option<PartitionedFile>> {
     Ok(Some(PartitionedFile {
         object_meta,
@@ -627,7 +623,7 @@ fn object_meta_to_partitioned_file(
         ordering: None,
         extensions: FileExtensions::new(),
         metadata_size_hint: None,
-        table_reference: table_ref.clone(),
+        table_reference: table_ref.cloned(),
     }))
 }
 
@@ -681,6 +677,7 @@ pub fn describe_partition(partition: &Partition) -> (&str, usize, Vec<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
     use datafusion_datasource::file_groups::FileGroup;
     use std::ops::Not;
 
@@ -930,8 +927,13 @@ mod tests {
             version: None,
         };
 
-        let result =
-            try_into_partitioned_file(meta, &partition_cols, &table_path).unwrap();
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         assert!(result.is_some());
         let pf = result.unwrap();
         assert_eq!(pf.partition_values.len(), 1);
@@ -956,8 +958,13 @@ mod tests {
             version: None,
         };
 
-        let result =
-            try_into_partitioned_file(meta, &partition_cols, &table_path).unwrap();
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         assert!(result.is_some());
         let pf = result.unwrap();
         assert_eq!(pf.partition_values.len(), 1);
@@ -982,32 +989,42 @@ mod tests {
             version: None,
         };
 
-        let pf = try_into_partitioned_file(meta, &partition_cols, &table_path)
-            .unwrap()
-            .expect("file should be listed");
+        let pf = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap()
+        .expect("file should be listed");
 
         assert_eq!(pf.partition_values, vec![ScalarValue::Date32(None)]);
     }
 
     #[test]
-    fn test_try_into_partitioned_file_other_partition_name_is_literal() {
+    fn test_try_into_partitioned_file_null_partition_name_not_matched() {
         let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
         let partition_cols = vec![("category".to_string(), DataType::Utf8)];
         let meta = ObjectMeta {
-            location: Path::from("bucket/mytable/category=MY_NULL/data.parquet"),
+            location: Path::from(
+                "bucket/mytable/category=__HIVE_DEFAULT_PARTITION__/data.parquet",
+            ),
             last_modified: chrono::Utc::now(),
             size: 100,
             e_tag: None,
             version: None,
         };
 
-        let pf = try_into_partitioned_file(meta, &partition_cols, &table_path)
+        // The empty name turns the mapping off, leaving the directory name as the value.
+        let pf = try_into_partitioned_file(meta, &partition_cols, &table_path, "")
             .unwrap()
             .expect("file should be listed");
 
         assert_eq!(
             pf.partition_values,
-            vec![ScalarValue::Utf8(Some("MY_NULL".to_string()))]
+            vec![ScalarValue::Utf8(Some(
+                "__HIVE_DEFAULT_PARTITION__".to_string()
+            ))]
         );
     }
 
@@ -1026,8 +1043,13 @@ mod tests {
             version: None,
         };
 
-        let result =
-            try_into_partitioned_file(meta, &partition_cols, &table_path).unwrap();
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         assert!(
             result.is_none(),
             "Files outside partition structure should be skipped"
@@ -1047,8 +1069,13 @@ mod tests {
             version: None,
         };
 
-        let result =
-            try_into_partitioned_file(meta, &partition_cols, &table_path).unwrap();
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         assert!(
             result.is_none(),
             "Files with wrong partition column name should be skipped"
@@ -1070,8 +1097,13 @@ mod tests {
             version: None,
         };
 
-        let result =
-            try_into_partitioned_file(meta, &partition_cols, &table_path).unwrap();
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         assert!(result.is_some());
         let pf = result.unwrap();
         assert_eq!(pf.partition_values.len(), 2);
@@ -1101,8 +1133,13 @@ mod tests {
             version: None,
         };
 
-        let result =
-            try_into_partitioned_file(meta, &partition_cols, &table_path).unwrap();
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         // File has year=2024 but no month= directory — parse_partitions_for_path
         // returns None because the path component "data.parquet" doesn't match
         // the expected "month=..." pattern.

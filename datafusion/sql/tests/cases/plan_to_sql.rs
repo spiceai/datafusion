@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::datatypes::{DataType, Field, Schema};
 
@@ -29,9 +16,9 @@ use datafusion_expr::test::function_stub::{
 use datafusion_expr::{
     ColumnarValue, EmptyRelation, Expr, ExprFunctionExt, Extension, LogicalPlan,
     LogicalPlanBuilder, Projection, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Union, UserDefinedLogicalNode, UserDefinedLogicalNodeCore, Volatility,
-    WindowFrame, WindowFunctionDefinition, cast, col, exists, in_subquery, lit,
-    out_ref_col, scalar_subquery, table_scan, wildcard,
+    Signature, TableScanBuilder, Union, UserDefinedLogicalNode,
+    UserDefinedLogicalNodeCore, Volatility, WindowFrame, WindowFunctionDefinition, cast,
+    col, exists, in_subquery, lit, out_ref_col, scalar_subquery, table_scan, wildcard,
 };
 use datafusion_functions::unicode;
 use datafusion_functions_aggregate::grouping::grouping_udaf;
@@ -56,6 +43,7 @@ use std::{fmt, vec};
 use crate::common::{MockContextProvider, MockSessionState};
 use datafusion_expr::builder::{
     project, subquery_alias, table_scan_with_filter_and_fetch, table_scan_with_filters,
+    table_source,
 };
 use datafusion_functions::core::planner::CoreFunctionPlanner;
 use datafusion_functions::unicode::planner::UnicodeFunctionPlanner;
@@ -227,7 +215,14 @@ fn roundtrip_statement() -> Result<()> {
             // A qualified struct field path, fed back to the planner as the AST it
             // was emitted as, not as re-parsed text.
             "SELECT u.struct_col.field1 FROM unnest_table u",
-            "SELECT MAP {'a': 1, 'b': 2}"
+            "SELECT MAP {'a': 1, 'b': 2}",
+            // Ordered aggregates, both spellings of the ordering.
+            "SELECT first_name, last_value(age ORDER BY salary) FROM person GROUP BY first_name",
+            "SELECT first_name, first_value(age ORDER BY salary DESC) FROM person GROUP BY first_name",
+            "SELECT first_name, array_agg(age ORDER BY salary) FROM person GROUP BY first_name",
+            "SELECT first_name, array_agg(DISTINCT age ORDER BY salary, id) FROM person GROUP BY first_name",
+            "SELECT first_name, string_agg(CAST(age AS VARCHAR), ',' ORDER BY salary) FROM person GROUP BY first_name",
+            "SELECT first_name, percentile_cont(0.5) WITHIN GROUP (ORDER BY age) FROM person GROUP BY first_name",
     ];
 
     // For each test sql string, we transform as follows:
@@ -247,6 +242,21 @@ fn roundtrip_statement() -> Result<()> {
             .with_aggregate_function(sum_udaf())
             .with_aggregate_function(count_udaf())
             .with_aggregate_function(max_udaf())
+            .with_aggregate_function(
+                datafusion_functions_aggregate::array_agg::array_agg_udaf(),
+            )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::first_last::first_value_udaf(),
+            )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::first_last::last_value_udaf(),
+            )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::string_agg::string_agg_udaf(),
+            )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::percentile_cont::percentile_cont_udaf(),
+            )
             .with_expr_planner(Arc::new(CoreFunctionPlanner::default()))
             .with_expr_planner(Arc::new(NestedFunctionPlanner))
             .with_expr_planner(Arc::new(FieldAccessPlanner));
@@ -457,6 +467,18 @@ macro_rules! roundtrip_statement_with_dialect_helper {
             .with_aggregate_function(
                 datafusion_functions_aggregate::percentile_cont::percentile_cont_udaf(),
             )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::array_agg::array_agg_udaf(),
+            )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::first_last::first_value_udaf(),
+            )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::first_last::last_value_udaf(),
+            )
+            .with_aggregate_function(
+                datafusion_functions_aggregate::string_agg::string_agg_udaf(),
+            )
             .with_expr_planner(Arc::new(CoreFunctionPlanner::default()))
             .with_expr_planner(Arc::new(NestedFunctionPlanner))
             .with_expr_planner(Arc::new(FieldAccessPlanner));
@@ -526,6 +548,118 @@ fn roundtrip_statement_with_dialect_4() -> Result<(), DataFusionError> {
         parser_dialect: MySqlDialect {},
         unparser_dialect: UnparserMySqlDialect {},
         expected: @"SELECT `j1_id` FROM (SELECT 1 AS `j1_id`) AS `derived_projection`",
+    );
+    Ok(())
+}
+
+#[test]
+fn unparse_preserves_derived_aggregate_output_name() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("j1_id", DataType::Int32, false)]);
+    let aggregate = sum(col("j1.j1_id"));
+    let output = Expr::Column(Column::from_name(aggregate.schema_name().to_string()));
+    let plan = table_scan(Some("j1"), &schema, None)?
+        .aggregate(Vec::<Expr>::new(), vec![aggregate])?
+        .project(vec![output.clone().alias("visible"), output.clone()])?
+        .project(vec![output])?
+        .build()?;
+
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    println!("UNPARSED_SQL={sql}");
+    assert_snapshot!(
+        sql,
+        @r#"SELECT "sum(j1.j1_id)" FROM (SELECT sum("j1"."j1_id") AS "visible", sum("j1"."j1_id") AS "sum(j1.j1_id)" FROM "j1") AS "derived_projection""#
+    );
+
+    let sql = Unparser::new(&BigQueryDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    println!("BIGQUERY_SQL={sql}");
+    assert_snapshot!(
+        sql,
+        @r#"SELECT `sum_40j1_46j1_id_41` FROM (SELECT sum(`j1`.`j1_id`) AS `visible`, sum(`j1`.`j1_id`) AS `sum_40j1_46j1_id_41` FROM `j1`)"#
+    );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_rebases_derived_projection_references() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select ta.j1_id as j1_id from j1 ta);",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT j1_id FROM (SELECT ta.j1_id FROM j1 AS ta) AS ta",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select ta.j1_id as j1_id from j1 ta);",
+        parser_dialect: MySqlDialect {},
+        unparser_dialect: UnparserMySqlDialect {},
+        expected: @"SELECT `j1_id` FROM (SELECT `ta`.`j1_id` FROM `j1` AS `ta`) AS `ta`",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select ta.j1_id as j1_id from j1 ta) order by j1_id;",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT j1_id FROM (SELECT ta.j1_id FROM j1 AS ta) AS ta ORDER BY ta.j1_id ASC NULLS LAST",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select ta.j1_id as j1_id from j1 ta) order by j1_id;",
+        parser_dialect: MySqlDialect {},
+        unparser_dialect: UnparserMySqlDialect {},
+        expected: @"SELECT `j1_id` FROM (SELECT `ta`.`j1_id` FROM `j1` AS `ta`) AS `ta` ORDER BY `ta`.`j1_id` ASC",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select ta.j1_id as j1_id from j1 ta) where j1_id > 1;",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT ta.j1_id FROM (SELECT ta.j1_id FROM j1 AS ta) AS ta WHERE (ta.j1_id > 1)",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select ta.j1_id as j1_id from j1 ta) where j1_id > 1;",
+        parser_dialect: MySqlDialect {},
+        unparser_dialect: UnparserMySqlDialect {},
+        expected: @"SELECT `ta`.`j1_id` FROM (SELECT `ta`.`j1_id` FROM `j1` AS `ta`) AS `ta` WHERE (`ta`.`j1_id` > 1)",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select distinct ta.j1_id as j1_id from j1 ta);",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT ta.j1_id FROM (SELECT DISTINCT ta.j1_id FROM j1 AS ta) AS ta",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select j1_id from (select distinct ta.j1_id as j1_id from j1 ta);",
+        parser_dialect: MySqlDialect {},
+        unparser_dialect: UnparserMySqlDialect {},
+        expected: @"SELECT `ta`.`j1_id` FROM (SELECT DISTINCT `ta`.`j1_id` FROM `j1` AS `ta`) AS `ta`",
+    );
+
+    let statement = Parser::new(&GenericDialect {})
+        .try_with_sql("select j1_id from (select ta.j1_id as j1_id from j1 ta)")?
+        .parse_statement()?;
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let plan = SqlToRel::new(&context).sql_statement_to_plan(statement)?;
+    let plan = LogicalPlanBuilder::from(plan)
+        .filter(col("ta.j1_id").gt(lit(1)))?
+        .build()?;
+    let unparser = Unparser::new(&UnparserMySqlDialect {});
+    assert_snapshot!(
+        unparser.plan_to_sql(&plan)?,
+        @"SELECT `j1_id` FROM (SELECT `ta`.`j1_id` FROM `j1` AS `ta`) AS `ta` WHERE (`ta`.`j1_id` > 1)"
+    );
+
+    let schema = Schema::new(vec![Field::new("j1_id", DataType::Int32, false)]);
+    let plan = table_scan(Some("j1"), &schema, None)?
+        .alias("ta")?
+        .project(vec![col("ta.j1_id")])?
+        .filter(col("ta.j1_id").gt(lit(0)))?
+        .project(vec![lit(1)])?
+        .build()?;
+    assert_snapshot!(
+        unparser.plan_to_sql(&plan)?,
+        @"SELECT 1 FROM (SELECT `ta`.`j1_id` FROM `j1` AS `ta`) AS `ta` WHERE (`ta`.`j1_id` > 0)"
     );
     Ok(())
 }
@@ -5778,6 +5912,37 @@ fn test_unparse_inner_join_with_table_scan_projection() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_unparse_asof_join() -> Result<()> {
+    let trades_schema = Schema::new(vec![
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("trade_id", DataType::Int32, false),
+    ]);
+    let prices_schema = Schema::new(vec![
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("price", DataType::Int32, false),
+    ]);
+    let trades = table_scan(Some("trades"), &trades_schema, None)?
+        .alias("t")?
+        .build()?;
+    let prices = table_scan(Some("prices"), &prices_schema, None)?
+        .alias("p")?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(trades)
+        .asof_join_on(
+            prices,
+            Some(col("t.symbol").eq(col("p.symbol"))),
+            col("t.ts").gt_eq(col("p.ts")),
+        )?
+        .project(vec![col("t.trade_id"), col("p.price")])?
+        .build()?;
+
+    assert_snapshot!(plan_to_sql(&plan)?, @r#"SELECT t.trade_id, p.price FROM trades AS t ASOF JOIN prices AS p MATCH_CONDITION ((t.ts >= p.ts)) ON t.symbol = p.symbol"#);
+    Ok(())
+}
+
 /// Build the three base table scans (`left_table`, `mid_table`, `right_table`)
 /// shared by the nested passthrough-projection join unparsing tests.
 fn nested_passthrough_join_tables() -> Result<(LogicalPlan, LogicalPlan, LogicalPlan)> {
@@ -5884,6 +6049,65 @@ fn test_unparse_projected_join_unwraps_left_nested_passthrough_projection() -> R
         sql,
         @r#"SELECT left_table.left_id, mid_table.mid_id, right_table."value" FROM left_table INNER JOIN mid_table ON left_table.mid_id = mid_table.mid_id INNER JOIN right_table ON mid_table.right_id = right_table.right_id"#
     );
+
+    Ok(())
+}
+
+#[test]
+fn test_unparse_nested_asof_join_inputs() -> Result<()> {
+    let (left, mid, right) = nested_passthrough_join_tables()?;
+    let nested_left = LogicalPlanBuilder::from(left)
+        .asof_join_on(
+            mid,
+            Some(col("left_table.mid_id").eq(col("mid_table.mid_id"))),
+            col("left_table.left_id").gt_eq(col("mid_table.mid_id")),
+        )?
+        .project(vec![
+            col("left_table.left_id"),
+            col("mid_table.mid_id"),
+            col("mid_table.right_id"),
+        ])?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(nested_left)
+        .asof_join_on(
+            right,
+            Some(col("mid_table.right_id").eq(col("right_table.right_id"))),
+            col("mid_table.right_id").gt_eq(col("right_table.right_id")),
+        )?
+        .project(vec![
+            col("left_table.left_id"),
+            col("mid_table.mid_id"),
+            col("right_table.value"),
+        ])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @r#"SELECT left_table.left_id, mid_table.mid_id, right_table."value" FROM left_table ASOF JOIN mid_table MATCH_CONDITION ((left_table.left_id >= mid_table.mid_id)) ON left_table.mid_id = mid_table.mid_id ASOF JOIN right_table MATCH_CONDITION ((mid_table.right_id >= right_table.right_id)) ON mid_table.right_id = right_table.right_id"#);
+
+    let (left, mid, right) = nested_passthrough_join_tables()?;
+    let nested_right = LogicalPlanBuilder::from(mid)
+        .asof_join_on(
+            right,
+            Some(col("mid_table.right_id").eq(col("right_table.right_id"))),
+            col("mid_table.right_id").gt_eq(col("right_table.right_id")),
+        )?
+        .project(vec![
+            col("mid_table.mid_id"),
+            col("mid_table.right_id"),
+            col("right_table.value"),
+        ])?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .asof_join_on(
+            nested_right,
+            Some(col("left_table.mid_id").eq(col("mid_table.mid_id"))),
+            col("left_table.left_id").gt_eq(col("mid_table.mid_id")),
+        )?
+        .project(vec![
+            col("left_table.left_id"),
+            col("mid_table.mid_id"),
+            col("right_table.value"),
+        ])?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @r#"SELECT left_table.left_id, mid_table.mid_id, right_table."value" FROM left_table ASOF JOIN (mid_table ASOF JOIN right_table MATCH_CONDITION ((mid_table.right_id >= right_table.right_id)) ON mid_table.right_id = right_table.right_id) MATCH_CONDITION ((left_table.left_id >= mid_table.mid_id)) ON left_table.mid_id = mid_table.mid_id"#);
 
     Ok(())
 }
@@ -7937,6 +8161,45 @@ fn roundtrip_approx_percentile_cont_within_group_with_centroids()
         parser_dialect: GenericDialect {},
         unparser_dialect: UnparserDefaultDialect {},
         expected: @"SELECT approx_percentile_cont(0.9, 200) WITHIN GROUP (ORDER BY (person.salary * 2) DESC NULLS FIRST) FROM person",
+    );
+    Ok(())
+}
+
+/// Ordered aggregates spell their ordering in one of two ways: an argument-list
+/// clause (`array_agg(x ORDER BY y)`) or a `WITHIN GROUP` clause. The
+/// `roundtrip_*_within_group` tests above cover the `WITHIN GROUP` variant;
+/// this covers the argument-list variant.
+#[test]
+fn roundtrip_ordered_aggregate_order_by() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT first_name, last_value(age ORDER BY salary) FROM person GROUP BY first_name",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT person.first_name, last_value(person.age ORDER BY person.salary ASC NULLS LAST) FROM person GROUP BY person.first_name",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT first_name, first_value(age ORDER BY salary DESC) FROM person GROUP BY first_name",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT person.first_name, first_value(person.age ORDER BY person.salary DESC NULLS FIRST) FROM person GROUP BY person.first_name",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT first_name, array_agg(age ORDER BY salary) FROM person GROUP BY first_name",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT person.first_name, array_agg(person.age ORDER BY person.salary ASC NULLS LAST) FROM person GROUP BY person.first_name",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT first_name, string_agg(CAST(age AS VARCHAR), ',' ORDER BY salary) FROM person GROUP BY first_name",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT person.first_name, string_agg(CAST(person.age AS VARCHAR), ',' ORDER BY person.salary ASC NULLS LAST) FROM person GROUP BY person.first_name",
+    );
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT first_name, array_agg(DISTINCT age ORDER BY salary, id) FROM person GROUP BY first_name",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT person.first_name, array_agg(DISTINCT person.age ORDER BY person.salary ASC NULLS LAST, person.id ASC NULLS LAST) FROM person GROUP BY person.first_name",
     );
     Ok(())
 }
@@ -13615,19 +13878,31 @@ fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Resul
         "a literal carrying an offset is the instant type"
     );
 
-    // The zone must not reach the cast target in any other dialect.
+    // An offset-bearing literal keeps its zone where the dialect has a zoned
+    // type, and changes nothing where it has none.
     let cast_target = |sql: String| sql.rsplit_once("' ").map(|(_, t)| t.to_string());
     for dialect in [
         &UnparserDefaultDialect {} as &dyn UnparserDialect,
         &UnparserPostgreSqlDialect {},
-        &UnparserMySqlDialect {},
+    ] {
+        let unparser = Unparser::new(dialect);
+        assert_eq!(
+            cast_target(unparser.expr_to_sql(&naive)?.to_string()).as_deref(),
+            Some("AS TIMESTAMP)")
+        );
+        assert_eq!(
+            cast_target(unparser.expr_to_sql(&aware)?.to_string()).as_deref(),
+            Some("AS TIMESTAMP WITH TIME ZONE)")
+        );
+    }
+    for dialect in [
+        &UnparserMySqlDialect {} as &dyn UnparserDialect,
         &SqliteDialect {},
     ] {
         let unparser = Unparser::new(dialect);
         assert_eq!(
             cast_target(unparser.expr_to_sql(&naive)?.to_string()),
-            cast_target(unparser.expr_to_sql(&aware)?.to_string()),
-            "the shared literal path must not gain a zone-dependent cast target"
+            cast_target(unparser.expr_to_sql(&aware)?.to_string())
         );
     }
 
@@ -17499,7 +17774,7 @@ fn test_sort_key_reading_a_volatile_output_in_an_explicit_exists_subquery() -> R
         ),
         (
             &UnparserMySqlDialect {},
-            "SELECT * FROM `t` WHERE {exists} (SELECT `u`.`a`, random() AS `r` FROM `u` WHERE (`u`.`a` = `t`.`a`))",
+            "SELECT * FROM `t` WHERE {exists} (SELECT `u`.`a`, rand() AS `r` FROM `u` WHERE (`u`.`a` = `t`.`a`))",
         ),
         (
             &UnparserPostgreSqlDialect {},
@@ -19376,7 +19651,7 @@ fn test_struct_field_filter_re_pointed_onto_a_scope_reads_the_emitted_column_nam
 
     assert_snapshot!(
         Unparser::new(&BigQueryDialect {}).plan_to_sql(&plan)?,
-        @"SELECT `a`, `payload_42`, `r` FROM (SELECT `t`.`a`, `t`.`payload_42`, random() AS `r` FROM `t`) AS `t` WHERE (`payload_42`.`x` > 1) ORDER BY (`r` + 1.0) ASC NULLS FIRST"
+        @"SELECT `a`, `payload_42`, `r` FROM (SELECT `t`.`a`, `t`.`payload_42`, rand() AS `r` FROM `t`) AS `t` WHERE (`payload_42`.`x` > 1) ORDER BY (`r` + 1.0) ASC NULLS FIRST"
     );
     Ok(())
 }
@@ -20009,7 +20284,7 @@ fn test_mysql_timestamp_cast_keeps_fractional_seconds() -> Result<()> {
     ));
     assert_eq!(
         unparser.expr_to_sql(&whole)?.to_string(),
-        "CAST('1994-06-15 12:30:00' AS DATETIME(0))"
+        "CAST('1994-06-15 12:30:00' AS DATETIME)"
     );
     let millis = lit(datafusion_common::ScalarValue::TimestampMillisecond(
         Some(771_683_400_500),
@@ -20038,7 +20313,7 @@ fn test_mysql_timestamp_cast_keeps_fractional_seconds() -> Result<()> {
     );
 
     // A cast into `Timestamp(Second)` drops fractional seconds in DataFusion, so
-    // its rendering must not keep them: `DATETIME(0)`, not `DATETIME(6)`.
+    // its rendering must not keep them: `DATETIME`, which is `DATETIME(0)`.
     let plan = table_scan(Some("t"), &schema, None)?
         .project(vec![cast(
             col("t.s"),
@@ -20047,7 +20322,7 @@ fn test_mysql_timestamp_cast_keeps_fractional_seconds() -> Result<()> {
         .build()?;
     assert_eq!(
         unparser.plan_to_sql(&plan)?.to_string(),
-        "SELECT CAST(`t`.`s` AS DATETIME(0)) FROM `t`"
+        "SELECT CAST(`t`.`s` AS DATETIME) FROM `t`"
     );
 
     Ok(())
@@ -21293,7 +21568,7 @@ fn test_an_unqualified_wildcard_expr_in_a_join_input_reads_only_that_input() -> 
             ),
             (None, Arc::new(Field::new("c", DataType::Int32, false))),
         ],
-        Default::default(),
+        arrow::datatypes::Metadata::default(),
     )?;
     let mixed = LogicalPlan::Projection(Projection::try_new_with_schema(
         vec![wildcard, (col("u.b") + lit(1)).alias("c")],
@@ -21679,7 +21954,7 @@ fn test_row_limit_stays_beside_a_volatile_output_where_the_engine_flattens() -> 
     })?;
     assert_snapshot!(
         Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
-        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     assert_snapshot!(
         Unparser::new(&SqliteDialect {}).plan_to_sql(&plan)?,
@@ -21711,7 +21986,7 @@ fn test_row_limit_beside_a_volatile_output_skips_rows_once() -> Result<()> {
     })?;
     assert_snapshot!(
         Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
-        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` DESC LIMIT 10 OFFSET 2) AS `derived_limit` ORDER BY `derived_limit`.`a` DESC LIMIT 10"
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` ORDER BY `t`.`a` DESC LIMIT 10 OFFSET 2) AS `derived_limit` ORDER BY `derived_limit`.`a` DESC LIMIT 10"
     );
     assert_snapshot!(
         Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
@@ -21731,12 +22006,12 @@ fn test_every_row_limit_stays_beside_a_volatile_output() -> Result<()> {
     let plan = volatile_output_read_twice(|rows| rows.limit(0, Some(10)))?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` LIMIT 10) AS `derived_limit` LIMIT 10"
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` LIMIT 10) AS `derived_limit` LIMIT 10"
     );
     let plan = volatile_output_read_twice(|rows| rows.sort_with_limit(by_a(), Some(10)))?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     // Rows 4 to 10 of the ten the sort keeps.
     let plan = volatile_output_read_twice(|rows| {
@@ -21744,7 +22019,7 @@ fn test_every_row_limit_stays_beside_a_volatile_output() -> Result<()> {
     })?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 7 OFFSET 3) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 7"
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 7 OFFSET 3) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 7"
     );
     // The derived table fetches a count only it draws.
     let plan = volatile_output_read_twice(|rows| {
@@ -21752,13 +22027,13 @@ fn test_every_row_limit_stays_beside_a_volatile_output() -> Result<()> {
     })?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` LIMIT CAST((random() * 10) AS SIGNED)) AS `derived_limit` LIMIT 9223372036854775807"
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` LIMIT CAST((rand() * 10) AS SIGNED)) AS `derived_limit` LIMIT 9223372036854775807"
     );
     // A sort with no row limit has no bounds to keep.
     let plan = volatile_output_read_twice(|rows| rows.sort(by_a()))?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_sort`.`a` AS `k`, `derived_sort`.`r` AS `s`, `derived_sort`.`r` AS `u` FROM (SELECT `derived_sort`.`a`, random() AS `r` FROM `t` AS `derived_sort`) AS `derived_sort` ORDER BY `derived_sort`.`a` ASC"
+        @"SELECT `derived_sort`.`a` AS `k`, `derived_sort`.`r` AS `s`, `derived_sort`.`r` AS `u` FROM (SELECT `derived_sort`.`a`, rand() AS `r` FROM `t` AS `derived_sort`) AS `derived_sort` ORDER BY `derived_sort`.`a` ASC"
     );
     Ok(())
 }
@@ -21780,7 +22055,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     let plan = read_twice(volatile_projection("t")?.project(vec![col("a"), col("r")])?)?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t`) AS `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `a`, `r` AS `r` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t`) AS `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     let plan = read_twice(
         volatile_projection("t")?
@@ -21790,7 +22065,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `q`.`a`, (`q`.`r` * 2) AS `r` FROM (SELECT `a`, (`r` + 1) AS `r` FROM (SELECT `q`.`a`, random() AS `r` FROM `t` AS `q`) AS `q`) AS `q` ORDER BY `q`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `q`.`a`, (`q`.`r` * 2) AS `r` FROM (SELECT `a`, (`r` + 1) AS `r` FROM (SELECT `q`.`a`, rand() AS `r` FROM `t` AS `q`) AS `q`) AS `q` ORDER BY `q`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     let drawn = scalar_subquery(Arc::new(
         LogicalPlanBuilder::empty(true)
@@ -21803,7 +22078,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, (SELECT random()) AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, (SELECT rand()) AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     // The limit of 20 fixes the values, so only it stays beside the volatile call.
     let plan = read_twice(
@@ -21813,7 +22088,7 @@ fn test_row_limit_stays_over_a_nested_volatile_output() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `derived_limit`.`a`, `derived_limit`.`r` AS `r` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` LIMIT 20) AS `derived_limit` LIMIT 20) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `derived_limit`.`a`, `derived_limit`.`r` AS `r` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` LIMIT 20) AS `derived_limit` LIMIT 20) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     Ok(())
 }
@@ -21835,7 +22110,7 @@ fn test_row_limit_stays_beside_a_volatile_output_over_an_aggregate() -> Result<(
         .build()?;
     assert_snapshot!(
         Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
-        @"SELECT `derived_limit`.`sum(t.b)` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, sum(`t`.`b`) AS `sum(t.b)`, random() AS `r` FROM `t` GROUP BY `t`.`a` ORDER BY `sum(t.b)` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`sum(t.b)` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`sum(t.b)` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, sum(`t`.`b`) AS `sum(t.b)`, rand() AS `r` FROM `t` GROUP BY `t`.`a` ORDER BY `sum(t.b)` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`sum(t.b)` ASC LIMIT 10"
     );
     Ok(())
 }
@@ -21868,7 +22143,7 @@ fn test_row_limit_over_a_fixed_output_is_stated_once() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, sum(random()) AS `r` FROM `t` GROUP BY `t`.`a`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, sum(rand()) AS `r` FROM `t` GROUP BY `t`.`a`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     let plan = read_twice(
         volatile_projection("t")?
@@ -21877,7 +22152,7 @@ fn test_row_limit_over_a_fixed_output_is_stated_once() -> Result<()> {
     )?;
     assert_snapshot!(
         mysql(&plan)?,
-        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, `r` AS `r` FROM (SELECT DISTINCT `t`.`a`, random() AS `r` FROM `t`) AS `t`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, `r` AS `r` FROM (SELECT DISTINCT `t`.`a`, rand() AS `r` FROM `t`) AS `t`) AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 10"
     );
     Ok(())
 }
@@ -21893,7 +22168,7 @@ fn test_row_limit_ordered_by_a_volatile_output_where_the_engine_flattens() -> Re
     })?;
     assert_snapshot!(
         Unparser::new(&UnparserMySqlDialect {}).plan_to_sql(&plan)?,
-        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `r` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`r` ASC LIMIT 10"
+        @"SELECT `derived_limit`.`a` AS `k`, `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM (SELECT `t`.`a`, rand() AS `r` FROM `t` ORDER BY `r` ASC LIMIT 10) AS `derived_limit` ORDER BY `derived_limit`.`r` ASC LIMIT 10"
     );
     let plan = volatile_output_read_twice(|rows| {
         rows.sort(vec![(col("r") + lit(1)).sort(true, true)])?
@@ -23688,5 +23963,26 @@ fn test_struct_column_pruned_below_a_derived_table_leaves_its_name() -> Result<(
         plan_to_sql(&plan)?.to_string(),
         r#"SELECT (a + 0) AS "result" FROM (SELECT t.a FROM t) AS t"#
     );
+    Ok(())
+}
+
+#[test]
+fn test_table_scan_with_skip() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("age", DataType::Utf8, false),
+    ]);
+    let scan = |skip, fetch| -> Result<String> {
+        let scan = TableScanBuilder::new("t1", table_source(&schema))
+            .with_skip(skip)
+            .with_fetch(fetch)
+            .build()?;
+        let plan = LogicalPlanBuilder::table_scan(scan)?.build()?;
+        Ok(plan_to_sql(&plan)?.to_string())
+    };
+
+    assert_snapshot!(scan(Some(5), Some(10))?, @"SELECT * FROM t1 LIMIT 10 OFFSET 5");
+    assert_snapshot!(scan(Some(5), None)?, @"SELECT * FROM t1 OFFSET 5");
+    assert_snapshot!(scan(None, Some(10))?, @"SELECT * FROM t1 LIMIT 10");
     Ok(())
 }

@@ -1,33 +1,15 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::types::{Int16Type, Int32Type, Int64Type, RunEndIndexType};
-use arrow::array::{
-    Array, ArrayDataBuilder, ArrayRef, BooleanArray, Capacities, MutableArrayData,
-    PrimitiveArray, RunArray, Scalar, StructArray, UInt32Array, UnionArray,
-    cast::AsArray, make_array, make_comparator,
-};
-use arrow::compute::{SortOptions, take};
-use arrow::datatypes::{DataType, Field, FieldRef, UnionMode};
-use arrow_buffer::{ArrowNativeType, NullBuffer, ScalarBuffer};
+use arrow::array::{Array, cast::AsArray};
+use arrow::compute::take;
+use arrow::datatypes::{DataType, Field, FieldRef};
 
 use datafusion_common::cast::{as_map_array, as_struct_array};
+use datafusion_common::utils::apply_parent_nulls;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_datafusion_err,
 };
@@ -41,6 +23,7 @@ use datafusion_macros::user_doc;
 
 use super::named_struct::NamedStructFunc;
 use super::r#struct::StructFunc;
+use crate::utils::map_lookup;
 
 #[user_doc(
     doc_section(label = "Other Functions"),
@@ -102,109 +85,6 @@ impl Default for GetFieldFunc {
     }
 }
 
-/// Process a map array by finding matching keys and extracting corresponding values.
-///
-/// This function handles both simple (scalar) and nested key types by using
-/// appropriate comparison strategies.
-fn process_map_array(
-    array: &dyn Array,
-    key_array: Arc<dyn Array>,
-) -> Result<ColumnarValue> {
-    let map_array = as_map_array(array)?;
-    let keys = if key_array.data_type().is_nested() {
-        let comparator = make_comparator(
-            map_array.keys().as_ref(),
-            key_array.as_ref(),
-            SortOptions::default(),
-        )?;
-        let len = map_array.keys().len().min(key_array.len());
-        let values = (0..len).map(|i| comparator(i, i).is_eq()).collect();
-        let nulls = NullBuffer::union(map_array.keys().nulls(), key_array.nulls());
-        BooleanArray::new(values, nulls)
-    } else {
-        let be_compared = Scalar::new(key_array);
-        arrow::compute::kernels::cmp::eq(&be_compared, map_array.keys())?
-    };
-
-    let original_data = map_array.entries().column(1).to_data();
-    let capacity = Capacities::Array(original_data.len());
-    let mut mutable =
-        MutableArrayData::with_capacities(vec![&original_data], true, capacity);
-
-    let offsets = map_array.value_offsets();
-    // Scan the comparison result in place: slicing it per entry would allocate
-    // a new array for every row of the map. Map keys are non-null by
-    // definition, so the comparison result carries no nulls to check here.
-    let matches = keys.values();
-
-    for entry in 0..map_array.len() {
-        // A null map slot hides its entries even when the offsets still point
-        // at populated key/value rows.
-        if map_array.is_null(entry) {
-            mutable.try_extend_nulls(1)?;
-            continue;
-        }
-        let start = offsets[entry] as usize;
-        let end = offsets[entry + 1] as usize;
-
-        let matched = (start..end).find(|&i| matches.value(i));
-
-        match matched {
-            Some(i) => mutable.try_extend(0, i, i + 1)?,
-            None => mutable.try_extend_nulls(1)?,
-        }
-    }
-
-    let data = mutable.freeze();
-    let data = make_array(data);
-    Ok(ColumnarValue::Array(data))
-}
-
-/// Process a map array with a nested key type by iterating through entries
-/// and using a comparator for key matching.
-///
-/// This specialized version is used when the key type is nested (e.g., struct, list).
-fn process_map_with_nested_key(
-    array: &dyn Array,
-    key_array: &dyn Array,
-) -> Result<ColumnarValue> {
-    let map_array = as_map_array(array)?;
-
-    let comparator =
-        make_comparator(map_array.keys().as_ref(), key_array, SortOptions::default())?;
-
-    let original_data = map_array.entries().column(1).to_data();
-    let capacity = Capacities::Array(original_data.len());
-    let mut mutable =
-        MutableArrayData::with_capacities(vec![&original_data], true, capacity);
-
-    for entry in 0..map_array.len() {
-        if map_array.is_null(entry) {
-            mutable.try_extend_nulls(1)?;
-            continue;
-        }
-        let start = map_array.value_offsets()[entry] as usize;
-        let end = map_array.value_offsets()[entry + 1] as usize;
-
-        let mut found_match = false;
-        for i in start..end {
-            if comparator(i, 0).is_eq() {
-                mutable.try_extend(0, i, i + 1)?;
-                found_match = true;
-                break;
-            }
-        }
-
-        if !found_match {
-            mutable.try_extend_nulls(1)?;
-        }
-    }
-
-    let data = mutable.freeze();
-    let data = make_array(data);
-    Ok(ColumnarValue::Array(data))
-}
-
 /// Extract a single field from a struct or map array
 fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<ColumnarValue> {
     let arrays = ColumnarValue::values_to_arrays(&[base])?;
@@ -227,32 +107,23 @@ fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<Column
                         "Field {field_name} not found in dictionary struct"
                     )
                 })?;
-            Ok(ColumnarValue::Array(
-                dict.with_values(Arc::clone(field_col)),
-            ))
+            let field_col = apply_parent_nulls(field_col, values_struct.nulls())?;
+            Ok(ColumnarValue::Array(dict.with_values(field_col)))
         }
-        (DataType::Map(_, _), ScalarValue::List(arr), _) => {
-            let key_array: Arc<dyn Array> = arr;
-            process_map_array(&array, key_array)
-        }
-        (DataType::Map(_, _), ScalarValue::Struct(arr), _) => {
-            process_map_array(&array, arr as Arc<dyn Array>)
-        }
-        (DataType::Map(_, _), other, _) => {
-            let data_type = other.data_type();
-            if data_type.is_nested() {
-                process_map_with_nested_key(&array, &other.to_array()?)
-            } else {
-                process_map_array(&array, other.to_array()?)
-            }
+        (DataType::Map(_, _), key, _) => {
+            // The lookup key is a single scalar
+            let map_array = as_map_array(array.as_ref())?;
+            let indices = map_lookup(map_array, key.to_array()?.as_ref())?;
+            let values = take(map_array.values().as_ref(), &indices, None)?;
+            Ok(ColumnarValue::Array(values))
         }
         (DataType::Struct(_), _, Some(k)) => {
             let as_struct_array = as_struct_array(&array)?;
             match as_struct_array.column_by_name(&k) {
                 None => exec_err!("Field {k} not found in struct"),
-                Some(col) => Ok(ColumnarValue::Array(apply_parent_struct_nulls(
-                    as_struct_array,
+                Some(col) => Ok(ColumnarValue::Array(apply_parent_nulls(
                     col,
+                    as_struct_array.nulls(),
                 )?)),
             }
         }
@@ -265,223 +136,6 @@ fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<Column
             "get_field is only possible on maps or structs. Received {dt} with {name:?} index"
         ),
     }
-}
-
-/// Apply a parent struct's null bitmap onto an extracted child field.
-///
-/// Arrow allows null struct slots whose children still hold values; field
-/// access must return null for those slots. Not every child type can carry a
-/// top-level validity bitmap (`Null`, `Union`, `RunEndEncoded`), so those use
-/// layout-aware paths instead of attaching the parent bitmap.
-fn apply_parent_struct_nulls(parent: &StructArray, child: &ArrayRef) -> Result<ArrayRef> {
-    // Fast path: parent has no null rows — return the child unchanged.
-    if parent.null_count() == 0 {
-        return Ok(Arc::clone(child));
-    }
-
-    let parent_nulls = parent
-        .nulls()
-        .expect("parent with null_count > 0 must have a null buffer");
-    mask_array_with_nulls(child, parent_nulls)
-}
-
-/// Apply `nulls` onto `array` using a layout-aware strategy.
-///
-/// Types that cannot carry a top-level validity bitmap (`Null`, `Union`,
-/// `RunEndEncoded`) are handled recursively / by rebuilding rather than by
-/// attaching a bitmap. Nested `Union` / `RunEndEncoded` variants inside a
-/// sparse union are therefore safe: each variant is dispatched on its own
-/// layout instead of assuming bitmap support.
-fn mask_array_with_nulls(array: &ArrayRef, nulls: &NullBuffer) -> Result<ArrayRef> {
-    debug_assert_eq!(
-        array.len(),
-        nulls.len(),
-        "mask length must match array length"
-    );
-    if nulls.null_count() == 0 {
-        return Ok(Arc::clone(array));
-    }
-    match array.data_type() {
-        // Null arrays are already all-null and reject a validity bitmap in
-        // `ArrayData::build()`.
-        DataType::Null => Ok(Arc::clone(array)),
-        DataType::Union(_, mode) => mask_union_with_nulls(array, nulls, *mode),
-        DataType::RunEndEncoded(_, _) => mask_run_end_encoded_with_nulls(array, nulls),
-        _ => {
-            let combined = NullBuffer::union(array.nulls(), Some(nulls));
-            Ok(make_array(
-                array.to_data().into_builder().nulls(combined).build()?,
-            ))
-        }
-    }
-}
-
-fn mask_union_with_nulls(
-    child: &ArrayRef,
-    parent_nulls: &NullBuffer,
-    mode: UnionMode,
-) -> Result<ArrayRef> {
-    let union = child
-        .as_any()
-        .downcast_ref::<UnionArray>()
-        .expect("UnionArray downcast");
-    let fields = union.fields().clone();
-
-    match mode {
-        UnionMode::Sparse => {
-            // Sparse children have the same length as the union / parent.
-            // Recurse so nested Union / REE variants are handled correctly
-            // instead of attaching a physical validity bitmap.
-            let children = fields
-                .iter()
-                .map(|(type_id, _)| {
-                    mask_array_with_nulls(union.child(type_id), parent_nulls)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(UnionArray::try_new(
-                fields,
-                union.type_ids().clone(),
-                None,
-                children,
-            )?))
-        }
-        UnionMode::Dense => {
-            // Dense rows can share a child offset. Nulling a shared slot would
-            // also null valid rows that point at it, so rebuild children and
-            // offsets together: each distinct original offset maps to one
-            // remapped slot (shared across rows), and parent-null rows share a
-            // single null slot per child. `take` is layout-aware for nested
-            // Union / RunEndEncoded children.
-            let tid_to_idx: std::collections::HashMap<i8, usize> = fields
-                .iter()
-                .enumerate()
-                .map(|(idx, (type_id, _))| (type_id, idx))
-                .collect();
-            let mut per_child_indices: Vec<Vec<Option<u32>>> =
-                fields.iter().map(|_| Vec::new()).collect();
-            // old_offset -> new offset within that child's rebuilt buffer
-            let mut per_child_remap: Vec<std::collections::HashMap<u32, i32>> = fields
-                .iter()
-                .map(|_| std::collections::HashMap::new())
-                .collect();
-            // shared null slot per child (created lazily)
-            let mut per_child_null_slot: Vec<Option<i32>> =
-                fields.iter().map(|_| None).collect();
-            let mut new_offsets = Vec::with_capacity(parent_nulls.len());
-
-            for i in 0..parent_nulls.len() {
-                let type_id = union.type_id(i);
-                let child_idx = tid_to_idx[&type_id];
-                let old_offset = union.value_offset(i) as u32;
-                if parent_nulls.is_null(i) {
-                    let slot = *per_child_null_slot[child_idx].get_or_insert_with(|| {
-                        let slot = per_child_indices[child_idx].len() as i32;
-                        per_child_indices[child_idx].push(None);
-                        slot
-                    });
-                    new_offsets.push(slot);
-                } else if let Some(&slot) = per_child_remap[child_idx].get(&old_offset) {
-                    new_offsets.push(slot);
-                } else {
-                    let slot = per_child_indices[child_idx].len() as i32;
-                    per_child_indices[child_idx].push(Some(old_offset));
-                    per_child_remap[child_idx].insert(old_offset, slot);
-                    new_offsets.push(slot);
-                }
-            }
-
-            let mut children = Vec::with_capacity(fields.len());
-            for ((type_id, _), indices) in fields.iter().zip(per_child_indices) {
-                let index_array = UInt32Array::from(indices);
-                children.push(take(union.child(type_id).as_ref(), &index_array, None)?);
-            }
-
-            Ok(Arc::new(UnionArray::try_new(
-                fields,
-                union.type_ids().clone(),
-                Some(ScalarBuffer::from(new_offsets)),
-                children,
-            )?))
-        }
-    }
-}
-
-fn mask_run_end_encoded_with_nulls(
-    child: &ArrayRef,
-    nulls: &NullBuffer,
-) -> Result<ArrayRef> {
-    match child.data_type() {
-        DataType::RunEndEncoded(run_ends_field, _) => match run_ends_field.data_type() {
-            DataType::Int16 => mask_ree_impl::<Int16Type>(child, nulls),
-            DataType::Int32 => mask_ree_impl::<Int32Type>(child, nulls),
-            DataType::Int64 => mask_ree_impl::<Int64Type>(child, nulls),
-            other => {
-                internal_err!("unsupported run-end index type for get_field: {other}")
-            }
-        },
-        other => internal_err!("expected RunEndEncoded child, got {other}"),
-    }
-}
-
-/// Rebuild a `RunEndEncoded` child so masked logical slots become null
-/// values without attaching a top-level bitmap.
-///
-/// Splits runs only where parent validity or the underlying physical value
-/// changes, so a long run interrupted by an interior parent-null becomes a
-/// handful of runs (value / null / value) instead of one physical value per
-/// logical row. Preserves the original REE `Field`s (name / metadata /
-/// nullability) via `ArrayDataBuilder` — `RunArray::try_new` would replace
-/// them with defaults.
-fn mask_ree_impl<R: RunEndIndexType>(
-    child: &ArrayRef,
-    nulls: &NullBuffer,
-) -> Result<ArrayRef> {
-    let run = child
-        .as_any()
-        .downcast_ref::<RunArray<R>>()
-        .expect("RunArray downcast");
-    let len = nulls.len();
-    debug_assert_eq!(run.len(), len);
-
-    let re = run.run_ends();
-    let start_phys = re.get_start_physical_index();
-    let mut new_run_end_values: Vec<R::Native> = Vec::new();
-    let mut value_indices: Vec<Option<u32>> = Vec::new();
-
-    let mut logical_start = 0usize;
-    for (i, end_native) in re.sliced_values().enumerate() {
-        let physical_idx = start_phys + i;
-        let logical_end = end_native.as_usize();
-        let mut cursor = logical_start;
-        while cursor < logical_end {
-            let is_null = nulls.is_null(cursor);
-            let mut end = cursor + 1;
-            while end < logical_end && nulls.is_null(end) == is_null {
-                end += 1;
-            }
-            value_indices.push(if is_null {
-                None
-            } else {
-                Some(physical_idx as u32)
-            });
-            new_run_end_values
-                .push(R::Native::from_usize(end).expect("run end fits in index type"));
-            cursor = end;
-        }
-        logical_start = logical_end;
-    }
-
-    let index_array = UInt32Array::from(value_indices);
-    let new_values = take(run.values().as_ref(), &index_array, None)?;
-    let run_ends = PrimitiveArray::<R>::from_iter_values(new_run_end_values);
-
-    // Preserve original Field name/metadata/nullability (see scalar/mod.rs).
-    let dt = child.data_type().clone();
-    let builder = ArrayDataBuilder::new(dt)
-        .len(len)
-        .add_child_data(run_ends.to_data())
-        .add_child_data(new_values.to_data());
-    Ok(Arc::new(RunArray::<R>::from(builder.build()?)))
 }
 
 /// The shared `get_field` UDF, reused whenever simplification needs to build a
@@ -550,7 +204,7 @@ fn simplify_get_field_over_struct_constructor(args: &[Expr]) -> Option<Expr> {
             return None;
         }
         let mut matched = None;
-        for pair in ctor_args.chunks_exact(2) {
+        for [name_expr, value_expr] in ctor_args.as_chunks::<2>().0 {
             // Every name must be a literal string: a non-literal name appearing
             // *before* the first match could evaluate to `field_name` at runtime
             // and become the real first match (Arrow's `column_by_name` returns
@@ -561,13 +215,13 @@ fn simplify_get_field_over_struct_constructor(args: &[Expr]) -> Option<Expr> {
             // — it can never precede the first match — so bailing there is a
             // deliberate approximation we accept to keep this check simple, not a
             // correctness requirement.
-            let Expr::Literal(name, _) = &pair[0] else {
+            let Expr::Literal(name, _) = name_expr else {
                 return None;
             };
             let name = name.try_as_str().flatten()?;
             // `column_by_name` resolves to the first match, so do the same.
             if matched.is_none() && name == field_name {
-                matched = Some(&pair[1]);
+                matched = Some(value_expr);
             }
         }
         matched?.clone()
@@ -610,26 +264,6 @@ impl GetFieldFunc {
 impl ScalarUDFImpl for GetFieldFunc {
     fn name(&self) -> &str {
         "get_field"
-    }
-
-    fn display_name(&self, args: &[Expr]) -> Result<String> {
-        if args.len() < 2 {
-            return exec_err!(
-                "get_field requires at least 2 arguments, got {}",
-                args.len()
-            );
-        }
-
-        let base = &args[0];
-        let field_names: Vec<String> = args[1..]
-            .iter()
-            .map(|f| match f {
-                Expr::Literal(name, _) => name.to_string(),
-                other => other.schema_name().to_string(),
-            })
-            .collect();
-
-        Ok(format!("{}[{}]", base, field_names.join("][")))
     }
 
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
@@ -680,15 +314,13 @@ impl ScalarUDFImpl for GetFieldFunc {
             match current_field.data_type() {
                 DataType::Map(map_field, _) => {
                     match map_field.data_type() {
-                        DataType::Struct(fields) if fields.len() == 2 => {
+                        DataType::Struct(fields)
+                            if let [_, value_field] = &fields[..] =>
+                        {
                             // Arrow's MapArray is essentially a ListArray of structs with two columns. They are
                             // often named "key", and "value", but we don't require any specific naming here;
                             // instead, we assume that the second column is the "value" column both here and in
                             // execution.
-                            let value_field = fields
-                                .get(1)
-                                .expect("fields should have exactly two members");
-
                             current_field = Arc::new(
                                 value_field.as_ref().clone().with_nullable(true),
                             );
@@ -704,11 +336,8 @@ impl ScalarUDFImpl for GetFieldFunc {
                 // the underlying struct, then wrap the result back in the
                 // same Dictionary type so the promised type matches execution.
                 DataType::Dictionary(key_type, value_type)
-                    if matches!(value_type.as_ref(), DataType::Struct(_)) =>
+                    if let DataType::Struct(fields) = value_type.as_ref() =>
                 {
-                    let DataType::Struct(fields) = value_type.as_ref() else {
-                        unreachable!()
-                    };
                     let field_name = sv
                         .as_ref()
                         .and_then(|sv| {
@@ -924,13 +553,12 @@ impl ScalarUDFImpl for GetFieldFunc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::types::Int32Type;
     use arrow::array::{
-        ArrayDataBuilder, ArrayRef, Int32Array, NullArray, RunArray, StringArray,
-        StructArray, UnionArray,
+        ArrayDataBuilder, ArrayRef, Int32Array, Int32Builder, ListArray, ListBuilder,
+        MapBuilder, NullArray, RunArray, StringArray, StructArray, UnionArray,
     };
-    use arrow::buffer::ScalarBuffer;
-    use arrow::datatypes::{Fields, UnionFields};
+    use arrow::buffer::{NullBuffer, ScalarBuffer};
+    use arrow::datatypes::{Fields, Int32Type, UnionFields};
     use std::collections::HashMap;
 
     #[test]
@@ -1405,6 +1033,248 @@ mod tests {
 
         assert_eq!(result_array.as_ref(), &expected as &dyn Array);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_map_list_key() -> Result<()> {
+        // One map row with two list keys. The lookup key matches the second
+        // entry, so the match is not at the first entry of the row.
+        let mut builder = MapBuilder::new(
+            None,
+            ListBuilder::new(Int32Builder::new()),
+            Int32Builder::new(),
+        );
+        builder.keys().append_value([Some(1), Some(2)]);
+        builder.values().append_value(1);
+        builder.keys().append_value([Some(3), Some(4)]);
+        builder.values().append_value(2);
+        builder.append(true)?;
+        let base = ColumnarValue::Array(Arc::new(builder.finish()));
+
+        let list_key = |values: Vec<i32>| {
+            ScalarValue::List(Arc::new(
+                ListArray::from_iter_primitive::<Int32Type, _, _>([Some(
+                    values.into_iter().map(Some),
+                )]),
+            ))
+        };
+
+        let result = extract_single_field(base.clone(), list_key(vec![3, 4]))?;
+        let expected = Int32Array::from(vec![Some(2)]);
+        assert_eq!(result.into_array(1)?.as_ref(), &expected as &dyn Array);
+
+        let result = extract_single_field(base, list_key(vec![9, 9]))?;
+        let expected = Int32Array::from(vec![None]);
+        assert_eq!(result.into_array(1)?.as_ref(), &expected as &dyn Array);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_nested_struct_outer_nulls() -> Result<()> {
+        let inner_array = StructArray::new(
+            vec![Field::new("value", DataType::Int32, false)].into(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+            None,
+        );
+
+        // Only the outer struct marks row 1 as null; its children are all valid.
+        let outer_array = StructArray::new(
+            vec![Field::new("inner", inner_array.data_type().clone(), false)].into(),
+            vec![Arc::new(inner_array)],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+
+        for (input, expected) in [
+            (outer_array.clone(), vec![Some(1), None, Some(3)]),
+            (outer_array.slice(1, 2), vec![None, Some(3)]),
+        ] {
+            let inner = extract_single_field(
+                ColumnarValue::Array(Arc::new(input)),
+                ScalarValue::Utf8(Some("inner".to_string())),
+            )?;
+            let result = extract_single_field(
+                inner,
+                ScalarValue::Utf8(Some("value".to_string())),
+            )?
+            .into_array(expected.len())?;
+
+            let expected = Int32Array::from(expected);
+            assert_eq!(result.as_ref(), &expected as &dyn Array);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_map_parent_nulls() -> Result<()> {
+        use arrow::array::{FixedSizeListArray, MapArray};
+        use arrow_buffer::OffsetBuffer;
+
+        let keys = Arc::new(Int32Array::from(vec![7; 3])) as ArrayRef;
+        let nested_keys = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, false)),
+            1,
+            Arc::clone(&keys),
+            None,
+        )) as ArrayRef;
+
+        // Exercise both map lookup paths. The null map has a valid matching entry.
+        for keys in [keys, nested_keys] {
+            let key = ScalarValue::try_from_array(keys.as_ref(), 0)?;
+            let entries = StructArray::new(
+                vec![
+                    Field::new("key", keys.data_type().clone(), false),
+                    Field::new("value", DataType::Int32, false),
+                ]
+                .into(),
+                vec![keys, Arc::new(Int32Array::from(vec![1, 2, 3]))],
+                None,
+            );
+            let map = MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+                entries,
+                Some(NullBuffer::from(vec![true, false, true])),
+                false,
+            );
+            let result = extract_single_field(ColumnarValue::Array(Arc::new(map)), key)?
+                .into_array(3)?;
+            let expected = Int32Array::from(vec![Some(1), None, Some(3)]);
+            assert_eq!(result.as_ref(), &expected as &dyn Array);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_null_typed_child() -> Result<()> {
+        use arrow::array::{DictionaryArray, NullArray, UInt32Array};
+        use arrow::datatypes::UInt32Type;
+
+        let values = Arc::new(StructArray::new(
+            vec![Field::new("value", DataType::Null, true)].into(),
+            vec![Arc::new(NullArray::new(2))],
+            Some(NullBuffer::from(vec![true, false])),
+        )) as ArrayRef;
+        let dictionary = Arc::new(DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(vec![0, 1]),
+            Arc::clone(&values),
+        )?) as ArrayRef;
+
+        for input in [values, dictionary] {
+            let result = extract_single_field(
+                ColumnarValue::Array(input),
+                ScalarValue::Utf8(Some("value".to_string())),
+            )?
+            .into_array(2)?;
+            assert_eq!(result.logical_null_count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_union_parent_nulls() -> Result<()> {
+        use arrow::array::{DictionaryArray, StringArray, UInt32Array};
+        use arrow::datatypes::UInt32Type;
+
+        let fields = UnionFields::try_new(
+            [3, 7],
+            [
+                Field::new("int", DataType::Int32, true),
+                Field::new("string", DataType::Utf8, true),
+            ],
+        )?;
+        let ints = Int32Array::from(vec![Some(9), Some(1), Some(2), None, Some(4)]);
+        let strings = StringArray::from(vec!["x"; 5]);
+
+        // Dense rows 1 and 2 share a value, but only row 2 has a null parent.
+        for offsets in [None, Some(vec![0, 1, 1, 3, 0].into())] {
+            let child = UnionArray::try_new(
+                fields.clone(),
+                vec![7, 3, 3, 3, 7].into(),
+                offsets,
+                vec![Arc::new(ints.clone()), Arc::new(strings.clone())],
+            )?;
+            let union_type = child.data_type().clone();
+            let parent = StructArray::new(
+                vec![Field::new("u", union_type.clone(), true)].into(),
+                vec![Arc::new(child)],
+                Some(NullBuffer::from(vec![true, true, false, true, true])),
+            );
+            let values = Arc::new(parent.slice(1, 4)) as ArrayRef;
+            let dictionary = Arc::new(DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from(vec![0, 1, 2, 3]),
+                Arc::clone(&values),
+            )?) as ArrayRef;
+
+            for input in [values, dictionary] {
+                let result = extract_single_field(
+                    ColumnarValue::Array(input),
+                    ScalarValue::Utf8(Some("u".to_string())),
+                )?
+                .into_array(4)?;
+                assert_eq!(
+                    result.logical_nulls(),
+                    Some(NullBuffer::from(vec![true, false, false, true]))
+                );
+                let result = match result.data_type() {
+                    DataType::Dictionary(_, _) => result.as_any_dictionary().values(),
+                    _ => &result,
+                };
+                assert_eq!(result.data_type(), &union_type);
+                result.to_data().validate_full()?;
+                let result = result.as_union();
+                assert_eq!(result.value(0).as_ref(), &Int32Array::from(vec![1]));
+                assert_eq!(result.value(3).as_ref(), &StringArray::from(vec!["x"]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_run_encoded_parent_nulls() -> Result<()> {
+        // Logical values: [10, 10, 20, NULL, NULL]
+        let run_ends = Int32Array::from(vec![2, 3, 5]);
+        let values = Int32Array::from(vec![Some(10), Some(20), None]);
+        let child = RunArray::<Int32Type>::try_new(&run_ends, &values)?;
+        let run_type = child.data_type().clone();
+        let parent = StructArray::new(
+            vec![Field::new("r", run_type.clone(), true)].into(),
+            vec![Arc::new(child)],
+            Some(NullBuffer::from(vec![true, false, true, true, true])),
+        );
+
+        for (input, expected) in [
+            (
+                Arc::new(parent.clone()) as ArrayRef,
+                vec![Some(10), None, Some(20), None, None],
+            ),
+            (
+                Arc::new(parent.slice(1, 4)) as ArrayRef,
+                vec![None, Some(20), None, None],
+            ),
+        ] {
+            let result = extract_single_field(
+                ColumnarValue::Array(input),
+                ScalarValue::Utf8(Some("r".to_string())),
+            )?
+            .into_array(expected.len())?;
+            assert_eq!(result.data_type(), &run_type);
+            result.to_data().validate_full()?;
+
+            let run_array = result.as_run::<Int32Type>();
+            let run_values = run_array.values().as_primitive::<Int32Type>();
+            let logical: Vec<Option<i32>> = (0..run_array.len())
+                .map(|i| {
+                    let physical = run_array.get_physical_index(i);
+                    run_values
+                        .is_valid(physical)
+                        .then(|| run_values.value(physical))
+                })
+                .collect();
+            assert_eq!(logical, expected);
+        }
         Ok(())
     }
 

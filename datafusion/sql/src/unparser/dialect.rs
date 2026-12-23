@@ -1,20 +1,8 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::fmt::Write as _;
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock},
@@ -168,23 +156,6 @@ pub trait Dialect: Send + Sync {
         };
 
         ast::DataType::Timestamp(None, tz_info)
-    }
-
-    /// The SQL type to cast a timestamp *literal* to.
-    ///
-    /// Separate from [`Self::timestamp_cast_dtype`] because a literal is emitted
-    /// as text that either carries a zone offset or does not, so the cast target
-    /// has to agree with the string and not only with the Arrow type.
-    ///
-    /// The default discards `tz`, which is the rendering every dialect has always
-    /// received; only a dialect whose timestamp type depends on the zone needs to
-    /// override it.
-    fn timestamp_literal_cast_dtype(
-        &self,
-        time_unit: &TimeUnit,
-        _tz: &Option<Arc<str>>,
-    ) -> ast::DataType {
-        self.timestamp_cast_dtype(time_unit, &None)
     }
 
     /// How this dialect spells a decimal of `precision` and `scale`.
@@ -817,7 +788,6 @@ pub(crate) fn convert_timezone_to_ast(input: ast::Expr, tz: &str) -> ast::Expr {
             ObjectName::from(vec![Ident::new("TIMESTAMP_NTZ")]),
             vec![],
         ),
-        array: false,
         format: None,
     }
 }
@@ -1024,7 +994,6 @@ fn wrap_in_numeric(expr: &mut ast::Expr) {
         kind: ast::CastKind::Cast,
         expr: Box::new(argument),
         data_type: ast::DataType::Numeric(ast::ExactNumberInfo::None),
-        array: false,
         format: None,
     };
 }
@@ -1176,6 +1145,10 @@ impl Dialect for MySqlDialect {
         ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
     }
 
+    fn int8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
+    }
+
     /// `DATETIME` with the fractional precision the Arrow unit calls for: none
     /// for seconds, three digits for milliseconds, and six -- the most MySQL
     /// holds -- for microseconds and nanoseconds.
@@ -1195,11 +1168,11 @@ impl Dialect for MySqlDialect {
         _tz: &Option<Arc<str>>,
     ) -> ast::DataType {
         let precision = match time_unit {
-            TimeUnit::Second => 0,
-            TimeUnit::Millisecond => 3,
-            TimeUnit::Microsecond | TimeUnit::Nanosecond => 6,
+            TimeUnit::Second => None,
+            TimeUnit::Millisecond => Some(3),
+            TimeUnit::Microsecond | TimeUnit::Nanosecond => Some(6),
         };
-        ast::DataType::Datetime(Some(precision))
+        ast::DataType::Datetime(precision)
     }
 
     /// MySQL holds six sub-second digits and *rounds* a longer literal to them, so a
@@ -1304,6 +1277,11 @@ impl Dialect for MySqlDialect {
 
         if func_name == "date_part" {
             return date_part_to_sql(unparser, self.date_field_extract_style(), args);
+        }
+
+        // https://dev.mysql.com/doc/refman/9.7/en/mathematical-functions.html#function_rand
+        if func_name == "random" {
+            return Ok(Some(unparser.scalar_function_to_sql("rand", args)?));
         }
 
         Ok(None)
@@ -1503,7 +1481,7 @@ impl Dialect for BigQueryDialect {
             let mut encoded_name = String::new();
             for c in alias.chars() {
                 if special_chars.contains(&c) {
-                    encoded_name.push_str(&format!("_{}", c as u32));
+                    write!(encoded_name, "_{}", c as u32).ok();
                 } else {
                     encoded_name.push(c);
                 }
@@ -1603,17 +1581,6 @@ impl Dialect for BigQueryDialect {
         } else {
             ast::DataType::Datetime(None)
         }
-    }
-
-    /// Without this, the tz-blind default would send a tz-aware literal — which
-    /// renders with its offset — to `DATETIME`, and BigQuery refuses an
-    /// offset-bearing string as a datetime ("Invalid datetime string").
-    fn timestamp_literal_cast_dtype(
-        &self,
-        time_unit: &TimeUnit,
-        tz: &Option<Arc<str>>,
-    ) -> ast::DataType {
-        self.timestamp_cast_dtype(time_unit, tz)
     }
 
     /// BigQuery holds microseconds, and its client refuses a longer literal
@@ -1902,6 +1869,11 @@ impl Dialect for BigQueryDialect {
         // 1-based, so the generic rendering reads the neighbouring element.
         if func_name == "array_element" {
             return bigquery_array_element_to_sql(unparser, args);
+        }
+
+        // https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/mathematical_functions#rand
+        if func_name == "random" {
+            return Ok(Some(unparser.scalar_function_to_sql("rand", args)?));
         }
 
         Ok(None)

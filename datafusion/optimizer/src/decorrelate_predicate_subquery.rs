@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`DecorrelatePredicateSubquery`] converts `IN`/`EXISTS` subquery predicates to `SEMI`/`ANTI` joins
 use std::collections::BTreeSet;
@@ -21,26 +8,28 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
-use crate::decorrelate::{PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR};
+use crate::decorrelate::{
+    PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+};
+use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
-use crate::utils::replace_qualified_name;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use datafusion_common::alias::AliasGenerator;
-use datafusion_common::tree_node::{
-    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
-};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    Column, DFSchemaRef, ExprSchema, NullEquality, Result, assert_or_internal_err,
-    internal_err, plan_err,
+    Column, DFSchema, NullEquality, Result, ScalarValue, assert_or_internal_err,
+    internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
-use datafusion_expr::expr::{Exists, InSubquery};
-use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
+use datafusion_expr::expr::{Exists, InSubquery, in_subquery_tuple_values};
+use datafusion_expr::expr_rewriter::{
+    create_col_from_scalar_expr, strip_outer_reference,
+};
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
 use datafusion_expr::{
-    BinaryExpr, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Operator, exists,
-    in_subquery, lit, not, not_exists, not_in_subquery, when,
+    BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
+    exists, in_subquery, lit, not, not_exists, not_in_subquery, when,
 };
 
 use log::debug;
@@ -57,10 +46,6 @@ impl DecorrelatePredicateSubquery {
 }
 
 impl OptimizerRule for DecorrelatePredicateSubquery {
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -71,6 +56,37 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
                 subquery.transform_down(|p| self.rewrite(p, config))
             })?
             .data;
+
+        if let LogicalPlan::Projection(projection) = plan {
+            if !projection.expr.iter().any(has_subquery) {
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            }
+
+            let original_projection = projection.clone();
+            let mut cur_input = Arc::unwrap_or_clone(projection.input);
+            let mut rewritten_exprs = Vec::with_capacity(projection.expr.len());
+            for expr in projection.expr {
+                let original_name = expr.schema_name().to_string();
+                let (new_input, mut rewritten_expr) =
+                    rewrite_inner_subqueries(cur_input, expr, config, true, true)?;
+                if has_subquery(&rewritten_expr) {
+                    return Ok(Transformed::no(LogicalPlan::Projection(
+                        original_projection,
+                    )));
+                }
+                cur_input = new_input;
+
+                if rewritten_expr.schema_name().to_string() != original_name {
+                    rewritten_expr = rewritten_expr.alias(original_name);
+                }
+                rewritten_exprs.push(rewritten_expr);
+            }
+
+            let new_plan = LogicalPlanBuilder::from(cur_input)
+                .project(rewritten_exprs)?
+                .build()?;
+            return Ok(Transformed::yes(new_plan));
+        }
 
         let LogicalPlan::Filter(filter) = plan else {
             return Ok(Transformed::no(plan));
@@ -100,14 +116,29 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
                     match build_join_top(&subquery, &cur_input, config.alias_generator())?
                     {
                         Some(plan) => cur_input = plan,
-                        // If the subquery can not be converted to a Join, reconstruct the subquery expression and add it to the Filter
-                        None => other_exprs.push(subquery.expr()),
+                        // The subquery cannot become a semi or anti join. A
+                        // `NOT IN` may still become mark joins that
+                        // materialize its three-valued result, see
+                        // `in_subquery_value_mark_join`. Any other subquery
+                        // expression goes back into the filter as it is.
+                        None => match subquery.expr() {
+                            expr @ Expr::InSubquery(InSubquery {
+                                negated: true, ..
+                            }) => {
+                                let (plan, expr) = rewrite_inner_subqueries(
+                                    cur_input, expr, config, true, true,
+                                )?;
+                                cur_input = plan;
+                                other_exprs.push(expr);
+                            }
+                            expr => other_exprs.push(expr),
+                        },
                     }
                 }
                 // The subquery expression is embedded within another expression
                 SubqueryPredicate::Embedded(expr) => {
                     let (plan, expr_without_subqueries) =
-                        rewrite_inner_subqueries(cur_input, expr, config)?;
+                        rewrite_filter_subqueries(cur_input, expr, config)?;
                     cur_input = plan;
                     other_exprs.push(expr_without_subqueries);
                 }
@@ -138,85 +169,117 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
     }
 }
 
-/// Collects the `IN` subqueries of `expr` for which a NULL result and a false
-/// result keep the same rows of a filter: reached through `AND`/`OR` only, not
-/// negated, and with a value that holds no subquery.
-fn positive_in_subqueries(expr: &Expr, found: &mut Vec<Expr>) {
-    match expr {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::And | Operator::Or,
-            right,
-        }) => {
-            positive_in_subqueries(left, found);
-            positive_in_subqueries(right, found);
-        }
-        Expr::InSubquery(InSubquery {
-            expr: value,
-            negated: false,
-            ..
-        }) if !has_subquery(value) => found.push(expr.clone()),
-        _ => {}
-    }
-}
-
-fn rewrite_inner_subqueries(
+/// Rewrites the subqueries of one embedded `Filter` conjunct, deciding for each
+/// occurrence whether its mark join has to be null-aware.
+///
+/// A `Filter` keeps a row only when the predicate is TRUE, and `AND`/`OR` make
+/// TRUE only out of TRUE. A NULL mark therefore acts exactly like a FALSE mark
+/// under them, so a non-negated `IN` reached through nothing but `AND`/`OR`
+/// does not need the more expensive null-aware join. Every other context can
+/// tell NULL from FALSE and gets one.
+///
+/// The decision is taken at the occurrence rather than once for the whole
+/// conjunct, so a sibling's shape cannot change it, and any expression this
+/// function does not name falls through to the null-aware branch.
+fn rewrite_filter_subqueries(
     outer: LogicalPlan,
     expr: Expr,
     config: &dyn OptimizerConfig,
 ) -> Result<(LogicalPlan, Expr)> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: op @ (Operator::And | Operator::Or),
+            right,
+        }) => {
+            let (outer, left) = rewrite_filter_subqueries(outer, *left, config)?;
+            let (outer, right) = rewrite_filter_subqueries(outer, *right, config)?;
+            Ok((
+                outer,
+                Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right))),
+            ))
+        }
+        Expr::InSubquery(in_subquery) => {
+            // A subquery in the `IN` value is compared, not used as a filter
+            // truth value, so its own mark is observable there.
+            let needs_null_aware_mark =
+                in_subquery.negated || has_subquery(&in_subquery.expr);
+            rewrite_inner_subqueries(
+                outer,
+                Expr::InSubquery(in_subquery),
+                config,
+                false,
+                needs_null_aware_mark,
+            )
+        }
+        other => rewrite_inner_subqueries(outer, other, config, false, true),
+    }
+}
+
+/// `needs_null_aware_mark` is `false` only when the caller can prove that a NULL
+/// mark and a FALSE mark give the same answer. See [`rewrite_filter_subqueries`].
+fn rewrite_inner_subqueries(
+    outer: LogicalPlan,
+    expr: Expr,
+    config: &dyn OptimizerConfig,
+    materialize_in_value: bool,
+    needs_null_aware_mark: bool,
+) -> Result<(LogicalPlan, Expr)> {
     let mut cur_input = outer;
     let alias = config.alias_generator();
-    let mut positive = vec![];
-    positive_in_subqueries(&expr, &mut positive);
-    // An `IN` that also occurs in another position of the conjunct is not
-    // positive there, and the copies compare equal.
-    let mut occurrences = vec![];
-    expr.apply(|e| {
-        if matches!(e, Expr::InSubquery(_)) {
-            occurrences.push(e.clone());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    let count = |list: &[Expr], e: &Expr| list.iter().filter(|other| *other == e).count();
-    let positive: Vec<Expr> = positive
-        .iter()
-        .filter(|e| count(&positive, e) == count(&occurrences, e))
-        .cloned()
-        .collect();
     let expr_without_subqueries = expr.transform(|e| match e {
         Expr::Exists(Exists {
             subquery: Subquery { subquery, .. },
             negated,
-        }) => match mark_join(&cur_input, &subquery, None, negated, true, alias)? {
-            Some((plan, exists_expr)) => {
+        }) => match mark_join(
+            &cur_input,
+            &subquery,
+            None,
+            negated,
+            alias,
+            needs_null_aware_mark,
+        )? {
+            Some(MarkJoin {
+                plan,
+                mark: exists_expr,
+                ..
+            }) => {
                 cur_input = plan;
                 Ok(Transformed::yes(exists_expr))
             }
             None if negated => Ok(Transformed::no(not_exists(subquery))),
             None => Ok(Transformed::no(exists(subquery))),
         },
-        Expr::InSubquery(in_sub) => {
-            let needs_null_aware_mark =
-                !positive.contains(&Expr::InSubquery(in_sub.clone()));
-            let InSubquery {
-                expr,
-                subquery: Subquery { subquery, .. },
-                negated,
-            } = in_sub;
-            let in_predicate = subquery
-                .head_output_expr()?
-                .map_or(plan_err!("single expression required."), |output_expr| {
-                    Ok(Expr::eq(*expr.clone(), output_expr))
-                })?;
-            match mark_join(
-                &cur_input,
-                &subquery,
-                Some(&in_predicate),
-                negated,
-                needs_null_aware_mark,
-                alias,
-            )? {
+        Expr::InSubquery(InSubquery {
+            expr,
+            subquery: Subquery { subquery, .. },
+            negated,
+        }) => {
+            let rewritten = if materialize_in_value {
+                in_subquery_value_mark_join(
+                    &cur_input,
+                    &subquery,
+                    *expr.clone(),
+                    negated,
+                    alias,
+                )?
+            } else {
+                let in_predicate = subquery
+                    .head_output_expr()?
+                    .map_or(plan_err!("single expression required."), |output_expr| {
+                        Ok(Expr::eq(*expr.clone(), output_expr))
+                    })?;
+                mark_join(
+                    &cur_input,
+                    &subquery,
+                    Some(&in_predicate),
+                    negated,
+                    alias,
+                    needs_null_aware_mark,
+                )?
+                .map(|join| (join.plan, join.mark))
+            };
+            match rewritten {
                 Some((plan, exists_expr)) => {
                     cur_input = plan;
                     Ok(Transformed::yes(exists_expr))
@@ -228,6 +291,89 @@ fn rewrite_inner_subqueries(
         _ => Ok(Transformed::no(e)),
     })?;
     Ok((cur_input, expr_without_subqueries.data))
+}
+
+/// Rewrites an `IN` subquery that gives a value, for example in a SELECT list.
+/// The value follows SQL three-valued logic: TRUE for a match, FALSE for a miss
+/// and NULL (UNKNOWN) when the answer depends on a NULL.
+///
+/// There are two paths:
+///
+/// * One mark join. When the mark column is already exact under three-valued
+///   logic (see [`MarkJoin::three_valued_exact`]), the mark column is the
+///   answer and this single join is the full rewrite. This is the usual case.
+/// * Three mark joins. In the other case the mark column only tells TRUE from
+///   not-TRUE, so the UNKNOWN cases must be materialized: one more join tells
+///   if the subquery gives a NULL, and one more tells if the subquery gives
+///   any row. A `CASE` expression puts the three marks together. The two extra
+///   joins have no join predicate, so use them only when the first path
+///   cannot apply.
+fn in_subquery_value_mark_join(
+    left: &LogicalPlan,
+    subquery: &LogicalPlan,
+    expr: Expr,
+    negated: bool,
+    alias: &Arc<AliasGenerator>,
+) -> Result<Option<(LogicalPlan, Expr)>> {
+    let output_expr = subquery
+        .head_output_expr()?
+        .map_or(plan_err!("single expression required."), Ok)?;
+    let in_predicate = Expr::eq(expr.clone(), output_expr.clone());
+    let Some(MarkJoin {
+        plan: matched_plan,
+        mark: matched,
+        three_valued_exact,
+    }) = mark_join(left, subquery, Some(&in_predicate), false, alias, true)?
+    else {
+        return Ok(None);
+    };
+
+    // The mark column is the full answer when it is exact. Negation does not
+    // change that, because NOT UNKNOWN is UNKNOWN.
+    if three_valued_exact {
+        return Ok(Some((
+            matched_plan,
+            if negated { not(matched) } else { matched },
+        )));
+    }
+
+    // The fallback below compares the `IN` value as a single value, which a
+    // multi-column `(a, b) IN (SELECT x, y ...)` is not. `build_join` rejects
+    // the tuples whose mark cannot be exact, so this is not reached for them.
+    if in_subquery_tuple_values(&expr, subquery)?.is_some() {
+        return internal_err!(
+            "a multi-column IN subquery needs a three-valued exact mark join"
+        );
+    }
+    // SQL IN needs three facts per outer row to distinguish FALSE from UNKNOWN.
+    let null_subquery = LogicalPlanBuilder::from(subquery.clone())
+        .filter(output_expr.is_null())?
+        .build()?;
+    let Some(MarkJoin {
+        plan: null_plan,
+        mark: subquery_has_null,
+        ..
+    }) = mark_join(&matched_plan, &null_subquery, None, false, alias, true)?
+    else {
+        return Ok(None);
+    };
+    let Some(MarkJoin {
+        plan: final_plan,
+        mark: subquery_non_empty,
+        ..
+    }) = mark_join(&null_plan, subquery, None, false, alias, true)?
+    else {
+        return Ok(None);
+    };
+
+    let unknown = subquery_has_null.or(expr.is_null().and(subquery_non_empty));
+    let result = when(matched, lit(true))
+        .when(unknown, lit(ScalarValue::Boolean(None)))
+        .otherwise(lit(false))?;
+    Ok(Some((
+        final_plan,
+        if negated { not(result) } else { result },
+    )))
 }
 
 enum SubqueryPredicate {
@@ -331,14 +477,15 @@ fn build_join_top(
     };
     let subquery = query_info.query.subquery.as_ref();
     let subquery_alias = alias.next("__correlated_sq");
-    build_join(
+    Ok(build_join(
         left,
         subquery,
         in_predicate_opt.as_ref(),
         join_type,
-        subquery_alias,
-        false,
-    )
+        &subquery_alias,
+        true,
+    )?
+    .map(|join| join.plan))
 }
 
 /// This is used to handle the case when the subquery is embedded in a more complex boolean
@@ -361,9 +508,9 @@ fn mark_join(
     subquery: &LogicalPlan,
     in_predicate_opt: Option<&Expr>,
     negated: bool,
-    needs_null_aware_mark: bool,
     alias_generator: &Arc<AliasGenerator>,
-) -> Result<Option<(LogicalPlan, Expr)>> {
+    needs_null_aware_mark: bool,
+) -> Result<Option<MarkJoin>> {
     let alias = alias_generator.next("__correlated_sq");
 
     let exists_col = Expr::Column(Column::new(Some(alias.clone()), "mark"));
@@ -374,43 +521,239 @@ fn mark_join(
         subquery,
         in_predicate_opt,
         JoinType::LeftMark,
-        alias,
+        &alias,
         needs_null_aware_mark,
     )?
-    .map(|plan| (plan, exists_expr)))
+    .map(|join| MarkJoin {
+        plan: join.plan,
+        mark: exists_expr,
+        three_valued_exact: join.mark_is_three_valued_exact,
+    }))
 }
 
-/// Check if join keys in the join filter may contain NULL values
-///
-/// Returns true if any join key column is nullable on either side.
-/// This is used to optimize null-aware anti joins: if all join keys are non-nullable,
-/// we can use a regular anti join instead of the more expensive null-aware variant.
-fn join_keys_may_be_null(
+/// A [`JoinType::LeftMark`] join that replaces a subquery predicate.
+struct MarkJoin {
+    /// The outer plan with the subquery joined into it.
+    plan: LogicalPlan,
+    /// Reads the mark column of the join, negated if the caller asked for it.
+    mark: Expr,
+    /// True when the mark column already gives SQL three-valued `IN`
+    /// semantics: TRUE for a match, FALSE for a miss and NULL for UNKNOWN.
+    ///
+    /// A plain mark is exact when neither side of the `IN` predicate can be
+    /// NULL in scope. Otherwise the join must be null-aware, and the `IN`
+    /// equality must be its first key, which is where the null-aware hash join
+    /// reads the `IN` value. That join also applies a residual non-equality
+    /// filter when it decides whether a NULL makes the mark UNKNOWN.
+    ///
+    /// In any other case the caller materializes the UNKNOWN rows with more
+    /// joins, see [`in_subquery_value_mark_join`].
+    three_valued_exact: bool,
+}
+
+/// Are the `IN` equalities, in order, the first equalities of `join_filter`
+/// that the hash join can use as keys? A null-aware hash join reads its first
+/// `V` keys as the `IN` values (one per tuple element of a multi-column
+/// `IN`) and the other keys as the correlation.
+fn values_are_first_keys(
+    in_values: &[InValue],
     join_filter: &Expr,
-    left_schema: &DFSchemaRef,
-    right_schema: &DFSchemaRef,
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
 ) -> Result<bool> {
-    // Extract columns from the join filter
-    let mut columns = std::collections::HashSet::new();
-    expr_to_columns(join_filter, &mut columns)?;
+    let (equijoin_keys, _) = split_eq_and_noneq_join_predicate(
+        join_filter.clone(),
+        left_schema,
+        right_schema,
+    )?;
+    Ok(equijoin_keys.len() >= in_values.len()
+        && equijoin_keys
+            .iter()
+            .zip(in_values)
+            .all(|((value, column), in_value)| {
+                value == &in_value.value && column == &in_value.subquery_column
+            }))
+}
 
-    // Check if any column is nullable
-    for col in columns {
-        // Check in left schema
-        if let Ok(field) = left_schema.field_from_column(&col)
-            && field.as_ref().is_nullable()
-        {
-            return Ok(true);
-        }
-        // Check in right schema
-        if let Ok(field) = right_schema.field_from_column(&col)
-            && field.as_ref().is_nullable()
-        {
-            return Ok(true);
-        }
+/// The two sides of an `IN` predicate, `value IN (SELECT output_expr ..)`, or
+/// of one tuple element of a multi-column `(a, b) IN (SELECT x, y ..)`.
+struct InValue {
+    /// The value from the outer plan, as the join filter refers to it. This is
+    /// a projected column when `value_as_written` is a constant.
+    value: Expr,
+    /// The subquery output, as the join filter refers to it: a column of the
+    /// aliased subquery.
+    subquery_column: Expr,
+    /// The value as the query writes it.
+    value_as_written: Expr,
+    /// The subquery output expression as the query writes it.
+    output_expr: Expr,
+}
+
+impl InValue {
+    /// Can either side be NULL for a row inside the scope of an outer row?
+    /// See [`key_may_be_null_in_scope`]. The correlated filters name the
+    /// expressions as the query writes them, so the test matches on those.
+    ///
+    /// Only then can `IN` be UNKNOWN, so only then does the join need
+    /// null-aware semantics. A correlation key that is NULL just empties the
+    /// scope, which makes `IN` FALSE.
+    fn may_be_null_in_scope(
+        &self,
+        left_schema: &DFSchema,
+        right_schema: &DFSchema,
+        scope_filters: &[Expr],
+    ) -> Result<bool> {
+        Ok(key_may_be_null_in_scope(
+            self.value.nullable(left_schema)?,
+            &self.value_as_written,
+            true,
+            scope_filters,
+        ) || key_may_be_null_in_scope(
+            self.subquery_column.nullable(right_schema)?,
+            &self.output_expr,
+            false,
+            scope_filters,
+        ))
     }
+}
 
-    Ok(false)
+/// Can this join key be NULL for a row inside the scope of an outer row?
+///
+/// `nullable` is what the schema says about the key. The key is a full
+/// expression, not only a column. An expression can be NULL although none of
+/// its columns is nullable: `NULLIF(id, 1)`, `TRY_CAST(s AS INT)`, a `CASE`
+/// with no `ELSE` branch, or a scalar function that does not declare its
+/// nullability. So the caller asks the key expression itself, against the
+/// schema of its own side.
+///
+/// The subquery can still keep every NULL out of its result. A correlated
+/// conjunct such as `y = x`, `y > x` or `y IS NOT NULL` is never TRUE for a
+/// NULL `y`, so no row with a NULL `y` is in the scope of any outer row, and
+/// an outer row with a NULL `x` has an empty scope. Neither can make `IN`
+/// UNKNOWN, so such a key does not need null-aware semantics. The usual shape
+/// is a correlation that repeats the `IN` predicate, `x IN (SELECT y FROM t
+/// WHERE y = x)`: the pull up drops that conjunct from the join filter, but
+/// it still bounds the subquery result
+/// (<https://github.com/apache/datafusion/issues/25480>).
+///
+/// This is a sufficient test, not an exact one. A conjunct counts only if it
+/// is a comparison or an `IS NOT NULL` on the key expression itself, casts
+/// aside. Any other conjunct is assumed to let a NULL through, which keeps
+/// the join null-aware.
+///
+/// `key_is_outer` tells on which side of the join the key is. The scope
+/// filters keep their outer references, and a side of a conjunct matches an
+/// outer key only if it names outer columns alone. A subquery column can have
+/// the same qualified name as an outer column (`FROM t AS a` inside a query
+/// over `a`), and it must not be read as the outer key.
+fn key_may_be_null_in_scope(
+    nullable: bool,
+    key: &Expr,
+    key_is_outer: bool,
+    scope_filters: &[Expr],
+) -> bool {
+    if !nullable {
+        return false;
+    }
+    let key = strip_casts(key);
+    !scope_filters
+        .iter()
+        .any(|filter| filter_rejects_null(filter, key, key_is_outer))
+}
+
+/// Is `filter` never TRUE when `key` is NULL? See
+/// [`key_may_be_null_in_scope`] for `key_is_outer`.
+fn filter_rejects_null(filter: &Expr, key: &Expr, key_is_outer: bool) -> bool {
+    let is_key = |side: &Expr| {
+        let side = strip_casts(side);
+        if key_is_outer {
+            side.contains_outer()
+                && side.column_refs().is_empty()
+                && &strip_outer_reference(side.clone()) == key
+        } else {
+            !side.contains_outer() && side == key
+        }
+    };
+    match filter {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            ) && (is_key(left) || is_key(right))
+        }
+        Expr::IsNotNull(expr) => is_key(expr),
+        _ => false,
+    }
+}
+
+/// `CAST(NULL)` is NULL and `CAST(x)` is not NULL for a non-null `x`, so a
+/// conjunct on `x` says the same about `CAST(x)`, and the other way round.
+/// Type coercion adds such casts on one side only. `TRY_CAST` can make a NULL
+/// from a value, so it is not unwrapped.
+fn strip_casts(expr: &Expr) -> &Expr {
+    let mut expr = expr;
+    while let Expr::Cast(cast) = expr {
+        expr = cast.expr.as_ref();
+    }
+    expr
+}
+
+/// Combines the `IN`/`NOT IN` equalities, one per value, with the correlation
+/// predicates, if any.
+///
+/// The equalities stay the leading conjuncts, in order, so that they become
+/// `on[..V]`, the key positions a null-aware hash join reads as the `NOT IN`
+/// value keys (see `HashJoinExec::null_aware`).
+fn in_join_filter(in_values: &[InValue], correlation: Option<Expr>) -> Result<Expr> {
+    conjunction(
+        in_values
+            .iter()
+            .map(|in_value| {
+                Expr::eq(in_value.value.clone(), in_value.subquery_column.clone())
+            })
+            .chain(correlation),
+    )
+    .ok_or_else(|| internal_datafusion_err!("an `IN` predicate has at least one value"))
+}
+
+/// The `i`-th output expression of `subquery`, as the query writes it.
+fn subquery_output_expr(subquery: &LogicalPlan, i: usize) -> Result<Expr> {
+    match subquery {
+        _ if i == 0 => subquery
+            .head_output_expr()?
+            .ok_or_else(|| internal_datafusion_err!("subquery has no output expression")),
+        LogicalPlan::Projection(projection) => Ok(projection.expr[i].clone()),
+        _ => Ok(Expr::Column(Column::from(
+            subquery.schema().qualified_field(i),
+        ))),
+    }
+}
+
+/// Sets [`Join::null_aware_value_keys`](datafusion_expr::Join::null_aware_value_keys)
+/// on a null-aware join built by [`build_join`]. Only a null-aware join reads
+/// the count, so any other join keeps it unset, as [`Join::try_new`] leaves
+/// it, and equal joins compare equal however they were built.
+///
+/// [`Join::try_new`]: datafusion_expr::Join::try_new
+fn with_null_aware_value_keys(
+    plan: LogicalPlan,
+    null_aware_value_keys: usize,
+) -> Result<LogicalPlan> {
+    let LogicalPlan::Join(join) = plan else {
+        return internal_err!("expected a join, got {}", plan.display());
+    };
+    if !join.null_aware {
+        return Ok(LogicalPlan::Join(join));
+    }
+    Ok(LogicalPlan::Join(
+        join.with_null_aware_value_keys(null_aware_value_keys),
+    ))
 }
 
 /// Whether every join filter is `<subquery column> = <outer expression>`. Only
@@ -442,14 +785,23 @@ fn join_filters_are_correlation_keys(
     })
 }
 
+/// The outcome of [`build_join`].
+struct BuiltJoin {
+    /// The outer plan with the subquery joined into it.
+    plan: LogicalPlan,
+    /// See [`MarkJoin::three_valued_exact`]. This is always false unless the
+    /// join is a [`JoinType::LeftMark`] join built for an `IN` predicate.
+    mark_is_three_valued_exact: bool,
+}
+
 fn build_join(
     left: &LogicalPlan,
     subquery: &LogicalPlan,
     in_predicate_opt: Option<&Expr>,
     join_type: JoinType,
-    alias: String,
+    alias: &str,
     needs_null_aware_mark: bool,
-) -> Result<Option<LogicalPlan>> {
+) -> Result<Option<BuiltJoin>> {
     let exists_sub_query = in_predicate_opt.is_none();
     let rewrite =
         |handle_count_bug: bool| -> Result<(LogicalPlan, PullUpCorrelatedExpr)> {
@@ -499,9 +851,6 @@ fn build_join(
     // The subquery stays correlated unless an outer row with no match gets the
     // right answer anyway.
     if !exists_sub_query && pull_up.pulled_up_scalar_agg {
-        // This branch has no null-aware mark join: a mark join reads every NULL
-        // comparison as false, which is right only where NULL and false keep the
-        // same rows.
         let null_reads_as_false = match join_type {
             JoinType::LeftSemi => true,
             JoinType::LeftMark => !needs_null_aware_mark,
@@ -531,17 +880,11 @@ fn build_join(
     let sub_query_alias = LogicalPlanBuilder::from(new_plan)
         .alias(alias.to_string())?
         .build()?;
-    let mut all_correlated_cols = BTreeSet::new();
-    pull_up
-        .correlated_subquery_cols_map
-        .values()
-        .for_each(|cols| all_correlated_cols.extend(cols.clone()));
-
-    // alias the join filter
-    let join_filter_opt = conjunction(pull_up.join_filters)
-        .map_or(Ok(None), |filter| {
-            replace_qualified_name(filter, &all_correlated_cols, &alias).map(Some)
-        })?;
+    let join_filter_opt = build_join_filter(
+        pull_up.join_filters,
+        pull_up.correlated_subquery_cols_map.values().flatten(),
+        alias,
+    )?;
 
     if let Some(expr_map) = count_bug_compensation
         && !expr_map.is_empty()
@@ -551,97 +894,83 @@ fn build_join(
             sub_query_alias,
             join_filter_opt,
             join_type,
-            &alias,
+            alias,
             &expr_map,
             pull_up.pull_up_having_expr.as_ref(),
         )
-        .map(Some);
+        .map(|plan| {
+            Some(BuiltJoin {
+                plan,
+                mark_is_three_valued_exact: false,
+            })
+        });
     }
 
-    // The outer value expression of an `IN`/`NOT IN` predicate whose join filter
-    // is nothing but that predicate, recorded together with the subquery column
-    // it is compared against and a name for the column it can be projected as.
-    // Correlated subqueries are excluded on purpose: their correlation predicate
-    // is a second join key, and null-aware hash joins accept only a single key.
-    let mut in_value_expr = None;
-
-    // A correlated `NOT IN` in anti join position is decorrelated as the
-    // `NOT EXISTS` it equals in a filter: an outer row is kept exactly when no
-    // subquery row that satisfies the correlation has `x IS NULL OR y IS NULL
-    // OR x = y`. A null-aware hash join cannot evaluate it on this branch. It
-    // takes one key, a correlation equality can take the key its NULL rules
-    // apply to, and it checks the subquery's NULLs over every row rather than
-    // over those the correlation keeps. Upstream evaluates it in the null-aware
-    // join executor instead (apache/datafusion#25339, #25560), which needs the
-    // null-aware mark joins of #21585.
-    //
-    // A subquery filter equal to the `IN` comparison was dropped by the pull-up.
-    // It kept only subquery values equal to `x`, none of them NULL, so the
-    // comparison alone decides and the NULL terms must not be added: `x = y`
-    // and the correlation, still not null-aware. This holds whether or not a
-    // correlation is left, which the null-aware plan got wrong when none was.
-    //
-    // The form is not used for a scalar aggregate the pull-up grouped by the
-    // correlation (an outer row without a group sees no subquery row instead of
-    // the aggregate over none), nor for a volatile `x`, which the filter would
-    // evaluate more than once. Those keep the plan below.
-    let dropped_in_predicate = pull_up.removed_duplicated_in_predicate;
-    let not_exists_form = join_type == JoinType::LeftAnti
-        && (join_filter_opt.is_some() || dropped_in_predicate)
-        && !pull_up.pulled_up_scalar_agg
-        && matches!(
-            in_predicate_opt,
-            Some(Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::Eq,
-                ..
-            })) if !left.is_volatile()
-        );
-
-    let mut join_filter = match (join_filter_opt, in_predicate_opt.cloned()) {
-        (
-            Some(join_filter),
-            Some(Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::Eq,
-                right,
-            })),
-        ) => {
-            let right_col =
-                Expr::Column(create_col_from_scalar_expr(right.deref(), alias)?);
-            let value = left.deref().clone();
-            let in_predicate = if not_exists_form && !dropped_in_predicate {
-                value
-                    .clone()
-                    .is_null()
-                    .or(right_col.clone().is_null())
-                    .or(Expr::eq(value, right_col))
-            } else {
-                Expr::eq(value, right_col)
+    // The two sides of the `IN` predicate: the value from the outer plan and
+    // the subquery output it is compared with, renamed to the alias. A
+    // multi-column `(a, b) IN (SELECT x, y ...)` has one pair per tuple
+    // element; its `in_predicate` compares the whole tuple with the first
+    // subquery output, so each element is paired with its own output here.
+    // `EXISTS` has none.
+    let in_values = match in_predicate_opt {
+        Some(Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        })) => {
+            let values = match in_subquery_tuple_values(left, subquery)? {
+                Some(values) => values.into_owned(),
+                None => vec![left.deref().clone()],
             };
-            in_predicate.and(join_filter)
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    let output_expr = if i == 0 {
+                        right.deref().clone()
+                    } else {
+                        subquery_output_expr(subquery, i)?
+                    };
+                    let right_col =
+                        create_col_from_scalar_expr(&output_expr, alias.to_string())?;
+                    Ok(InValue {
+                        value: value.clone(),
+                        subquery_column: Expr::Column(right_col),
+                        value_as_written: value,
+                        output_expr,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         }
-        (Some(join_filter), _) => join_filter,
-        (
-            _,
-            Some(Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::Eq,
-                right,
-            })),
-        ) => {
-            let value_name = format!("{alias}_value");
-            let right_col = create_col_from_scalar_expr(right.deref(), alias)?;
-            let value = left.deref().clone();
-            if !not_exists_form {
-                in_value_expr = Some((value.clone(), right_col.clone(), value_name));
-            }
-
-            Expr::eq(value, Expr::Column(right_col))
-        }
-        (None, None) => lit(true),
-        _ => return Ok(None),
+        Some(_) => return Ok(None),
+        None => vec![],
     };
+
+    // True if an `IN` value or the subquery column it is compared with can be
+    // NULL inside the scope of an outer row.
+    let mut value_may_be_null = false;
+    for in_value in &in_values {
+        value_may_be_null |= in_value.may_be_null_in_scope(
+            left.schema(),
+            sub_query_alias.schema(),
+            &pull_up.correlated_filters,
+        )?;
+    }
+
+    // Whether this join needs null-aware (`NOT IN` three-valued) semantics.
+    // Decided once: the constant projection below, the mark branch and the anti
+    // branch all depend on the same answer. `NOT EXISTS` is two-valued and has
+    // no `IN` value, so it never qualifies.
+    //
+    // The left projection below only adds a column for a constant value and
+    // the right projection only drops unreferenced columns, so neither changes
+    // the nullability this looks at.
+    let null_aware = value_may_be_null
+        && match join_type {
+            JoinType::LeftAnti => true,
+            JoinType::LeftMark => needs_null_aware_mark,
+            _ => false,
+        };
 
     // `<constant> IN/NOT IN (<subquery>)`: the outer value expression holds no
     // column reference, so `<constant> = __correlated_sq.col` is not a valid
@@ -650,37 +979,93 @@ fn build_join(
     // right-only, so `push_down_filter` moves it into the subquery and drops the
     // very NULLs that make `NOT IN` UNKNOWN, and a join without equi-join keys
     // is planned as a nested loop join, which has no null-aware implementation.
+    // A correlated subquery hits a third problem: its correlation predicate is a
+    // valid equi-join key, so it takes `on[0]`, the position the null-aware hash
+    // join reads as the `NOT IN` value key.
     // Projecting the constant as a column of the outer side turns the predicate
-    // into a real equi-join key so the null-aware hash join handles it.
+    // into a real equi-join key, which fixes all three. It only pays for itself
+    // on a join that ends up null-aware.
+    //
+    // Every constant element of a tuple is projected the same way, so that all
+    // value keys lead the equi-join keys in order.
     let mut projected_left = None;
-    if let Some((value, right_col, mut value_name)) = in_value_expr
-        && value.column_refs().is_empty()
-        && matches!(join_type, JoinType::LeftAnti | JoinType::LeftMark)
-        && join_keys_may_be_null(&join_filter, left.schema(), sub_query_alias.schema())?
+    let mut in_values = in_values;
+    if null_aware
+        && in_values
+            .iter()
+            .any(|in_value| in_value.value.column_refs().is_empty())
     {
-        // The projected column is unqualified, so a left field that already has
-        // this name — however unlikely — would make the reference ambiguous.
         let left_schema = left.schema();
-        while left_schema.fields().iter().any(|f| f.name() == &value_name) {
-            value_name.push('_');
-        }
-        let value_col = Column::new_unqualified(value_name);
-        let projections = left_schema
+        let mut projections = left_schema
             .columns()
             .into_iter()
             .map(Expr::from)
-            .chain(std::iter::once(value.alias(value_col.name())))
             .collect::<Vec<_>>();
+        let is_tuple = in_values.len() > 1;
+        for (i, in_value) in in_values.iter_mut().enumerate() {
+            if !in_value.value.column_refs().is_empty() {
+                continue;
+            }
+            // The projected column is unqualified, so a left field that already
+            // has this name — however unlikely — would make the reference
+            // ambiguous.
+            let mut value_name = if is_tuple {
+                format!("{alias}_value_{i}")
+            } else {
+                format!("{alias}_value")
+            };
+            while left_schema.fields().iter().any(|f| f.name() == &value_name) {
+                value_name.push('_');
+            }
+            let value_col = Column::new_unqualified(value_name);
+            let constant =
+                std::mem::replace(&mut in_value.value, Expr::Column(value_col.clone()));
+            projections.push(constant.alias(value_col.name()));
+        }
         projected_left = Some(
             LogicalPlanBuilder::from(left.clone())
                 .project(projections)?
                 .build()?,
         );
-        // `in_value_expr` is only set when the `IN` equality is the whole join
-        // filter, so it can simply be rebuilt against the projected column.
-        join_filter = Expr::eq(Expr::Column(value_col), Expr::Column(right_col));
     }
     let left = projected_left.as_ref().unwrap_or(left);
+
+    let join_filter = match (in_values.is_empty(), join_filter_opt) {
+        (false, correlation_opt) => in_join_filter(&in_values, correlation_opt)?,
+        (true, Some(correlation)) => correlation,
+        (true, None) => lit(true),
+    };
+
+    // Only a null-aware join reads the key order.
+    let value_is_first_key = null_aware
+        && values_are_first_keys(
+            &in_values,
+            &join_filter,
+            left.schema(),
+            sub_query_alias.schema(),
+        )?;
+
+    // A multi-column `IN` has no fallback that materializes the UNKNOWN rows
+    // (see below), so a tuple element that does not become its key, for
+    // example because its type is not hashable, is rejected instead of being
+    // read in the wrong key position.
+    if null_aware && !value_is_first_key && in_values.len() > 1 {
+        return not_impl_err!(
+            "Multi-column NOT IN subquery is not supported when a tuple element is not a hashable equi-join key: {join_filter}"
+        );
+    }
+    // The first `V` keys of a null-aware join are its `NOT IN` value keys.
+    let null_aware_value_keys = in_values.len().max(1);
+
+    // A `NOT IN` in a filter builds a `LeftAnti` join. The null-aware hash
+    // join reads its first key as the `NOT IN` value and the other keys as the
+    // scope of the outer row (see `HashJoinExec::null_aware`). If the `IN`
+    // equality did not become that first key, give up here. The caller then
+    // materializes the UNKNOWN rows with more joins, see
+    // `in_subquery_value_mark_join`.
+    if join_type == JoinType::LeftAnti && null_aware && !value_is_first_key {
+        return Ok(None);
+    }
 
     if matches!(join_type, JoinType::LeftMark | JoinType::RightMark) {
         let right_schema = sub_query_alias.schema();
@@ -694,16 +1079,17 @@ fn build_join(
 
         // Keep only columns that actually belong to the RIGHT child, and sort by their
         // position in the right schema for deterministic order.
-        let mut right_cols_idx_and_col: Vec<(usize, Column)> = needed
+        let mut right_col_indices: Vec<usize> = needed
             .into_iter()
-            .filter_map(|c| right_schema.index_of_column(&c).ok().map(|idx| (idx, c)))
+            .filter_map(|column| right_schema.index_of_column(&column).ok())
             .collect();
 
-        right_cols_idx_and_col.sort_by_key(|(idx, _)| *idx);
+        right_col_indices.sort_unstable();
+        right_col_indices.dedup();
 
-        let right_proj_exprs: Vec<Expr> = right_cols_idx_and_col
+        let right_proj_exprs: Vec<Expr> = right_col_indices
             .into_iter()
-            .map(|(_, c)| Expr::Column(c))
+            .map(|index| Expr::Column(Column::from(right_schema.qualified_field(index))))
             .collect();
 
         let right_projected = if !right_proj_exprs.is_empty() {
@@ -715,45 +1101,54 @@ fn build_join(
             sub_query_alias.clone()
         };
 
-        // Mark joins don't use null-aware semantics (they use three-valued logic with mark column)
-        let new_plan = LogicalPlanBuilder::from(left.clone())
-            .join_on(right_projected, join_type, Some(join_filter))?
-            .build()?;
+        // For scalar NOT IN mark joins, propagate null-aware semantics into the
+        // nullable mark column. A non-equality correlation stays behind as a
+        // join filter, which the hash join also applies when it decides
+        // whether a NULL makes the mark UNKNOWN.
+        let mark_is_three_valued_exact = !in_values.is_empty()
+            && (!value_may_be_null || (null_aware && value_is_first_key));
+
+        let new_plan = with_null_aware_value_keys(
+            LogicalPlanBuilder::from(left.clone())
+                .join_detailed_with_options(
+                    right_projected,
+                    join_type,
+                    (Vec::<Column>::new(), Vec::<Column>::new()),
+                    Some(join_filter),
+                    NullEquality::NullEqualsNothing,
+                    null_aware,
+                )?
+                .build()?,
+            null_aware_value_keys,
+        )?;
 
         debug!(
             "predicate subquery optimized:\n{}",
             new_plan.display_indent()
         );
 
-        return Ok(Some(new_plan));
+        return Ok(Some(BuiltJoin {
+            plan: new_plan,
+            mark_is_three_valued_exact,
+        }));
     }
-
-    // Determine if this should be a null-aware anti join
-    // Null-aware semantics are only needed for NOT IN subqueries, not NOT EXISTS:
-    // - NOT IN: Uses three-valued logic, requires null-aware handling
-    // - NOT EXISTS: Uses two-valued logic, regular anti join is correct
-    // We can distinguish them: NOT IN has in_predicate_opt, NOT EXISTS does not
-    //
-    // Additionally, if the join keys are non-nullable on both sides, we don't need
-    // null-aware semantics because NULLs cannot exist in the data.
-    let null_aware = join_type == JoinType::LeftAnti
-        && in_predicate_opt.is_some()
-        && !not_exists_form
-        && join_keys_may_be_null(&join_filter, left.schema(), sub_query_alias.schema())?;
 
     // join our sub query into the main plan
     let new_plan = if null_aware {
         // Use join_detailed_with_options to set null_aware flag
-        LogicalPlanBuilder::from(left.clone())
-            .join_detailed_with_options(
-                sub_query_alias,
-                join_type,
-                (Vec::<Column>::new(), Vec::<Column>::new()), // No equijoin keys, filter-based join
-                Some(join_filter),
-                NullEquality::NullEqualsNothing,
-                true, // null_aware
-            )?
-            .build()?
+        with_null_aware_value_keys(
+            LogicalPlanBuilder::from(left.clone())
+                .join_detailed_with_options(
+                    sub_query_alias,
+                    join_type,
+                    (Vec::<Column>::new(), Vec::<Column>::new()), // No equijoin keys, filter-based join
+                    Some(join_filter),
+                    NullEquality::NullEqualsNothing,
+                    true, // null_aware
+                )?
+                .build()?,
+            null_aware_value_keys,
+        )?
     } else {
         LogicalPlanBuilder::from(left.clone())
             .join_on(sub_query_alias, join_type, Some(join_filter))?
@@ -763,7 +1158,10 @@ fn build_join(
         "predicate subquery optimized:\n{}",
         new_plan.display_indent()
     );
-    Ok(Some(new_plan))
+    Ok(Some(BuiltJoin {
+        plan: new_plan,
+        mark_is_three_valued_exact: false,
+    }))
 }
 
 /// Builds the join for a correlated `EXISTS` subquery whose groupless
@@ -924,7 +1322,10 @@ mod tests {
     use crate::assert_optimized_plan_eq_display_indent_snapshot;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_expr::builder::table_source;
-    use datafusion_expr::{and, binary_expr, col, out_ref_col, table_scan};
+    use datafusion_expr::{
+        TableScanBuilder, and, binary_expr, col, cube, grouping_set, out_ref_col, rollup,
+        table_scan,
+    };
     use datafusion_functions_aggregate::count::count_udaf;
 
     macro_rules! assert_optimized_plan_equal {
@@ -948,6 +1349,184 @@ mod tests {
                 .project(vec![col("c")])?
                 .build()?,
         ))
+    }
+
+    fn nullable_scalar_mark_scan(name: &str) -> Result<LogicalPlan> {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("grp", DataType::Int32, true),
+        ]);
+        table_scan(Some(name), &schema, None)?.build()
+    }
+
+    /// `CASE WHEN test.c = 1 THEN NULL ELSE test.c END`: an expression that can
+    /// be NULL although `test.c` is not nullable. `NULLIF(c, 1)` and
+    /// `TRY_CAST(c AS INT)` have the same shape, but the optimizer crate cannot
+    /// depend on the function crates.
+    fn nullable_key_expr() -> Result<Expr> {
+        when(col("test.c").eq(lit(1u32)), lit(ScalarValue::UInt32(None)))
+            .otherwise(col("test.c"))
+    }
+
+    fn has_null_aware_left_mark_join(plan: &LogicalPlan) -> bool {
+        if let LogicalPlan::Join(join) = plan
+            && join.join_type == JoinType::LeftMark
+        {
+            return join.null_aware;
+        }
+
+        plan.inputs().into_iter().any(has_null_aware_left_mark_join)
+    }
+
+    fn has_non_null_aware_left_mark_join(plan: &LogicalPlan) -> bool {
+        if let LogicalPlan::Join(join) = plan
+            && join.join_type == JoinType::LeftMark
+        {
+            return !join.null_aware;
+        }
+
+        plan.inputs()
+            .into_iter()
+            .any(has_non_null_aware_left_mark_join)
+    }
+
+    fn optimize_with_decorrelate(plan: LogicalPlan) -> Result<LogicalPlan> {
+        let optimizer = crate::Optimizer::with_rules(vec![Arc::new(
+            DecorrelatePredicateSubquery::new(),
+        )]);
+        optimizer.optimize(plan, &crate::OptimizerContext::new(), |_, _| {})
+    }
+
+    /// A grouping set subquery for the tests below: `SELECT c FROM <name> WHERE
+    /// c = test.c GROUP BY <group_expr>`.
+    fn correlated_grouping_set_subquery(
+        name: &str,
+        group_expr: Expr,
+    ) -> Result<Arc<LogicalPlan>> {
+        Ok(Arc::new(
+            LogicalPlanBuilder::from(test_table_scan_with_name(name)?)
+                .filter(
+                    col(format!("{name}.c")).eq(out_ref_col(DataType::UInt32, "test.c")),
+                )?
+                .aggregate(vec![group_expr], Vec::<Expr>::new())?
+                .project(vec![col(format!("{name}.c"))])?
+                .build()?,
+        ))
+    }
+
+    /// `ROLLUP(c)` is `GROUPING SETS ((c), ())`. Adding the correlated column to
+    /// every set drops the empty one, so the subquery is left correlated.
+    /// <https://github.com/apache/datafusion/issues/25519>
+    #[test]
+    fn exists_subquery_with_rollup_is_not_decorrelated() -> Result<()> {
+        let subquery = correlated_grouping_set_subquery("sq", rollup(vec![col("sq.c")]))?;
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(exists(subquery))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          Filter: EXISTS (<subquery>) [a:UInt32, b:UInt32, c:UInt32]
+            Subquery: [c:UInt32;N]
+              Projection: sq.c [c:UInt32;N]
+                Aggregate: groupBy=[[ROLLUP (sq.c)]], aggr=[[]] [c:UInt32;N, __grouping_id:UInt8]
+                  Filter: sq.c = outer_ref(test.c) [a:UInt32, b:UInt32, c:UInt32]
+                    TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// `CUBE(c)` holds the empty set for the same reason. The correlation is on
+    /// `a` rather than on the `IN` key, so it stays a filter of its own instead
+    /// of being folded into the `IN` predicate.
+    /// <https://github.com/apache/datafusion/issues/25519>
+    #[test]
+    fn in_subquery_with_cube_is_not_decorrelated() -> Result<()> {
+        let subquery = Arc::new(
+            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+                .filter(col("sq.a").eq(out_ref_col(DataType::UInt32, "test.a")))?
+                .aggregate(vec![cube(vec![col("sq.c")])], Vec::<Expr>::new())?
+                .project(vec![col("sq.c")])?
+                .build()?,
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(in_subquery(col("test.c"), subquery))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          Filter: test.c IN (<subquery>) [a:UInt32, b:UInt32, c:UInt32]
+            Subquery: [c:UInt32;N]
+              Projection: sq.c [c:UInt32;N]
+                Aggregate: groupBy=[[CUBE (sq.c)]], aggr=[[]] [c:UInt32;N, __grouping_id:UInt8]
+                  Filter: sq.a = outer_ref(test.a) [a:UInt32, b:UInt32, c:UInt32]
+                    TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// A set that groups by another column does not carry the correlated one.
+    /// <https://github.com/apache/datafusion/issues/25519>
+    #[test]
+    fn exists_subquery_with_partial_grouping_set_is_not_decorrelated() -> Result<()> {
+        let subquery = correlated_grouping_set_subquery(
+            "sq",
+            grouping_set(vec![vec![col("sq.c")], vec![col("sq.b")]]),
+        )?;
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(exists(subquery))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          Filter: EXISTS (<subquery>) [a:UInt32, b:UInt32, c:UInt32]
+            Subquery: [c:UInt32;N]
+              Projection: sq.c [c:UInt32;N]
+                Aggregate: groupBy=[[GROUPING SETS ((sq.c), (sq.b))]], aggr=[[]] [c:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+                  Filter: sq.c = outer_ref(test.c) [a:UInt32, b:UInt32, c:UInt32]
+                    TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// Every set already groups by the correlated column, so the pull up adds
+    /// nothing and the subquery decorrelates as it did before.
+    /// <https://github.com/apache/datafusion/issues/25519>
+    #[test]
+    fn exists_subquery_with_covering_grouping_set_is_decorrelated() -> Result<()> {
+        let subquery = correlated_grouping_set_subquery(
+            "sq",
+            grouping_set(vec![vec![col("sq.c")], vec![col("sq.c"), col("sq.b")]]),
+        )?;
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(exists(subquery))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          LeftSemi Join:  Filter: __correlated_sq_1.c = test.c [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            SubqueryAlias: __correlated_sq_1 [c:UInt32;N]
+              Projection: sq.c [c:UInt32;N]
+                Aggregate: groupBy=[[GROUPING SETS ((sq.c), (sq.c, sq.b))]], aggr=[[]] [c:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+                  TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
     }
 
     /// Test for several IN subquery expressions
@@ -1513,6 +2092,170 @@ mod tests {
         )
     }
 
+    #[test]
+    fn in_subquery_in_projection() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![
+                in_subquery(col("c"), test_subquery_with_name("sq")?).alias("is_present"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: __correlated_sq_1.mark AS is_present [is_present:Boolean;N]
+          LeftMark Join:  Filter: test.c = __correlated_sq_1.c [a:UInt32, b:UInt32, c:UInt32, mark:Boolean;N]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            Projection: __correlated_sq_1.c [c:UInt32]
+              SubqueryAlias: __correlated_sq_1 [c:UInt32]
+                Projection: sq.c [c:UInt32]
+                  TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// A residual non-equality correlation stays on the one mark join. The
+    /// null-aware hash join applies it when it decides whether a NULL makes
+    /// the mark UNKNOWN, so the mark is still exact.
+    #[test]
+    fn in_subquery_in_projection_with_residual_filter() -> Result<()> {
+        let subquery = Arc::new(
+            LogicalPlanBuilder::from(nullable_scalar_mark_scan("inner_t")?)
+                .filter(
+                    out_ref_col(DataType::Int32, "outer_t.grp").gt(col("inner_t.grp")),
+                )?
+                .project(vec![col("inner_t.id")])?
+                .build()?,
+        );
+
+        let plan = LogicalPlanBuilder::from(nullable_scalar_mark_scan("outer_t")?)
+            .project(vec![
+                in_subquery(col("outer_t.id"), subquery).alias("is_present"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: __correlated_sq_1.mark AS is_present [is_present:Boolean;N]
+          LeftMark Join:  Filter: outer_t.id = __correlated_sq_1.id AND outer_t.grp > __correlated_sq_1.grp null_aware [id:Int32;N, grp:Int32;N, mark:Boolean;N]
+            TableScan: outer_t [id:Int32;N, grp:Int32;N]
+            Projection: __correlated_sq_1.id, __correlated_sq_1.grp [id:Int32;N, grp:Int32;N]
+              SubqueryAlias: __correlated_sq_1 [id:Int32;N, grp:Int32;N]
+                Projection: inner_t.id, inner_t.grp [id:Int32;N, grp:Int32;N]
+                  TableScan: inner_t [id:Int32;N, grp:Int32;N]
+        "
+        )
+    }
+
+    /// `NOT IN` reads the same mark column, negated. The keys are nullable here,
+    /// so the join is null-aware and the mark is NULL for the UNKNOWN rows.
+    #[test]
+    fn not_in_subquery_in_projection() -> Result<()> {
+        let subquery = Arc::new(
+            LogicalPlanBuilder::from(nullable_scalar_mark_scan("inner_t")?)
+                .project(vec![col("inner_t.id")])?
+                .build()?,
+        );
+
+        let plan = LogicalPlanBuilder::from(nullable_scalar_mark_scan("outer_t")?)
+            .project(vec![
+                not_in_subquery(col("outer_t.id"), subquery).alias("is_absent"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: NOT __correlated_sq_1.mark AS is_absent [is_absent:Boolean;N]
+          LeftMark Join:  Filter: outer_t.id = __correlated_sq_1.id null_aware [id:Int32;N, grp:Int32;N, mark:Boolean;N]
+            TableScan: outer_t [id:Int32;N, grp:Int32;N]
+            Projection: __correlated_sq_1.id [id:Int32;N]
+              SubqueryAlias: __correlated_sq_1 [id:Int32;N]
+                Projection: inner_t.id [id:Int32;N]
+                  TableScan: inner_t [id:Int32;N, grp:Int32;N]
+        "
+        )
+    }
+
+    /// A key expression can be NULL although none of its columns is nullable.
+    /// The mark join must then be null-aware, so the mark is NULL for the rows
+    /// that give UNKNOWN.
+    #[test]
+    fn in_subquery_in_projection_with_nullable_key_expr() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![
+                in_subquery(nullable_key_expr()?, test_subquery_with_name("sq")?)
+                    .alias("is_present"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: __correlated_sq_1.mark AS is_present [is_present:Boolean;N]
+          LeftMark Join:  Filter: CASE WHEN test.c = UInt32(1) THEN UInt32(NULL) ELSE test.c END = __correlated_sq_1.c null_aware [a:UInt32, b:UInt32, c:UInt32, mark:Boolean;N]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            Projection: __correlated_sq_1.c [c:UInt32]
+              SubqueryAlias: __correlated_sq_1 [c:UInt32]
+                Projection: sq.c [c:UInt32]
+                  TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// The `NOT IN` filter path builds a `LeftAnti` join. It reads the key
+    /// nullability the same way, so a nullable key expression over columns that
+    /// are not nullable also makes that join null-aware.
+    #[test]
+    fn not_in_subquery_filter_with_nullable_key_expr() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(not_in_subquery(
+                nullable_key_expr()?,
+                test_subquery_with_name("sq")?,
+            ))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          LeftAnti Join:  Filter: CASE WHEN test.c = UInt32(1) THEN UInt32(NULL) ELSE test.c END = __correlated_sq_1.c null_aware [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            SubqueryAlias: __correlated_sq_1 [c:UInt32]
+              Projection: sq.c [c:UInt32]
+                TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    #[test]
+    fn unsupported_correlated_in_projection_is_left_unchanged() -> Result<()> {
+        let subquery = Arc::new(
+            LogicalPlanBuilder::from(scan_tpch_table("orders"))
+                .filter(
+                    out_ref_col(DataType::Int64, "customer.c_custkey")
+                        .eq(col("orders.o_custkey")),
+                )?
+                .limit(0, Some(1))?
+                .project(vec![col("orders.o_custkey")])?
+                .build()?,
+        );
+        let plan = LogicalPlanBuilder::from(scan_tpch_table("customer"))
+            .project(vec![
+                in_subquery(col("customer.c_custkey"), subquery).alias("is_present"),
+            ])?
+            .build()?;
+
+        let result = DecorrelatePredicateSubquery::new()
+            .rewrite(plan.clone(), &crate::OptimizerContext::new())?;
+
+        assert!(!result.transformed);
+        assert_eq!(result.data, plan);
+        Ok(())
+    }
+
     /// Test for single NOT IN subquery filter
     #[test]
     fn not_in_subquery_simple() -> Result<()> {
@@ -1580,14 +2323,6 @@ mod tests {
         )
     }
 
-    fn nullable_scalar_mark_scan(name: &str) -> Result<LogicalPlan> {
-        let schema = Schema::new(vec![
-            Field::new("id", DataType::Int32, true),
-            Field::new("grp", DataType::Int32, true),
-        ]);
-        table_scan(Some(name), &schema, None)?.build()
-    }
-
     /// A constant value expression has no column, so `Int32(3) = inner_t.id`
     /// cannot be an equi-join key on its own. The rule projects the constant as
     /// a column of the outer side; `ExtractEquijoinPredicate` (not run here)
@@ -1621,12 +2356,62 @@ mod tests {
         )
     }
 
-    /// The same rewrite must not fire for a correlated subquery: the
-    /// correlation predicate is a second equi-join key, and null-aware hash
-    /// joins accept only one. The correlated `NOT IN` becomes the `NOT EXISTS`
-    /// it equals in a filter, a plain anti join that is not null-aware.
+    /// A NULL constant has no column, but it is still nullable. The join must
+    /// be null-aware although the subquery column `sq.c` is not nullable
+    /// (<https://github.com/apache/datafusion/issues/25473>).
     #[test]
-    fn constant_not_in_correlated_subquery_is_not_rewritten() -> Result<()> {
+    fn null_constant_not_in_non_nullable_subquery_is_null_aware() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(not_in_subquery(
+                lit(ScalarValue::UInt32(None)),
+                test_subquery_with_name("sq")?,
+            ))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          Projection: test.a, test.b, test.c [a:UInt32, b:UInt32, c:UInt32]
+            LeftAnti Join:  Filter: __correlated_sq_1_value = __correlated_sq_1.c null_aware [a:UInt32, b:UInt32, c:UInt32, __correlated_sq_1_value:UInt32;N]
+              Projection: test.a, test.b, test.c, UInt32(NULL) AS __correlated_sq_1_value [a:UInt32, b:UInt32, c:UInt32, __correlated_sq_1_value:UInt32;N]
+                TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+              SubqueryAlias: __correlated_sq_1 [c:UInt32]
+                Projection: sq.c [c:UInt32]
+                  TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// `test.c + 1` over a non-nullable `test.c` cannot be NULL, and neither can
+    /// `sq.c`, so the anti join stays plain
+    /// (<https://github.com/apache/datafusion/issues/25474>).
+    #[test]
+    fn non_nullable_key_expr_not_in_is_not_null_aware() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(not_in_subquery(
+                col("test.c") + lit(1u32),
+                test_subquery_with_name("sq")?,
+            ))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          LeftAnti Join:  Filter: test.c + UInt32(1) = __correlated_sq_1.c [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            SubqueryAlias: __correlated_sq_1 [c:UInt32]
+              Projection: sq.c [c:UInt32]
+                TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    #[test]
+    fn correlated_not_in_mark_join_is_null_aware_for_hashable_filter() -> Result<()> {
         let outer_scan = nullable_scalar_mark_scan("outer_t")?;
         let inner_scan = nullable_scalar_mark_scan("inner_t")?;
 
@@ -1640,16 +2425,92 @@ mod tests {
         );
 
         let plan = LogicalPlanBuilder::from(outer_scan)
-            .filter(not_in_subquery(lit(3i32), subquery))?
+            .filter(not_in_subquery(col("outer_t.id"), subquery).is_null())?
+            .build()?;
+
+        let optimized = optimize_with_decorrelate(plan)?;
+        assert!(
+            has_null_aware_left_mark_join(&optimized),
+            "{}",
+            optimized.display_indent_schema()
+        );
+
+        Ok(())
+    }
+
+    /// A correlation that repeats the `IN` predicate keeps every NULL out of
+    /// the subquery result, so the mark join must not be null-aware.
+    #[test]
+    fn mark_join_for_in_predicate_correlation_is_not_null_aware() -> Result<()> {
+        let outer_scan = nullable_scalar_mark_scan("outer_t")?;
+        let inner_scan = nullable_scalar_mark_scan("inner_t")?;
+
+        let subquery = Arc::new(
+            LogicalPlanBuilder::from(inner_scan)
+                .filter(out_ref_col(DataType::Int32, "outer_t.id").eq(col("inner_t.id")))?
+                .project(vec![col("inner_t.id")])?
+                .build()?,
+        );
+
+        let plan = LogicalPlanBuilder::from(outer_scan)
+            .filter(in_subquery(col("outer_t.id"), subquery).is_null())?
+            .build()?;
+
+        let optimized = optimize_with_decorrelate(plan)?;
+        assert!(
+            has_non_null_aware_left_mark_join(&optimized),
+            "{}",
+            optimized.display_indent_schema()
+        );
+
+        Ok(())
+    }
+
+    /// A grouping set above the correlation puts a NULL back into the key: the
+    /// grand-total row of `ROLLUP` is a NULL for every outer row. The
+    /// correlation then no longer bounds the subquery result, and the mark
+    /// join stays null-aware.
+    #[test]
+    fn mark_join_for_in_predicate_correlation_below_rollup_is_null_aware() -> Result<()> {
+        let subquery = correlated_grouping_set_subquery("sq", rollup(vec![col("sq.c")]))?;
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![in_subquery(col("test.c"), subquery).alias("m")])?
+            .build()?;
+
+        let optimized = optimize_with_decorrelate(plan)?;
+        assert!(
+            has_null_aware_left_mark_join(&optimized),
+            "{}",
+            optimized.display_indent_schema()
+        );
+
+        Ok(())
+    }
+
+    /// The same for the `LeftAnti` join that a `NOT IN` filter builds.
+    #[test]
+    fn anti_join_for_in_predicate_correlation_is_not_null_aware() -> Result<()> {
+        let outer_scan = nullable_scalar_mark_scan("outer_t")?;
+        let inner_scan = nullable_scalar_mark_scan("inner_t")?;
+
+        let subquery = Arc::new(
+            LogicalPlanBuilder::from(inner_scan)
+                .filter(out_ref_col(DataType::Int32, "outer_t.id").eq(col("inner_t.id")))?
+                .project(vec![col("inner_t.id")])?
+                .build()?,
+        );
+
+        let plan = LogicalPlanBuilder::from(outer_scan)
+            .filter(not_in_subquery(col("outer_t.id"), subquery))?
             .build()?;
 
         assert_optimized_plan_equal!(
             plan,
             @r"
-        LeftAnti Join:  Filter: (Int32(3) IS NULL OR __correlated_sq_1.id IS NULL OR Int32(3) = __correlated_sq_1.id) AND outer_t.grp = __correlated_sq_1.grp [id:Int32;N, grp:Int32;N]
+        LeftAnti Join:  Filter: outer_t.id = __correlated_sq_1.id [id:Int32;N, grp:Int32;N]
           TableScan: outer_t [id:Int32;N, grp:Int32;N]
-          SubqueryAlias: __correlated_sq_1 [id:Int32;N, grp:Int32;N]
-            Projection: inner_t.id, inner_t.grp [id:Int32;N, grp:Int32;N]
+          SubqueryAlias: __correlated_sq_1 [id:Int32;N]
+            Projection: inner_t.id [id:Int32;N]
               TableScan: inner_t [id:Int32;N, grp:Int32;N]
         "
         )
@@ -1818,6 +2679,34 @@ mod tests {
               Projection: test.c [c:UInt32]
                 Filter: test.a > test.b [a:UInt32, b:UInt32, c:UInt32]
                   TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    #[test]
+    fn in_subquery_correlated_with_same_table() -> Result<()> {
+        let outer_scan = test_table_scan()?;
+        let subquery_scan = test_table_scan()?;
+        let subquery = LogicalPlanBuilder::from(subquery_scan)
+            .filter(out_ref_col(DataType::UInt32, "test.a").gt(col("test.a")))?
+            .project(vec![col("c")])?
+            .build()?;
+
+        let plan = LogicalPlanBuilder::from(outer_scan)
+            .filter(in_subquery(col("test.b"), Arc::new(subquery)))?
+            .project(vec![col("test.b")])?
+            .build()?;
+
+        // The outer `test.a` and the subquery's `test.a` stay apart in the join filter.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b [b:UInt32]
+          LeftSemi Join:  Filter: test.b = __correlated_sq_1.c AND test.a > __correlated_sq_1.a [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            SubqueryAlias: __correlated_sq_1 [c:UInt32, a:UInt32]
+              Projection: test.c, test.a [c:UInt32, a:UInt32]
+                TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }
@@ -2199,8 +3088,8 @@ mod tests {
             @r"
         Projection: customer.c_custkey [c_custkey:Int64]
           Projection: customer.c_custkey, customer.c_name [c_custkey:Int64, c_name:Utf8]
-            Filter: __correlated_sq_1.mark OR customer.c_custkey = Int32(1) [c_custkey:Int64, c_name:Utf8, mark:Boolean]
-              LeftMark Join:  Filter: Boolean(true) [c_custkey:Int64, c_name:Utf8, mark:Boolean]
+            Filter: __correlated_sq_1.mark OR customer.c_custkey = Int32(1) [c_custkey:Int64, c_name:Utf8, mark:Boolean;N]
+              LeftMark Join:  Filter: Boolean(true) [c_custkey:Int64, c_name:Utf8, mark:Boolean;N]
                 TableScan: customer [c_custkey:Int64, c_name:Utf8]
                 SubqueryAlias: __correlated_sq_1 [o_custkey:Int64]
                   Projection: orders.o_custkey [o_custkey:Int64]
@@ -2513,14 +3402,11 @@ mod tests {
             DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true))),
             true,
         )]));
-        let subquery = LogicalPlanBuilder::scan_with_filters(
-            "sq",
-            subquery_table_source,
-            None,
-            vec![],
-        )?
-        .unnest_column("arr")?
-        .build()?;
+        let subquery_table_scan =
+            TableScanBuilder::new("sq", subquery_table_source).build()?;
+        let subquery = LogicalPlanBuilder::table_scan(subquery_table_scan)?
+            .unnest_column("arr")?
+            .build()?;
         let table_scan = test_table_scan()?;
         let plan = LogicalPlanBuilder::from(table_scan)
             .filter(exists(Arc::new(subquery)))?
@@ -2548,15 +3434,12 @@ mod tests {
             DataType::List(Arc::new(Field::new_list_field(DataType::UInt32, true))),
             true,
         )]));
-        let subquery = LogicalPlanBuilder::scan_with_filters(
-            "sq",
-            subquery_table_source,
-            None,
-            vec![],
-        )?
-        .unnest_column("a")?
-        .filter(col("a").eq(out_ref_col(DataType::UInt32, "test.b")))?
-        .build()?;
+        let subquery_table_scan =
+            TableScanBuilder::new("sq", subquery_table_source).build()?;
+        let subquery = LogicalPlanBuilder::table_scan(subquery_table_scan)?
+            .unnest_column("a")?
+            .filter(col("a").eq(out_ref_col(DataType::UInt32, "test.b")))?
+            .build()?;
         let plan = LogicalPlanBuilder::from(table_scan)
             .filter(exists(Arc::new(subquery)))?
             .project(vec![col("test.b")])?
@@ -2605,6 +3488,78 @@ mod tests {
             SubqueryAlias: __correlated_sq_1 [Int32(1):Int32, A:UInt32]
               Projection: Int32(1), TEST_B.A [Int32(1):Int32, A:UInt32]
                 TableScan: TEST_B [A:UInt32, B:UInt32]
+        "
+        )
+    }
+
+    /// An Unnest replaces the column it unnests with the values of that
+    /// column. A correlated filter on that column below the Unnest compares
+    /// the whole list, so it cannot move above the Unnest.
+    #[test]
+    fn exists_subquery_filter_on_unnested_column() -> Result<()> {
+        let list_type =
+            DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("arr", list_type.clone(), true),
+        ]);
+        let subquery = Arc::new(
+            table_scan(Some("sq"), &schema, None)?
+                .filter(col("sq.arr").eq(out_ref_col(list_type, "outer_t.arr")))?
+                .unnest_column("arr")?
+                .project(vec![col("sq.id")])?
+                .build()?,
+        );
+        let plan = table_scan(Some("outer_t"), &schema, None)?
+            .filter(exists(subquery))?
+            .project(vec![col("outer_t.id")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: outer_t.id [id:Int32;N]
+          Filter: EXISTS (<subquery>) [id:Int32;N, arr:List(Int32);N]
+            Subquery: [id:Int32;N]
+              Projection: sq.id [id:Int32;N]
+                Unnest: lists[sq.arr|depth=1] structs[] [id:Int32;N, arr:Int32;N]
+                  Filter: sq.arr = outer_ref(outer_t.arr) [id:Int32;N, arr:List(Int32);N]
+                    TableScan: sq [id:Int32;N, arr:List(Int32);N]
+            TableScan: outer_t [id:Int32;N, arr:List(Int32);N]
+        "
+        )
+    }
+
+    #[test]
+    fn exists_subquery_filter_above_correlated_derived_table() -> Result<()> {
+        let sq_scan = test_table_scan_with_name("sq")?;
+        let derived = LogicalPlanBuilder::from(sq_scan)
+            .filter(col("sq.c").eq(out_ref_col(DataType::UInt32, "test.a")))?
+            .project(vec![col("sq.c")])?
+            .alias("t")?
+            .build()?;
+        let subquery = LogicalPlanBuilder::from(derived)
+            .filter(out_ref_col(DataType::UInt32, "test.b").gt(lit(0u32)))?
+            .project(vec![lit(1)])?
+            .build()?;
+
+        let outer_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(outer_scan)
+            .filter(exists(Arc::new(subquery)))?
+            .project(vec![col("test.a")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a [a:UInt32]
+          LeftSemi Join:  Filter: __correlated_sq_1.c = test.a AND test.b > UInt32(0) [a:UInt32, b:UInt32, c:UInt32]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            SubqueryAlias: __correlated_sq_1 [Int32(1):Int32, c:UInt32]
+              Projection: Int32(1), t.c [Int32(1):Int32, c:UInt32]
+                SubqueryAlias: t [c:UInt32]
+                  Projection: sq.c [c:UInt32]
+                    TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }

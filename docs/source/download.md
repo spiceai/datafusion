@@ -26,7 +26,7 @@ For example:
 
 ```toml
 [dependencies]
-datafusion = "55.3.0"
+datafusion = "56.0.0"
 ```
 
 While DataFusion is distributed via [crates.io] as a convenience, the

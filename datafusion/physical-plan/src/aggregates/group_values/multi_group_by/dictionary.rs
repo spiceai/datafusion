@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::aggregates::group_values::multi_group_by::GroupColumn;
 use arrow::array::{
@@ -21,18 +8,18 @@ use arrow::array::{
     PrimitiveArray,
 };
 use arrow::compute::take;
-use arrow::datatypes::{ArrowDictionaryKeyType, ArrowNativeType, Field};
+use arrow::datatypes::{ArrowDictionaryKeyType, ArrowNativeType, DataType, Field};
 use arrow::error::ArrowError;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::{DataFusionError, Result, exec_err};
 use datafusion_execution::memory_pool::proxy::HashTableAllocExt;
-use hashbrown::hash_table::HashTable;
+use datafusion_expr::GroupSelection;
+use hashbrown::{HashMap, hash_table::HashTable};
 use std::marker::PhantomData;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::aggregates::AGGREGATION_HASH_SEED;
-use crate::aggregates::group_values::dictionary::{into_dictionary, key_type_fits};
 
 /// [`GroupColumn`] for dictionary-encoded columns with key type `K`.
 ///
@@ -63,10 +50,10 @@ pub struct DictionaryGroupValuesColumn<K: ArrowDictionaryKeyType + Send + Sync> 
     val_to_inner: Vec<usize>,
     /// Hashes of the values array in `cached_values`, one per `val_idx`.
     val_hashes: Vec<u64>,
-    /// The values array that `val_hashes` and `val_to_inner` were built for.
-    /// When an incoming `dict.values()` is `Arc::ptr_eq` to this, both caches
-    /// are reused instead of being rebuilt. See [`Self::sync_value_cache`].
-    cached_values: Option<ArrayRef>,
+    /// Weak reference to the values array that `val_hashes` and `val_to_inner`
+    /// were built for. A matching live array reuses both caches without
+    /// retaining an input dictionary after its batch is released.
+    cached_values: Option<Weak<dyn Array>>,
     _phantom: PhantomData<K>,
 }
 
@@ -88,12 +75,63 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
         }
     }
 
+    /// Build a `DictionaryArray` from `values` (all inner slots) and the
+    /// per-group slot mapping.  The null inner slot, if any, is excluded from
+    /// the values array and its groups emit a null key — so it never consumes
+    /// a key index regardless of where it sits in `inner`.
+    fn into_dict(
+        values: ArrayRef,
+        group_to_inner: &[usize],
+        null_inner_slot: Option<usize>,
+    ) -> ArrayRef {
+        let Some(null_slot) = null_inner_slot else {
+            // Fast path: no null group — raw slot indices are valid keys.
+            let keys: PrimitiveArray<K> = group_to_inner
+                .iter()
+                .map(|&slot| Some(K::Native::usize_as(slot)))
+                .collect();
+            return Arc::new(DictionaryArray::<K>::new(keys, values));
+        };
+
+        // Build a compact remap: each non-null slot gets a contiguous key
+        // starting from 0; the null slot is skipped entirely.
+        let n = values.len();
+        let mut remap = vec![0usize; n];
+        let mut next = 0usize;
+        for (i, mapped) in remap.iter_mut().enumerate() {
+            if i != null_slot {
+                *mapped = next;
+                next += 1;
+            }
+        }
+
+        let keys: PrimitiveArray<K> = group_to_inner
+            .iter()
+            .map(|&slot| {
+                if slot == null_slot {
+                    None
+                } else {
+                    Some(K::Native::usize_as(remap[slot]))
+                }
+            })
+            .collect();
+
+        // Compact values array: drop the null slot so key indices stay tight.
+        let compact_indices: Int64Array = (0..n)
+            .filter(|&i| i != null_slot)
+            .map(|i| i as i64)
+            .collect();
+        let compact =
+            take(&*values, &compact_indices, None).expect("compact values in into_dict");
+        Arc::new(DictionaryArray::<K>::new(keys, compact))
+    }
+
     // https://github.com/apache/datafusion/issues/23127
     // Null groups emit a null key (None), not a slot index, so the null inner
     // slot never consumes a key index regardless of its position in inner.
     fn check_key_overflow(&self) -> Result<()> {
         let non_null_count = self.inner.len() - self.null_inner_slot.is_some() as usize;
-        if !key_type_fits::<K>(non_null_count) {
+        if !Self::key_type_fits(non_null_count) {
             return exec_err!(
                 "Dictionary key type {:?} cannot represent {} distinct values",
                 K::DATA_TYPE,
@@ -101,6 +139,21 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
             );
         }
         Ok(())
+    }
+
+    fn key_type_fits(num_values: usize) -> bool {
+        let max: usize = match K::DATA_TYPE {
+            DataType::Int8 => i8::MAX as usize,
+            DataType::Int16 => i16::MAX as usize,
+            DataType::Int32 => i32::MAX as usize,
+            DataType::Int64 => i64::MAX as usize,
+            DataType::UInt8 => u8::MAX as usize,
+            DataType::UInt16 => u16::MAX as usize,
+            DataType::UInt32 => u32::MAX as usize,
+            DataType::UInt64 => usize::MAX,
+            _ => return false,
+        };
+        num_values == 0 || num_values - 1 <= max
     }
 
     fn hash_values(&mut self, values: &ArrayRef) {
@@ -115,6 +168,12 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
         .unwrap();
     }
 
+    fn is_cached(&self, values: &ArrayRef) -> bool {
+        self.cached_values
+            .as_ref()
+            .is_some_and(|cached| std::ptr::addr_eq(cached.as_ptr(), Arc::as_ptr(values)))
+    }
+
     /// Makes `val_hashes` and `val_to_inner` correspond to `dict_values`,
     /// reusing them when they were already built for this same values array.
     ///
@@ -124,17 +183,13 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
     /// rather than O(rows). `take_n` remaps `inner` and clears
     /// `cached_values`, forcing a rebuild.
     fn sync_value_cache(&mut self, dict_values: &ArrayRef) {
-        if self
-            .cached_values
-            .as_ref()
-            .is_some_and(|c| Arc::ptr_eq(c, dict_values))
-        {
+        if self.is_cached(dict_values) {
             return;
         }
         self.hash_values(dict_values);
         self.val_to_inner.clear();
         self.val_to_inner.resize(dict_values.len(), usize::MAX);
-        self.cached_values = Some(Arc::clone(dict_values));
+        self.cached_values = Some(Arc::downgrade(dict_values));
     }
 
     fn find_or_insert_value(
@@ -294,10 +349,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         let dict_keys = dict.keys();
         let dict_values = dict.values();
 
-        let cached = self
-            .cached_values
-            .as_ref()
-            .is_some_and(|c| Arc::ptr_eq(c, dict_values));
+        let cached = self.is_cached(dict_values);
         if !cached && rhs_rows.len() < dict_values.len() {
             self.equal_to_per_row(
                 lhs_rows,
@@ -391,8 +443,8 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
             )
         })?;
 
+        let raw_keys = dict_keys.values();
         if dict_keys.null_count() == 0 {
-            let raw_keys = dict_keys.values();
             for &row in rows {
                 let val_idx = raw_keys[row].as_usize();
                 if self.val_to_inner[val_idx] == usize::MAX {
@@ -410,7 +462,6 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
                 self.group_to_inner.push(self.val_to_inner[val_idx]);
             }
         } else {
-            let raw_keys = dict_keys.values();
             let null_buf = dict_keys.nulls().unwrap();
             for &row in rows {
                 let slot = if null_buf.is_null(row) {
@@ -454,7 +505,35 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
     fn build(self: Box<Self>) -> ArrayRef {
         let null_inner_slot = self.null_inner_slot;
         let values = self.inner.build();
-        into_dictionary::<K>(values, Some(&self.group_to_inner), null_inner_slot)
+        Self::into_dict(values, &self.group_to_inner, null_inner_slot)
+    }
+
+    fn values_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.group_to_inner.len())?;
+
+        let mut old_to_new = HashMap::with_capacity(selection.len());
+        let mut selected_inner = Vec::with_capacity(selection.len());
+        let mut selected_groups = Vec::with_capacity(selection.len());
+        for group_index in selection.iter() {
+            let old_slot = self.group_to_inner[group_index];
+            let new_slot = if let Some(&new_slot) = old_to_new.get(&old_slot) {
+                new_slot
+            } else {
+                let new_slot = selected_inner.len();
+                selected_inner.push(old_slot);
+                old_to_new.insert(old_slot, new_slot);
+                new_slot
+            };
+            selected_groups.push(new_slot);
+        }
+
+        let inner_selection =
+            GroupSelection::try_from_indices(&selected_inner, self.inner.len())?;
+        let values = self.inner.values_preserving(inner_selection)?;
+        let null_inner_slot = self
+            .null_inner_slot
+            .and_then(|slot| old_to_new.get(&slot).copied());
+        Ok(Self::into_dict(values, &selected_groups, null_inner_slot))
     }
 
     fn take_n(&mut self, n: usize) -> ArrayRef {
@@ -620,6 +699,29 @@ mod tests {
         (0..buf.len()).map(|i| buf.get_bit(i)).collect()
     }
 
+    #[test]
+    fn hash_cache_does_not_retain_dictionary_values() {
+        let mut column = utf8_col();
+        let input = i32_dict(&[Some(0)], &[Some("retained")]);
+        let values = Arc::clone(input.as_dictionary::<Int32Type>().values());
+        let weak_values = Arc::downgrade(&values);
+        column.append_val(&input, 0).unwrap();
+        assert!(
+            column
+                .cached_values
+                .as_ref()
+                .is_some_and(|cached| cached.ptr_eq(&weak_values))
+        );
+        let size_with_input = column.size();
+
+        // The cache is only an identity hint: it must not keep an input
+        // dictionary allocation alive after its batch is released.
+        drop(values);
+        drop(input);
+        assert!(weak_values.upgrade().is_none());
+        assert_eq!(column.size(), size_with_input);
+    }
+
     fn all_true(len: usize) -> BooleanBufferBuilder {
         let mut buf = BooleanBufferBuilder::new(len);
         buf.append_n(len, true);
@@ -664,6 +766,37 @@ mod tests {
                 Some("a".into()),
                 Some("b".into()),
                 Some("a".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn values_preserving_reorders_and_reuses_dictionary_values() {
+        let mut col = utf8_col();
+        let input = i32_dict(&[Some(0), None, Some(1), Some(0)], &[Some("a"), Some("b")]);
+        col.vectorized_append(&input, &[0, 1, 2, 3]).unwrap();
+
+        let selection = GroupSelection::try_from_indices(&[2, 1, 0, 2], 4).unwrap();
+        for _ in 0..2 {
+            let selected = col.values_preserving(selection).unwrap();
+            assert_eq!(
+                str_values(&selected),
+                vec![Some("b".into()), None, Some("a".into()), Some("b".into())]
+            );
+            assert_eq!(selected.as_dictionary::<Int32Type>().values().len(), 2);
+        }
+
+        col.append_val(&i32_dict(&[Some(0)], &[Some("c")]), 0)
+            .unwrap();
+        let out = Box::new(col).build();
+        assert_eq!(
+            str_values(&out),
+            vec![
+                Some("a".into()),
+                None,
+                Some("b".into()),
+                Some("a".into()),
+                Some("c".into()),
             ]
         );
     }
@@ -869,11 +1002,7 @@ mod tests {
             usize::MAX,
             "unreferenced value resolved"
         );
-        assert!(
-            col.cached_values
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &values))
-        );
+        assert!(col.is_cached(&values));
         assert_eq!(col.inner.len(), 2);
     }
 
@@ -909,10 +1038,7 @@ mod tests {
         col.vectorized_append(&second, &[0]).unwrap();
 
         assert!(
-            col.cached_values.as_ref().is_some_and(|c| Arc::ptr_eq(
-                c,
-                second.as_dictionary::<Int32Type>().values()
-            )),
+            col.is_cached(second.as_dictionary::<Int32Type>().values()),
             "cache should track the most recent values array"
         );
         assert_eq!(col.inner.len(), 1, "'a' must dedup across both arrays");
@@ -957,11 +1083,7 @@ mod tests {
         let mut col = utf8_col();
 
         col.append_val(&batch, 0).unwrap();
-        assert!(
-            col.cached_values
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &values))
-        );
+        assert!(col.is_cached(&values));
 
         col.vectorized_append(&batch, &[0, 1]).unwrap();
         assert_eq!(col.inner.len(), 2, "'a' must not be duplicated");
@@ -1058,9 +1180,7 @@ mod tests {
         col.vectorized_equal_to(&[group_a], &only_a, &[0], &mut buf);
         assert_eq!(bool_vec(&buf), vec![true]);
         assert!(
-            col.cached_values
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &old_values)),
+            col.is_cached(&old_values),
             "fallback must leave the cache on the previous values array"
         );
     }
