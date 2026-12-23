@@ -23,7 +23,7 @@ What happened to each patch of the `spiceai-55` line on this one. One row per
 pull request, or per commit where a pull request bundled several. The last rows are
 fixes from upstream `branch-56` that are newer than the 56.0.0 tag.
 
-- **present** (221): the change is on this branch.
+- **present** (225): the change is on this branch.
 - **upstreamed** (49): 56.0.0 has it; the note names the upstream change.
 - **dropped** (11): not on this branch, for the reason given.
 
@@ -36,13 +36,14 @@ A change that adds, drops or upstreams a patch updates its row here.
 | A predicate with `TRY_CAST` never marks a Parquet row group or page as fully matched | 56.0.0 skips the row filter there and returns rows whose `TRY_CAST` is NULL |
 | A correlated scalar subquery with a filter above its `HAVING` is rejected | 56.0.0 drops the `HAVING` and returns a value |
 | A null-aware join is unparsed as `NOT IN`, or as `NOT EXISTS` with the NULL cases written out; Substrait gets the NULL cases in the join expression. A null-aware mark join that has no such form is rejected | 56.0.0 plans `NOT IN` as a null-aware join, and both converters dropped the flag and returned rows that `NOT IN` excludes |
+| Pretty SQL keeps the parentheses of an `OR` that is combined with `AND` | without them the SQL had another meaning |
 | Eager aggregation keeps the null-aware keys of the join it rebuilds | 56.0.0 joins can have them; the rule failed to plan the query |
-| A comparison through `TRY_CAST` is not rewritten when the cast can overflow to NULL | the rewrite returned rows whose `TRY_CAST` is NULL |
+| A comparison through `TRY_CAST`, or a physical cast with `safe`, is not rewritten when the cast can overflow to NULL | the rewrite returned rows whose `TRY_CAST` is NULL |
 | A named-argument call with a gap is rejected unless the function resolves names itself (`TypeSignature::UserDefined`) | the next argument was used at the wrong position |
-| A correlated scalar subquery is rejected when its value for an unmatched row cannot be computed from the projected output | the query returned a wrong value for unmatched rows |
-| `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input, or is rejected | the comparison was wrong for outer rows with no match |
+| A correlated scalar, `IN`, `EXISTS` or `LATERAL` subquery over an aggregate is rejected when its value for an unmatched row cannot be computed | the query returned a wrong value for unmatched rows |
+| `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input, or is rejected (also for a volatile function) | the comparison was wrong for outer rows with no match |
 | The object version pin, and each file's ETag and version, are encoded in plans (protobuf tags from 1000) | a decoded scan read the current object instead of the listed one |
-| A Vortex scan node without the `vortex` feature is an error | decoding it panicked |
+| A Vortex, Avro or Parquet scan node without its feature is an error | decoding it panicked |
 | Sort spill compaction subtracts view data buffers | arrow 60 counts them in `get_slice_memory_size` |
 
 ## Kept on purpose, check again on the next upgrade
@@ -340,3 +341,7 @@ A change that adds, drops or upstreams a patch updates its row here.
 | apache/datafusion#27207 1c5ef36b1 | fix(proto): keep FILTER, IGNORE NULLS and reversal state of window expressions in physical plans | present | upstream backport from branch-56, 1c5ef36b1; drop when the base has it |
 | apache/datafusion#27646 ea1e65ee8 | fix: skip volatile expressions when projecting equivalence classes | present | upstream backport from branch-56, ea1e65ee8; drop when the base has it |
 | apache/datafusion#27066 f00ee4121 | fix: preserve join predicates during reordering | present | upstream backport from branch-56, f00ee4121; drop when the base has it |
+| apache/datafusion#26736 9e9163e5a | fix: preserve local TopK limits during exact sort pushdown (merged with the fork's fetch helper) | present | upstream backport from branch-56, 9e9163e5a; drop when the base has it |
+| apache/datafusion#28231 d6a2cf3c9 | fix: avoid over-reserving memory for sliced list build columns in HashJoinExec | present | upstream backport from branch-56, d6a2cf3c9; drop when the base has it |
+| apache/datafusion#28048 0672301c9 | Always run the PhysicalExprAdapter on Parquet projections | present | upstream backport from branch-56, 0672301c9; drop when the base has it |
+| apache/datafusion#28049 378f19f87 | Read only the leaves under a struct-valued get_field in Parquet projections | present | upstream backport from branch-56, 378f19f87; drop when the base has it |
