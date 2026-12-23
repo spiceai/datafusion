@@ -624,17 +624,10 @@ impl AsLogicalPlan for LogicalPlanNode {
                             #[cfg(feature = "vortex")]
                             {
                                 use datafusion_datasource::file_format::FileFormatFactory;
-                                let opts = if let Some(options) = options {
-                                    // vortex 0.74 renamed VortexOptions -> VortexTableOptions and
-                                    // dropped the per-format footer/segment cache sizes; map the
-                                    // remaining field and default the rest.
-                                    vortex_datafusion::VortexTableOptions {
-                                        footer_initial_read_size_bytes: options.footer_initial_read_size_bytes as usize,
-                                        ..Default::default()
-                                    }
-                                } else {
-                                    vortex_datafusion::VortexTableOptions::default()
-                                };
+                                let mut opts = vortex_datafusion::VortexTableOptions::default();
+                                if let Some(options) = options {
+                                    opts.footer_initial_read_size_bytes = options.footer_initial_read_size_bytes as usize;
+                                }
                                 let factory = vortex_datafusion::VortexFormatFactory::new().with_options(opts);
                                 FileFormatFactory::default(&factory)
                             }

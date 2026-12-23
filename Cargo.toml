@@ -212,9 +212,9 @@ tokio-util = "0.7"
 url = "2.5.7"
 uuid = "1.23"
 zstd = { version = "0.14", default-features = false }
-# TEMPORARY: this revision targets DataFusion 55. Repin it to the DataFusion 56 port
-# before building with the `vortex` feature of `datafusion-proto`.
-vortex-datafusion = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
+# TEMPORARY: the head of https://github.com/spiceai/vortex/pull/123. Repin it to
+# the merged commit.
+vortex-datafusion = { git = "https://github.com/spiceai/vortex.git", rev = "840c02102f59ac7011f804f7a3010de99635e576" } # branch: sgrebnov/spiceai-56-patches
 
 # Keep this list sorted alphabetically.
 # See https://github.com/apache/datafusion/issues/18467 for the ongoing effort of
