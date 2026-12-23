@@ -99,6 +99,13 @@ fn extract_cast_info<'a>(
     schema: &Schema,
 ) -> Result<Option<(&'a Arc<dyn PhysicalExpr>, &'a DataType)>> {
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        // A safe cast gives NULL on overflow, as a TRY_CAST does.
+        let source_type = cast.expr().data_type(schema)?;
+        if cast.cast_options().safe
+            && admitted_cast_can_overflow(&source_type, cast.cast_type())
+        {
+            return Ok(None);
+        }
         return Ok(Some((cast.expr(), cast.cast_type())));
     }
     if let Some(try_cast) = expr.downcast_ref::<TryCastExpr>() {
@@ -1052,11 +1059,19 @@ mod tests {
             (decimal(10), true),
         ] {
             for op in [Operator::Gt, Operator::NotEq] {
-                for literal_left in [false, true] {
-                    let cast: Arc<dyn PhysicalExpr> = Arc::new(TryCastExpr::new(
-                        col(column, &schema).unwrap(),
-                        target.clone(),
-                    ));
+                for (literal_left, safe_cast) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let input = col(column, &schema).unwrap();
+                    let cast: Arc<dyn PhysicalExpr> = if safe_cast {
+                        let options = arrow::compute::CastOptions {
+                            safe: true,
+                            ..Default::default()
+                        };
+                        Arc::new(CastExpr::new(input, target.clone(), Some(options)))
+                    } else {
+                        Arc::new(TryCastExpr::new(input, target.clone()))
+                    };
                     let (left, right) = if literal_left {
                         (Arc::clone(&literal), cast)
                     } else {
