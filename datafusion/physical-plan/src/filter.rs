@@ -355,7 +355,7 @@ impl FilterExec {
     /// empty-column statistics.
     pub(crate) fn statistics_helper(
         schema: &SchemaRef,
-        input_stats: Statistics,
+        input_stats: &Statistics,
         predicate: &Arc<dyn PhysicalExpr>,
         default_selectivity: u8,
     ) -> Result<Statistics> {
@@ -367,7 +367,7 @@ impl FilterExec {
         // A column holding each of its values once, as a primary key or unique
         // constraint says, matches one row per value asked for. No selectivity
         // expresses that.
-        let match_limit = unique_match_limit(predicate, &input_stats);
+        let match_limit = unique_match_limit(predicate, input_stats);
 
         let (selectivity, num_rows, column_statistics) = if is_infeasible {
             // Contradictory predicate: no rows survive.
@@ -456,7 +456,7 @@ impl FilterExec {
                 let selectivity = string_selectivity(
                     predicate,
                     schema,
-                    &input_stats,
+                    input_stats,
                     default_selectivity_f64,
                 )
                 .or_else(|| {
@@ -625,10 +625,9 @@ impl FilterExec {
         let schema = input.schema();
         let stats = Self::statistics_helper(
             &schema,
-            Arc::unwrap_or_clone(
-                StatisticsContext::new()
-                    .compute(input.as_ref(), &StatisticsArgs::new())?,
-            ),
+            StatisticsContext::new()
+                .compute(input.as_ref(), &StatisticsArgs::new())?
+                .as_ref(),
             predicate,
             default_selectivity,
         )?;
@@ -842,10 +841,9 @@ impl ExecutionPlan for FilterExec {
         input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
-        let input_stats = input_stats[0].as_ref().clone();
         let stats = Self::statistics_helper(
             &self.input.schema(),
-            input_stats,
+            input_stats[0].as_ref(),
             self.predicate(),
             self.default_selectivity,
         )?;

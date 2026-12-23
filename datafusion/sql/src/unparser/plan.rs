@@ -1336,28 +1336,28 @@ impl Unparser<'_> {
 
         // Ensure that the projection contains references to sources that actually exist
         let mut projection = select_builder.get_projection();
-        projection.iter_mut().for_each(|select_item| {
+        for select_item in &mut projection {
             if let ast::SelectItem::UnnamedExpr(expr) = select_item {
                 remove_dangling_qualifier(expr, &all_idents);
             }
-        });
+        }
 
         // Check the order by as well
         if let Some(query) = query.as_mut()
             && let Some(OrderByKind::Expressions(mut order_by)) = query.get_order_by()
         {
-            order_by.iter_mut().for_each(|sort_item| {
+            for sort_item in order_by.iter_mut() {
                 remove_dangling_qualifier(&mut sort_item.expr, &all_idents);
-            });
+            }
 
             query.order_by(OrderByKind::Expressions(order_by));
         }
 
         // Order by could be a sort in the select builder
         let mut sort = select_builder.get_sort_by();
-        sort.iter_mut().for_each(|sort_item| {
+        for sort_item in sort.iter_mut() {
             remove_dangling_qualifier(&mut sort_item.expr, &all_idents);
-        });
+        }
 
         select_builder.projection(projection);
 
@@ -1884,7 +1884,7 @@ impl Unparser<'_> {
     /// rows the lower sort ranks first.
     fn sort_order_is_observable(
         fetch: Option<usize>,
-        query: &Option<QueryBuilder>,
+        query: Option<&QueryBuilder>,
         select: &SelectBuilder,
     ) -> bool {
         if fetch.is_some() {
@@ -1894,7 +1894,7 @@ impl Unparser<'_> {
             return false;
         }
         if select.within_exists_body() {
-            return query.as_ref().is_some_and(QueryBuilder::bounds_rows);
+            return query.is_some_and(QueryBuilder::bounds_rows);
         }
         true
     }
@@ -4509,7 +4509,11 @@ impl Unparser<'_> {
                             && sort_keys_scope_their_projection(&sort.expr, sorted)?
                                 .is_some();
                         if keys_scope
-                            && !Self::sort_order_is_observable(sort.fetch, query, select)
+                            && !Self::sort_order_is_observable(
+                                sort.fetch,
+                                query.as_ref(),
+                                select,
+                            )
                         {
                             return self.select_to_sql_recursively(
                                 &lowered, query, select, relation,
@@ -4839,7 +4843,11 @@ impl Unparser<'_> {
                         )
                         .is_some();
                     if scopes_its_input
-                        && !Self::sort_order_is_observable(sort.fetch, query, select)
+                        && !Self::sort_order_is_observable(
+                            sort.fetch,
+                            query.as_ref(),
+                            select,
+                        )
                     {
                         return self.select_to_sql_recursively(
                             sort.input.as_ref(),
@@ -4886,7 +4894,8 @@ impl Unparser<'_> {
                 if let Some(projection) =
                     sort_keys_scope_their_projection(&sort.expr, sort.input.as_ref())?
                 {
-                    if !Self::sort_order_is_observable(sort.fetch, query, select) {
+                    if !Self::sort_order_is_observable(sort.fetch, query.as_ref(), select)
+                    {
                         return self.select_to_sql_recursively(
                             sort.input.as_ref(),
                             query,
@@ -4921,7 +4930,8 @@ impl Unparser<'_> {
                 if let Some(reads_unrepeatable_output) =
                     sort_keys_scope_their_distinct(&sort.expr, sort.input.as_ref())
                 {
-                    if !Self::sort_order_is_observable(sort.fetch, query, select) {
+                    if !Self::sort_order_is_observable(sort.fetch, query.as_ref(), select)
+                    {
                         return self.select_to_sql_recursively(
                             sort.input.as_ref(),
                             query,
@@ -9385,7 +9395,7 @@ impl Unparser<'_> {
                         {
                             continue;
                         }
-                        match self.schema_an_alias_answers_to(alias) {
+                        match Self::schema_an_alias_answers_to(alias) {
                             Some(schema) => schema,
                             None => continue,
                         }
@@ -9428,7 +9438,7 @@ impl Unparser<'_> {
     ///   beside the renamed one is not one the alias answers to.
     ///
     /// [`SubqueryAlias`]: datafusion_expr::SubqueryAlias
-    fn schema_an_alias_answers_to(&self, alias: &SubqueryAlias) -> Option<SchemaRef> {
+    fn schema_an_alias_answers_to(alias: &SubqueryAlias) -> Option<SchemaRef> {
         if Self::requires_derived_subquery(&alias.input) {
             return Some(Arc::clone(alias.schema.inner()));
         }
@@ -9459,7 +9469,7 @@ impl Unparser<'_> {
                 }
                 LogicalPlan::TableScan(scan) => return Some(scan.source.schema()),
                 LogicalPlan::SubqueryAlias(inner) => {
-                    return self.schema_an_alias_answers_to(inner);
+                    return Self::schema_an_alias_answers_to(inner);
                 }
                 _ => return None,
             }

@@ -6022,9 +6022,11 @@ digraph {
         // the message to tell the two schemas apart.
         let schema_with_metadata = Arc::new(
             ok_plan.schema().as_ref().clone().with_metadata(
-                [("description".to_string(), "a described table".to_string())]
-                    .into_iter()
-                    .collect::<arrow::datatypes::Metadata>(),
+                std::iter::once((
+                    "description".to_string(),
+                    "a described table".to_string(),
+                ))
+                .collect::<arrow::datatypes::Metadata>(),
             ),
         );
         let expected_err = OptimizationInvariantChecker::new(&rule)

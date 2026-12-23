@@ -25,11 +25,8 @@ pub const DEFAULT_FILE_STATISTICS_MEMORY_LIMIT: usize = 20 * 1024 * 1024; // 20M
 pub const DEFAULT_METADATA_CACHE_LIMIT: usize = 50 * 1024 * 1024; // 50M
 
 /// Helper function to normalize an optional string (treats empty strings as `None`).
-fn normalize_optional_string(opt: &Option<String>) -> Option<&str> {
-    match opt {
-        Some(s) if !s.is_empty() => Some(s.as_str()),
-        _ => None,
-    }
+fn normalize_optional_string(opt: Option<&String>) -> Option<&str> {
+    opt.map(String::as_str).filter(|s| !s.is_empty())
 }
 
 /// Check if two [`ObjectMeta`] represent the same file version.
@@ -58,10 +55,10 @@ fn normalize_optional_string(opt: &Option<String>) -> Option<&str> {
 ///
 /// Empty strings are normalized to "absent" (see [`normalize_optional_string`]).
 pub(crate) fn is_same_file_version(cached: &ObjectMeta, current: &ObjectMeta) -> bool {
-    let cached_version = normalize_optional_string(&cached.version);
-    let current_version = normalize_optional_string(&current.version);
-    let cached_etag = normalize_optional_string(&cached.e_tag);
-    let current_etag = normalize_optional_string(&current.e_tag);
+    let cached_version = normalize_optional_string(cached.version.as_ref());
+    let current_version = normalize_optional_string(current.version.as_ref());
+    let cached_etag = normalize_optional_string(cached.e_tag.as_ref());
+    let current_etag = normalize_optional_string(current.e_tag.as_ref());
 
     // `version`, when present on BOTH sides, is authoritative and decides on its
     // own. e_tag presence/value differences must not force invalidation here.

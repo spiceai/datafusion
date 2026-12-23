@@ -13212,7 +13212,9 @@ fn test_projection_wrapping_a_grouping_expr_scopes_the_aggregate() -> Result<()>
         .plan_to_sql(&plan)?
         .to_string();
 
-    let grouping_at = sql.find("GROUP BY").expect("a GROUP BY in: {sql}");
+    let grouping_at = sql
+        .find("GROUP BY")
+        .unwrap_or_else(|| panic!("a GROUP BY in: {sql}"));
     let depth = sql[..grouping_at].chars().fold(0i32, |d, c| match c {
         '(' => d + 1,
         ')' => d - 1,
@@ -13226,7 +13228,9 @@ fn test_projection_wrapping_a_grouping_expr_scopes_the_aggregate() -> Result<()>
     // the rendered call rather than on the base column, because the dialect
     // sanitises the derived output's alias out of the schema name, which spells the
     // base column inside it.
-    let outer_select = &sql[..sql.find("FROM").expect("a FROM in: {sql}")];
+    let outer_select = &sql[..sql
+        .find("FROM")
+        .unwrap_or_else(|| panic!("a FROM in: {sql}"))];
     assert!(
         !outer_select.contains("TIMESTAMP_TRUNC"),
         "the outer select list still re-derives the grouping expression, which is what \
@@ -13254,7 +13258,9 @@ fn test_projection_wrapping_a_grouping_expr_stays_flat_where_it_binds() -> Resul
         .plan_to_sql(&plan)?
         .to_string();
 
-    let grouping_at = sql.find("GROUP BY").expect("a GROUP BY in: {sql}");
+    let grouping_at = sql
+        .find("GROUP BY")
+        .unwrap_or_else(|| panic!("a GROUP BY in: {sql}"));
     let depth = sql[..grouping_at].chars().fold(0i32, |d, c| match c {
         '(' => d + 1,
         ')' => d - 1,
@@ -13286,7 +13292,9 @@ fn test_projection_wrapping_a_grouped_column_stays_flat() -> Result<()> {
     let sql = Unparser::new(&BigQueryDialect {})
         .plan_to_sql(&plan)?
         .to_string();
-    let grouping_at = sql.find("GROUP BY").expect("a GROUP BY in: {sql}");
+    let grouping_at = sql
+        .find("GROUP BY")
+        .unwrap_or_else(|| panic!("a GROUP BY in: {sql}"));
     let depth = sql[..grouping_at].chars().fold(0i32, |d, c| match c {
         '(' => d + 1,
         ')' => d - 1,
@@ -13332,7 +13340,9 @@ fn test_projection_wrapping_an_aggregate_stays_flat() -> Result<()> {
     let sql = Unparser::new(&BigQueryDialect {})
         .plan_to_sql(&plan)?
         .to_string();
-    let grouping_at = sql.find("GROUP BY").expect("a GROUP BY in: {sql}");
+    let grouping_at = sql
+        .find("GROUP BY")
+        .unwrap_or_else(|| panic!("a GROUP BY in: {sql}"));
     let depth = sql[..grouping_at].chars().fold(0i32, |d, c| match c {
         '(' => d + 1,
         ')' => d - 1,
@@ -13590,7 +13600,9 @@ fn test_a_scoped_aggregate_requalifies_a_qualified_group_output() -> Result<()> 
     let sql = Unparser::new(&BigQueryDialect {})
         .plan_to_sql(&plan)?
         .to_string();
-    let outer_select = &sql[..sql.find("FROM").expect("a FROM in: {sql}")];
+    let outer_select = &sql[..sql
+        .find("FROM")
+        .unwrap_or_else(|| panic!("a FROM in: {sql}"))];
     assert!(
         !outer_select.contains("`t`.`a`"),
         "the outer select still names the enclosed relation, which binds to \
@@ -15033,10 +15045,7 @@ fn test_names_are_not_escaped_by_dialects_without_identifier_escapes() -> Result
 #[test]
 fn test_bigquery_refuses_to_hoist_a_recursive_cte_over_a_relation_of_its_name()
 -> Result<()> {
-    for name in ["g"]
-        .into_iter()
-        .chain(BIGQUERY_ESCAPED_NAMES.map(|(name, _)| name))
-    {
+    for name in std::iter::once("g").chain(BIGQUERY_ESCAPED_NAMES.map(|(name, _)| name)) {
         let plan = plan_with_mock_context(&format!(
             "WITH RECURSIVE \"{name}\" AS (\
                SELECT 1 AS n UNION ALL SELECT n + 1 FROM \"{name}\" WHERE n < 5\
@@ -15063,7 +15072,7 @@ fn test_bigquery_requalifies_a_group_output_of_a_relation_with_an_escaped_name()
             true,
         ),
     ]);
-    for (name, written) in [("t", "t")].into_iter().chain(BIGQUERY_ESCAPED_NAMES) {
+    for (name, written) in std::iter::once(("t", "t")).chain(BIGQUERY_ESCAPED_NAMES) {
         let relation = || Some(TableReference::bare(name));
         let grouped = table_scan(relation(), &schema, None)?
             .aggregate(
@@ -15086,7 +15095,9 @@ fn test_bigquery_requalifies_a_group_output_of_a_relation_with_an_escaped_name()
             .build()?;
 
         let sql = bigquery_sql(&plan)?;
-        let outer_select = &sql[..sql.find("FROM").expect("a FROM in: {sql}")];
+        let outer_select = &sql[..sql
+            .find("FROM")
+            .unwrap_or_else(|| panic!("a FROM in: {sql}"))];
         assert!(
             !outer_select.contains(&format!("`{written}`.`a`")),
             "the outer select still names the enclosed relation: {sql}"
@@ -15105,7 +15116,8 @@ fn test_bigquery_stacked_aggregate_requalifies_a_relation_with_an_escaped_name()
         Field::new("a", DataType::UInt32, false),
         Field::new("b", DataType::UInt32, false),
     ]);
-    for (name, written) in [("test", "test")].into_iter().chain(BIGQUERY_ESCAPED_NAMES) {
+    for (name, written) in std::iter::once(("test", "test")).chain(BIGQUERY_ESCAPED_NAMES)
+    {
         let relation = || Some(TableReference::bare(name));
         let column = |column: &str| Expr::Column(Column::new(relation(), column));
         let plan = table_scan(relation(), &schema, None)?
@@ -15141,7 +15153,7 @@ fn test_bigquery_clause_re_pointed_onto_a_scope_drops_a_relation_with_an_escaped
             false,
         ),
     ]);
-    for (name, written) in [("t", "t")].into_iter().chain(BIGQUERY_ESCAPED_NAMES) {
+    for (name, written) in std::iter::once(("t", "t")).chain(BIGQUERY_ESCAPED_NAMES) {
         let relation = || Some(TableReference::bare(name));
         let column = |column: &str| Expr::Column(Column::new(relation(), column));
         let plan = table_scan(relation(), &schema, None)?
@@ -15151,7 +15163,9 @@ fn test_bigquery_clause_re_pointed_onto_a_scope_drops_a_relation_with_an_escaped
             .build()?;
 
         let sql = bigquery_sql(&plan)?;
-        let where_clause = &sql[sql.find("WHERE").expect("a WHERE in: {sql}")..];
+        let where_clause = &sql[sql
+            .find("WHERE")
+            .unwrap_or_else(|| panic!("a WHERE in: {sql}"))..];
         assert!(
             !where_clause.contains(&format!("`{written}`")),
             "the WHERE still names the hidden relation: {sql}"
@@ -16100,9 +16114,8 @@ fn test_a_subquery_in_an_inner_join_predicate_moves_to_where() -> Result<()> {
         .split_once(" ON ")
         .expect("the join has to keep an ON clause");
     let _ = on_clause;
-    let (on_clause, where_clause) = match after_on.split_once(" WHERE ") {
-        Some(split) => split,
-        None => panic!("the moved conjunct has to land in a WHERE: {inner}"),
+    let Some((on_clause, where_clause)) = after_on.split_once(" WHERE ") else {
+        panic!("the moved conjunct has to land in a WHERE: {inner}");
     };
     assert!(
         !on_clause.contains("IN (SELECT"),
@@ -17766,19 +17779,19 @@ fn test_sort_key_reading_a_volatile_output_in_an_explicit_exists_subquery() -> R
     let dialects: [(&dyn UnparserDialect, &str); 4] = [
         (
             &DefaultDialect {},
-            "SELECT * FROM t WHERE {exists} (SELECT u.a, random() AS r FROM u WHERE (u.a = t.a))",
+            "SELECT * FROM t WHERE EXISTS_OR_NOT (SELECT u.a, random() AS r FROM u WHERE (u.a = t.a))",
         ),
         (
             &SqliteDialect {},
-            "SELECT * FROM `t` WHERE {exists} (SELECT `u`.`a`, random() AS `r` FROM `u` WHERE (`u`.`a` = `t`.`a`))",
+            "SELECT * FROM `t` WHERE EXISTS_OR_NOT (SELECT `u`.`a`, random() AS `r` FROM `u` WHERE (`u`.`a` = `t`.`a`))",
         ),
         (
             &UnparserMySqlDialect {},
-            "SELECT * FROM `t` WHERE {exists} (SELECT `u`.`a`, rand() AS `r` FROM `u` WHERE (`u`.`a` = `t`.`a`))",
+            "SELECT * FROM `t` WHERE EXISTS_OR_NOT (SELECT `u`.`a`, rand() AS `r` FROM `u` WHERE (`u`.`a` = `t`.`a`))",
         ),
         (
             &UnparserPostgreSqlDialect {},
-            r#"SELECT * FROM "t" WHERE {exists} (SELECT "u"."a", random() AS "r" FROM "u" WHERE ("u"."a" = "t"."a"))"#,
+            r#"SELECT * FROM "t" WHERE EXISTS_OR_NOT (SELECT "u"."a", random() AS "r" FROM "u" WHERE ("u"."a" = "t"."a"))"#,
         ),
     ];
     for (negated, exists) in [(false, "EXISTS"), (true, "NOT EXISTS")] {
@@ -17786,7 +17799,7 @@ fn test_sort_key_reading_a_volatile_output_in_an_explicit_exists_subquery() -> R
         for (dialect, expected) in dialects {
             assert_eq!(
                 Unparser::new(dialect).plan_to_sql(&unbounded)?.to_string(),
-                expected.replace("{exists}", exists),
+                expected.replace("EXISTS_OR_NOT", exists),
             );
         }
 

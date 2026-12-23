@@ -668,10 +668,13 @@ pub(crate) fn qualifier_unused_by_enclosing_scopes(
                 .any(|(qualifier, _)| qualifier.is_some_and(|q| q.table() == name))
         })
     };
-    std::iter::once(base.to_string())
-        .chain((1..).map(|n| format!("{base}_{n}")))
-        .find(|candidate| !in_use(candidate))
-        .unwrap_or_else(|| base.to_string())
+    let mut name = base.to_string();
+    let mut suffix = 1;
+    while in_use(&name) {
+        name = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    name
 }
 
 fn enclosing_schemas(consumer: &impl SubstraitConsumer) -> Vec<Arc<DFSchema>> {

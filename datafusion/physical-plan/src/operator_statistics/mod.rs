@@ -674,7 +674,7 @@ impl StatisticsProvider for FilterStatisticsProvider {
         let input_rows = input_stats.num_rows;
         let mut stats = FilterExec::statistics_helper(
             &filter.input().schema(),
-            input_stats,
+            &input_stats,
             filter.predicate(),
             filter.default_selectivity(),
             // TODO: pass filter.expression_analyzer_registry() once #21122 lands

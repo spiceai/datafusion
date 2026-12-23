@@ -1399,11 +1399,11 @@ fn bigquery_date_part_to_sql(
     // Matching one of them meant the rewrite silently never fired for an
     // `EXTRACT(DOW FROM …)`, and the call reached BigQuery as `date_part(…)`,
     // which has no such function.
-    let field = match field {
-        ScalarValue::Utf8(Some(field))
-        | ScalarValue::LargeUtf8(Some(field))
-        | ScalarValue::Utf8View(Some(field)) => field,
-        _ => return Ok(None),
+    let (ScalarValue::Utf8(Some(field))
+    | ScalarValue::LargeUtf8(Some(field))
+    | ScalarValue::Utf8View(Some(field))) = field
+    else {
+        return Ok(None);
     };
 
     // `dow` is deliberately absent. Two spellings of a weekday reach this

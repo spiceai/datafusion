@@ -332,6 +332,7 @@ async fn test_join_with_dynamic_filter_is_not_swapped(#[case] mode: PartitionMod
         vec![Arc::clone(&probe_key)],
         lit(true),
     ));
+    #[expect(deprecated)]
     let join = Arc::new(
         build_join()
             .with_dynamic_filter_expr(Arc::clone(&dynamic_filter))

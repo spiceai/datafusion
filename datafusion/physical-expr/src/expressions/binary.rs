@@ -1348,8 +1348,10 @@ impl BinaryExpr {
 
             // After combining, check if we can short-circuit based on result
             if let Some(ref res) = result
-                && let ShortCircuitStrategy::ReturnLeft =
-                    check_short_circuit(res, &self.op)
+                && matches!(
+                    check_short_circuit(res, &self.op),
+                    ShortCircuitStrategy::ReturnLeft
+                )
             {
                 return Ok(result.unwrap());
             }
@@ -6027,7 +6029,7 @@ mod tests {
             .unwrap()
             .into_array(batch.num_rows())
             .unwrap();
-        let expected: BooleanArray = [None].iter().collect();
+        let expected = BooleanArray::from(vec![None]);
         assert_eq!(result.as_ref(), &expected);
     }
 
