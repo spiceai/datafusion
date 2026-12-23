@@ -23,9 +23,9 @@ What happened to each patch of the `spiceai-55` line on this one. One row per
 pull request, or per commit where a pull request bundled several. The last rows are
 fixes from upstream `branch-56` that are newer than the 56.0.0 tag.
 
-- **present** (224): the change is on this branch.
+- **present** (221): the change is on this branch.
 - **upstreamed** (49): 56.0.0 has it; the note names the upstream change.
-- **dropped** (8): not on this branch, for the reason given.
+- **dropped** (11): not on this branch, for the reason given.
 
 A change that adds, drops or upstreams a patch updates its row here.
 
@@ -35,6 +35,14 @@ A change that adds, drops or upstreams a patch updates its row here.
 | --- | --- |
 | A predicate with `TRY_CAST` never marks a Parquet row group or page as fully matched | 56.0.0 skips the row filter there and returns rows whose `TRY_CAST` is NULL |
 | A correlated scalar subquery with a filter above its `HAVING` is rejected | 56.0.0 drops the `HAVING` and returns a value |
+| A null-aware join is unparsed as `NOT IN`, or as `NOT EXISTS` with the NULL cases written out; Substrait gets the NULL cases in the join expression. A null-aware mark join that has no such form is rejected | 56.0.0 plans `NOT IN` as a null-aware join, and both converters dropped the flag and returned rows that `NOT IN` excludes |
+| Eager aggregation keeps the null-aware keys of the join it rebuilds | 56.0.0 joins can have them; the rule failed to plan the query |
+| A comparison through `TRY_CAST` is not rewritten when the cast can overflow to NULL | the rewrite returned rows whose `TRY_CAST` is NULL |
+| A named-argument call with a gap is rejected unless the function resolves names itself (`TypeSignature::UserDefined`) | the next argument was used at the wrong position |
+| A correlated scalar subquery is rejected when its value for an unmatched row cannot be computed from the projected output | the query returned a wrong value for unmatched rows |
+| `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input, or is rejected | the comparison was wrong for outer rows with no match |
+| The object version pin, and each file's ETag and version, are encoded in plans (protobuf tags from 1000) | a decoded scan read the current object instead of the listed one |
+| A Vortex scan node without the `vortex` feature is an error | decoding it panicked |
 | Sort spill compaction subtracts view data buffers | arrow 60 counts them in `get_slice_memory_size` |
 
 ## Kept on purpose, check again on the next upgrade
@@ -43,7 +51,7 @@ A change that adds, drops or upstreams a patch updates its row here.
   spiceai/datafusion#324). 56.0.0 has fixes for it (apache/datafusion#24675,
   apache/datafusion#24677, apache/datafusion#24746), so it may be droppable.
 - The vortex variant of `ListingTableScanNode` has protobuf tag 1000, because
-  upstream uses 17 for `fetch`.
+  upstream uses 17 for `fetch`. Other fork-only fields also start at 1000.
 - `vortex-datafusion` is pinned to a revision for DataFusion 55. The `vortex`
   feature needs its port.
 
@@ -67,19 +75,19 @@ A change that adds, drops or upstreams a patch updates its row here.
 | spiceai/datafusion#128 2f3ca2cdb | Proto for de/serializing VortexOptions in logical/physical plans | present |  |
 | spiceai/datafusion#128 5459c5280 | feature flag vortex | present |  |
 | spiceai/datafusion#128 3af75aa45 | fix: Use iterative BinaryExpr evaluation for large nested chains | present |  |
-| spiceai/datafusion#128 966e25be8 | fix: deduplicate imports in pruning_predicate.rs | dropped | import cleanup; no line of it is left on spiceai-55 |
+| spiceai/datafusion#128 966e25be8 | fix: deduplicate imports in pruning_predicate.rs | dropped | import cleanup; the imports have changed since and need no fix |
 | spiceai/datafusion#128 f5c18292d | fix: resolve remaining cherry-pick conflict artifacts | present |  |
 | spiceai/datafusion#132 e10081577 | Restore Sort unparser guard for correct ORDER BY placement | upstreamed | apache/datafusion#20658 (8fdac0f43) |
 | spiceai/datafusion#133 2cf498548 | Handle alias edge case | present |  |
 | spiceai/datafusion#138 bfd27b87f | feat: Rename metadata columns to use underscore prefix (`_location`, `_last_modified`, `_size`) | present |  |
 | spiceai/datafusion#140 12f2f2f09 | Merge upstream DataFusion branch-52 post-52.3.0 fixes | upstreamed | apache/datafusion#20279 (a544b8fc0) |
-| spiceai/datafusion#142 f404e6acb | Revert "Support `table_partition_cols` in `CreateMemoryTable` and associated SQL parsing" | present |  |
+| spiceai/datafusion#142 f404e6acb | Revert "Support `table_partition_cols` in `CreateMemoryTable` and associated SQL parsing" | dropped | net-removed on spiceai-55: reverts 6930f5200 of the same line; the pair leaves no code |
 | spiceai/datafusion#144 497da28ec | fix: Fix BigQuery timestamp literal format in SQL unparsing | upstreamed | apache/datafusion#21103 (a910b039d) |
 | spiceai/datafusion#146 33a231531 | fix(unparser): Add `date_field_extract_style` and `interval_style` overrides for `BigQueryDiale | upstreamed | apache/datafusion#21296 (7e1a7104b) |
 | spiceai/datafusion#147 f7d88aa82 | fix(unparser): Use FLOAT64 instead of DOUBLE in BigQueryDialect | present |  |
 | spiceai/datafusion#148 b229c3cbb | fix(unparser): Disable column alias in table alias for BigQueryDialect | present | tests or build only |
 | spiceai/datafusion#149 cdccd2533 | fix(unparser): fix column alias rewriting for Filter nodes preserved by Inexact filter pushdown | present |  |
-| spiceai/datafusion#151 f9e35b561 | Add `supports_subquery_in_join_predicate` dialect flag to avoid subqueries in JOIN ON | present |  |
+| spiceai/datafusion#151 f9e35b561 | Add `supports_subquery_in_join_predicate` dialect flag to avoid subqueries in JOIN ON | dropped | net-removed on spiceai-55: its re-port was reverted by 632975d2f, so neither spiceai-55 nor this branch has the dialect hook |
 | spiceai/datafusion#155 7fbc52975 | Implement `ExecutionPlan::fetch` and `ExecutionPlan::with_fetch` for `ProjectionExec` | present |  |
 | spiceai/datafusion#161 289b74a64 | Carry Spice patches forward to DataFusion 53.1.0 | present |  |
 | spiceai/datafusion#161 06e9d850f | fix: tolerate UDTF table-name args under DF53 strict arg coercion | present |  |
@@ -95,7 +103,7 @@ A change that adds, drops or upstreams a patch updates its row here.
 | 7cbaf7d58 | Merge tag '54.0.0' into spiceai | dropped | merge commit; its resolutions are covered by the rows it touched |
 | b8ad9dc6f | feat(hash-join): re-add HashJoin accumulator display | present |  |
 | d37a426ed | fix: preserve field name/metadata in placeholder type inference | present |  |
-| 632975d2f | Revert "Restore supports_subquery_in_join_predicate dialect flag (re-port #151)" | present |  |
+| 632975d2f | Revert "Restore supports_subquery_in_join_predicate dialect flag (re-port #151)" | dropped | net-removed on spiceai-55: reverts the re-port of f9e35b561; the pair leaves no code |
 | bf2b63c37 | Restore safe column-statistics access (re-port #121) | present |  |
 | ebcc99f13 | fix(physical-optimizer): keep ORDER BY under ScalarSubqueryExec root | upstreamed | apache/datafusion#23677 (9eae6da6f) |
 | spiceai/datafusion#168 994caa9af | feat(physical-plan): improve join cardinality estimation for computed keys (+ overflow guard) | present |  |
@@ -296,7 +304,7 @@ A change that adds, drops or upstreams a patch updates its row here.
 | spiceai/datafusion#325 65e4abc2d | fix: keep every group findable after GroupValuesColumn emits its first groups | present |  |
 | spiceai/datafusion#325 6b4ee3230 | perf: match the dictionary group cache's kind once per batch, not per row | present |  |
 | spiceai/datafusion#325 e6f2f67e7 | perf: pack a GROUP BY of dictionaries and integers into one integer key | present |  |
-| spiceai/datafusion#325 100e52401 | perf: inline HashTableAllocExt::insert_accounted into its callers | dropped | inlining change; no line of it is left on spiceai-55 |
+| spiceai/datafusion#325 100e52401 | perf: inline HashTableAllocExt::insert_accounted into its callers | present |  |
 | spiceai/datafusion#322 13b562e80 | fix: refuse count(t.*) when t is on the nullable side of an outer join | present |  |
 | spiceai/datafusion#323 da39fbc76 | fix: keep the preserved rows of a NATURAL outer join with no common column | present |  |
 | spiceai/datafusion#325 66f7475df | fix: keep a dictionary cast's statistics exact only where its keys index every value | present |  |
@@ -304,7 +312,7 @@ A change that adds, drops or upstreams a patch updates its row here.
 | spiceai/datafusion#324 e9c2f4d85 | fix: disable memory-limited (spilling) execution of NestedLoopJoinExec | present |  |
 | spiceai/datafusion#325 9259929cf | test: describe approx_percentile_cont's comparison-sort reference by what it checks | present |  |
 | spiceai/datafusion#332 9d75e6f0e | fix(unparser): keep row limits, sorts, join inputs and window columns in scope | present |  |
-| spiceai/datafusion#333 c7e5046ae | Revert "fix: keep a correlated subquery predicate where it is" | present |  |
+| spiceai/datafusion#333 c7e5046ae | Revert "fix: keep a correlated subquery predicate where it is" | dropped | net-removed on spiceai-55: reverts 94775cdc4 (apache/datafusion#329) of the same line; the pair leaves no code |
 | spiceai/datafusion#269 89902e625 | fix(unparser): read a projection over a sort or limit from a named derived table, and derive st | present |  |
 | spiceai/datafusion#335 2c4a88a98 | fix: keep file order for scans that advertise an output ordering (backport apache/datafusion#26 | upstreamed | apache/datafusion#26434 (63af08da1) |
 | spiceai/datafusion#337 68a80c9e2 | feat(unparser): pass the cast input's type to the AT TIME ZONE dialect hook | present |  |
