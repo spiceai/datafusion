@@ -974,6 +974,8 @@ mod tests {
             assert_eq!(got.len(), keys.len(), "{what}: one id per row");
             let old = self.groups.len();
             let mut new_keys: HashMap<usize, Vec<ScalarValue>> = HashMap::new();
+            #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
+            // ScalarValue has interior mutability but is intentionally used as hash key
             let mut new_ids: HashMap<Vec<ScalarValue>, usize> = HashMap::new();
             for (key, &id) in keys.into_iter().zip(got) {
                 if let Some(&want) = self.index.get(&key) {
