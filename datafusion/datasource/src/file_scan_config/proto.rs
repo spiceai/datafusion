@@ -49,18 +49,16 @@ use crate::table_schema::TableSchema;
 use parquet::arrow::async_reader::ObjectVersionType;
 
 impl FileScanConfig {
-    /// Encode an object version pin for the wire; `None` is unpinned.
+    /// Encode an object version pin for the wire. An unpinned scan has none.
     #[cfg(feature = "parquet")]
     pub fn object_versioning_type_to_proto(
-        object_versioning_type: Option<&ObjectVersionType>,
-    ) -> Option<i32> {
-        object_versioning_type.map(|versioning_type| {
-            match versioning_type {
-                ObjectVersionType::ETag => protobuf::ObjectVersionType::ETag,
-                ObjectVersionType::Version => protobuf::ObjectVersionType::Version,
-            }
-            .into()
-        })
+        object_versioning_type: &ObjectVersionType,
+    ) -> i32 {
+        match object_versioning_type {
+            ObjectVersionType::ETag => protobuf::ObjectVersionType::ETag,
+            ObjectVersionType::Version => protobuf::ObjectVersionType::Version,
+        }
+        .into()
     }
 
     /// Decode [`Self::object_versioning_type_to_proto`]. A pin this build does
@@ -202,9 +200,9 @@ impl FileScanConfig {
             file_compression_type: proto_file_compression_type,
             preserve_order: Some(*preserve_order),
             #[cfg(feature = "parquet")]
-            object_versioning_type: Self::object_versioning_type_to_proto(
-                object_versioning_type.as_ref(),
-            ),
+            object_versioning_type: object_versioning_type
+                .as_ref()
+                .map(Self::object_versioning_type_to_proto),
             #[cfg(not(feature = "parquet"))]
             object_versioning_type: None,
         })

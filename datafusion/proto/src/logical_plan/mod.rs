@@ -1626,9 +1626,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
                                 object_versioning_type:
-                                    FileScanConfig::object_versioning_type_to_proto(
-                                        options.object_versioning_type.as_ref(),
-                                    ),
+                                    options.object_versioning_type.as_ref().map(FileScanConfig::object_versioning_type_to_proto),
                             },
                         )),
                     })
