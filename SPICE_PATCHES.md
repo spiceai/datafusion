@@ -20,9 +20,10 @@
 # Spice patches on DataFusion 56.0.0
 
 What happened to each patch of the `spiceai-55` line on this one. One row per
-pull request, or per commit where a pull request bundled several.
+pull request, or per commit where a pull request bundled several. The last rows are
+fixes from upstream `branch-56` that are newer than the 56.0.0 tag.
 
-- **present** (218): the change is on this branch.
+- **present** (224): the change is on this branch.
 - **upstreamed** (49): 56.0.0 has it; the note names the upstream change.
 - **dropped** (8): not on this branch, for the reason given.
 
@@ -325,3 +326,9 @@ A change that adds, drops or upstreams a patch updates its row here.
 | spiceai/datafusion#355 b745ed97d | fix: keep looking for rows when a TRY_CAST in the filter gives NULL | present | moved into the inverted pruning predicate, so page and row filter skipping are covered too |
 | spiceai/datafusion#356 8cbf59fe3 | fix: keep rows on both sides of midnight in a time-of-day filter (backport of apache/datafusion | upstreamed | apache/datafusion#26452 (6110f74f5) |
 | spiceai/datafusion#250 1749ce4ee | fix(unparser): refuse a mark join whose mark a projection over a join passes up | present | review fix that missed the spiceai-55 backport; cherry-picked onto this line |
+| apache/datafusion#27079 e6bd9f932 | feat: exact reverse scan for parquet sort pushdown (a node with a fetch stops sort and filter pushdown) | present | upstream backport from branch-56, e6bd9f932; drop when the base has it |
+| apache/datafusion#27067 12d8e9053 | fix: keep nested Parquet binary fields out of the binary-to-string coercion | present | upstream backport from branch-56, 12d8e9053; drop when the base has it |
+| apache/datafusion#27892 7fd35d911 | fix: don't drop a limit above a leaf in LimitPushdown | present | upstream backport from branch-56, 7fd35d911; drop when the base has it |
+| apache/datafusion#27207 1c5ef36b1 | fix(proto): keep FILTER, IGNORE NULLS and reversal state of window expressions in physical plans | present | upstream backport from branch-56, 1c5ef36b1; drop when the base has it |
+| apache/datafusion#27646 ea1e65ee8 | fix: skip volatile expressions when projecting equivalence classes | present | upstream backport from branch-56, ea1e65ee8; drop when the base has it |
+| apache/datafusion#27066 f00ee4121 | fix: preserve join predicates during reordering | present | upstream backport from branch-56, f00ee4121; drop when the base has it |
