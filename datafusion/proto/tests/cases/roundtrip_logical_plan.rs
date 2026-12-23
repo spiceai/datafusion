@@ -3651,6 +3651,34 @@ async fn roundtrip_custom_listing_tables_schema() -> Result<()> {
     Ok(())
 }
 
+/// A sender built with the `vortex` feature can send such a scan to a build
+/// without it, which must be an error and not a panic.
+#[cfg(not(feature = "vortex"))]
+#[tokio::test]
+async fn vortex_listing_scan_without_the_feature_is_an_error() -> Result<()> {
+    use protobuf::listing_table_scan_node::FileFormatType;
+    use protobuf::logical_plan_node::LogicalPlanType;
+
+    let ctx = SessionContext::new();
+    ctx.register_csv("t", "tests/testdata/test.csv", CsvReadOptions::default())
+        .await?;
+    let plan = ctx.table("t").await?.into_unoptimized_plan();
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let mut node = protobuf::LogicalPlanNode::decode(bytes.as_ref()).unwrap();
+    let Some(LogicalPlanType::ListingScan(scan)) = node.logical_plan_type.as_mut() else {
+        panic!("expected a listing scan");
+    };
+    scan.file_format_type = Some(FileFormatType::Vortex(Default::default()));
+
+    let err =
+        logical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx()).unwrap_err();
+    assert!(
+        matches!(err.find_root(), DataFusionError::NotImplemented(_)),
+        "{err}"
+    );
+    Ok(())
+}
+
 #[test]
 fn logical_values_reject_nonempty_rows_with_zero_columns() {
     let node = protobuf::LogicalPlanNode {

@@ -636,7 +636,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 FileFormatFactory::default(&factory)
                             }
                             #[cfg(not(feature = "vortex"))]
-                            panic!("Unable to process vortex file since `vortex` feature is not enabled");
+                            return not_impl_err!(
+                                "Unable to decode a Vortex file scan since the `vortex` feature is not enabled"
+                            );
                         },
                         FileFormatType::Json(protobuf::NdJsonFormat {
                             options
