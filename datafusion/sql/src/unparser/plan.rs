@@ -7921,7 +7921,11 @@ impl Unparser<'_> {
     }
 
     fn and_op_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
-        self.binary_op_to_sql(lhs, rhs, ast::BinaryOperator::And)
+        self.binary_op_to_sql(
+            super::ast::nest_or(lhs),
+            super::ast::nest_or(rhs),
+            ast::BinaryOperator::And,
+        )
     }
 
     /// The names the enclosing scope holds for a [`SubqueryAlias`]'s outputs,
@@ -8280,9 +8284,9 @@ impl Unparser<'_> {
             let predicate = self.expr_to_sql(&predicate)?;
             select.selection = Some(match select.selection.take() {
                 Some(existing) => ast::Expr::BinaryOp {
-                    left: Box::new(existing),
+                    left: Box::new(super::ast::nest_or(existing)),
                     op: ast::BinaryOperator::And,
-                    right: Box::new(predicate),
+                    right: Box::new(super::ast::nest_or(predicate)),
                 },
                 None => predicate,
             });
@@ -9696,9 +9700,9 @@ impl Unparser<'_> {
         match constraint {
             ast::JoinConstraint::On(existing) => (
                 ast::JoinConstraint::On(ast::Expr::BinaryOp {
-                    left: Box::new(existing),
+                    left: Box::new(super::ast::nest_or(existing)),
                     op: ast::BinaryOperator::And,
-                    right: Box::new(predicate),
+                    right: Box::new(super::ast::nest_or(predicate)),
                 }),
                 None,
             ),

@@ -1377,18 +1377,21 @@ async fn unparsed_null_aware_joins_keep_the_null_rules() -> Result<()> {
         null_aware_plans += usize::from(plan.to_string().contains("null_aware"));
         let native = csv_rows(&ctx, query).await?;
         assert_eq!(native, expected, "{query}");
-        let unparsed = match plan_to_sql(&plan) {
-            Ok(sql) => sql.to_string(),
-            Err(e) => {
-                failures.push(format!("{query}\n  refused: {e}"));
-                continue;
+        for pretty in [false, true] {
+            let unparser = Unparser::default().with_pretty(pretty);
+            let unparsed = match unparser.plan_to_sql(&plan) {
+                Ok(sql) => sql.to_string(),
+                Err(e) => {
+                    failures.push(format!("{query}\n  refused: {e}"));
+                    continue;
+                }
+            };
+            match csv_rows(&ctx, &unparsed).await {
+                Ok(actual) if actual == expected => {}
+                actual => failures.push(format!(
+                    "{query}\n  unparsed to: {unparsed}\n  expected: {expected:?}\n  actual:   {actual:?}"
+                )),
             }
-        };
-        match csv_rows(&ctx, &unparsed).await {
-            Ok(actual) if actual == expected => {}
-            actual => failures.push(format!(
-                "{query}\n  unparsed to: {unparsed}\n  expected: {expected:?}\n  actual:   {actual:?}"
-            )),
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

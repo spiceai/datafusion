@@ -782,9 +782,9 @@ impl SelectBuilder {
         match (&self.selection, value) {
             (Some(existing_selection), Some(new_selection)) => {
                 self.selection = Some(ast::Expr::BinaryOp {
-                    left: Box::new(existing_selection.clone()),
+                    left: Box::new(nest_or(existing_selection.clone())),
                     op: ast::BinaryOperator::And,
-                    right: Box::new(new_selection),
+                    right: Box::new(nest_or(new_selection)),
                 });
             }
             (None, Some(new_selection)) => {
@@ -1237,14 +1237,25 @@ fn split_selection_conjuncts(selection: ast::Expr) -> Vec<ast::Expr> {
     }
 }
 
+/// `expr` as an operand of `AND`. The pretty form of an `OR` has no parentheses.
+pub(super) fn nest_or(expr: ast::Expr) -> ast::Expr {
+    match expr {
+        ast::Expr::BinaryOp {
+            op: ast::BinaryOperator::Or,
+            ..
+        } => ast::Expr::Nested(Box::new(expr)),
+        expr => expr,
+    }
+}
+
 /// The inverse of [`split_selection_conjuncts`].
 fn join_selection_conjuncts(conjuncts: Vec<ast::Expr>) -> Option<ast::Expr> {
     conjuncts
         .into_iter()
         .reduce(|left, right| ast::Expr::BinaryOp {
-            left: Box::new(left),
+            left: Box::new(nest_or(left)),
             op: ast::BinaryOperator::And,
-            right: Box::new(right),
+            right: Box::new(nest_or(right)),
         })
 }
 
