@@ -214,7 +214,7 @@ query I
 select column1 from null_part_inferred where d <> '2024-01-01';
 ----
 
-# branch-55 retains an explicit sort when a partition has only NULL values.
+# NULLS LAST puts the partition with only NULL values last, so the scan needs no sort.
 statement ok
 set datafusion.execution.target_partitions = 1;
 
@@ -231,9 +231,7 @@ explain select column1, d from null_part_ordered order by d;
 logical_plan
 01)Sort: null_part_ordered.d ASC NULLS LAST
 02)--TableScan: null_part_ordered projection=[column1, d]
-physical_plan
-01)SortExec: expr=[d@1 ASC NULLS LAST], preserve_partitioning=[false]
-02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=2024-01-01/data.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=__HIVE_DEFAULT_PARTITION__/data.parquet]]}, projection=[column1, d], file_type=parquet
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=2024-01-01/data.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=__HIVE_DEFAULT_PARTITION__/data.parquet]]}, projection=[column1, d], output_ordering=[d@1 ASC NULLS LAST], file_type=parquet
 
 query ID
 select column1, d from null_part_ordered order by d;
