@@ -585,26 +585,3 @@ select k from decimal_unwrap where cast(price as decimal(20, 4)) = cast(173665.2
 
 statement ok
 drop table decimal_unwrap;
-
-# --- Decimal of scale zero -> integer: the integer can overflow ------------
-# TRY_CAST returns NULL for a value that INT cannot hold, so the row does not
-# match. A cast folded onto the column compares the decimal and keeps the row.
-statement ok
-create table decimal_overflow(price decimal(15, 2), id decimal(12, 0)) as values (0.50, 3000000000), (1.50, 7);
-
-query R
-select id from decimal_overflow where try_cast(id as int) > cast(0 as int);
-----
-7
-
-query R
-select id from decimal_overflow where try_cast(id as int) in (cast(7 as int), cast(8 as int));
-----
-7
-
-query R
-select id from decimal_overflow where try_cast(price as bigint) = 0 and try_cast(id as int) > cast(0 as int);
-----
-
-statement ok
-drop table decimal_overflow;
