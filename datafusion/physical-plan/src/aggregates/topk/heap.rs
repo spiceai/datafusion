@@ -170,7 +170,13 @@ where
         }
         let new_val = self.batch.value(row_idx);
         let worst_val = self.heap.worst_val().expect("Missing root");
-        (!self.desc && new_val > *worst_val) || (self.desc && new_val < *worst_val)
+        // Must be the order that the heap keeps: `<` and `>` are false for a NaN
+        let worse = if self.desc {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        new_val.comp(worst_val) == worse
     }
 
     fn worst_map_idx(&self) -> usize {
@@ -617,9 +623,38 @@ pub fn new_heap(
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::Float64Array;
+    use arrow::compute::cast;
     use insta::assert_snapshot;
 
     use super::*;
+
+    #[test]
+    fn should_admit_floats_by_total_order() -> Result<()> {
+        let ordered = Float64Array::from(vec![-0.0, 0.0, 1.0, f64::INFINITY, f64::NAN]);
+        for data_type in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let vals = cast(&ordered, &data_type)?;
+            for low in 0..vals.len() - 1 {
+                for (desc, best, worst) in [(false, low, low + 1), (true, low + 1, low)] {
+                    for (kept, new, is_worse) in [
+                        (best, worst, true),
+                        (worst, best, false),
+                        (best, best, false),
+                    ] {
+                        let mut heap = new_heap(1, desc, data_type.clone())?;
+                        heap.set_batch(Arc::clone(&vals));
+                        heap.insert(kept, 0, &mut vec![]);
+                        assert_eq!(
+                            heap.is_worse(new),
+                            is_worse,
+                            "{data_type} desc={desc}: row {new} into a heap of row {kept}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn should_append() -> Result<()> {

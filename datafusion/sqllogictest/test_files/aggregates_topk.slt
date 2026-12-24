@@ -1187,5 +1187,51 @@ GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 1;
 ----
 0 3
 
+# A new group enters a full heap by the total order of floats, in which -0.0 is
+# below 0.0 and NaN is above Infinity.
+statement ok
+CREATE TABLE topk_floats(g INT, x DOUBLE) AS VALUES
+  (1, -0.0::DOUBLE), (2, 0.0), (3, 1.0), (4, 'NaN'), (5, 'Infinity'), (6, 0.0), (7, -0.0::DOUBLE), (8, NULL);
+
+query IR
+SELECT g, min(x) AS m FROM topk_floats WHERE g IN (3, 4) GROUP BY g ORDER BY m LIMIT 1;
+----
+3 1
+
+query IR
+SELECT g, max(x) AS m FROM topk_floats WHERE g IN (4, 5) GROUP BY g ORDER BY m DESC NULLS LAST LIMIT 1;
+----
+4 NaN
+
+query I
+SELECT g FROM (SELECT g, min(x) AS m FROM topk_floats WHERE g IN (1, 2) GROUP BY g ORDER BY m LIMIT 1);
+----
+1
+
+query I
+SELECT g FROM (SELECT g, max(x) AS m FROM topk_floats WHERE g IN (6, 7) GROUP BY g ORDER BY m DESC NULLS LAST LIMIT 1);
+----
+6
+
+query R
+SELECT DISTINCT x FROM topk_floats WHERE g IN (3, 4, 5) ORDER BY x LIMIT 1;
+----
+1
+
+query IR
+SELECT g, min(x) AS m FROM topk_floats WHERE g IN (3, 4, 8) GROUP BY g ORDER BY m NULLS LAST LIMIT 1;
+----
+3 1
+
+# The NaN that the inner aggregate returns reaches the outer heap as a group key.
+query R
+SELECT DISTINCT m FROM (SELECT g % 2 AS k, max(x) AS m FROM topk_floats WHERE g IN (3, 4, 6) GROUP BY k)
+ORDER BY m LIMIT 1;
+----
+1
+
+statement ok
+drop table topk_floats;
+
 statement ok
 set datafusion.execution.target_partitions = 4;
