@@ -789,3 +789,380 @@ drop table topk_two_groups;
 
 statement ok
 drop table t0;
+
+# A window result depends on every group, so the TopK limit must not pass
+# through either window implementation to the aggregate below it.
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE topk_window_groups(g int) AS VALUES (1), (2);
+
+statement ok
+set datafusion.optimizer.enable_topk_aggregation = false;
+
+# Control: without the outer limit, both groups contribute to the window value.
+query II
+SELECT g, COUNT(*) OVER () AS n
+FROM topk_window_groups
+GROUP BY g
+ORDER BY g ASC;
+----
+1 2
+2 2
+
+query II
+SELECT g, COUNT(*) OVER () AS n
+FROM topk_window_groups
+GROUP BY g
+ORDER BY g ASC
+LIMIT 1;
+----
+1 2
+
+statement ok
+set datafusion.optimizer.enable_topk_aggregation = true;
+
+query II
+SELECT g, COUNT(*) OVER () AS n
+FROM topk_window_groups
+GROUP BY g
+ORDER BY g ASC
+LIMIT 1;
+----
+1 2
+
+# WindowAggExec must prevent a TopK aggregate limit.
+query TT
+EXPLAIN SELECT g, COUNT(*) OVER () AS n
+FROM topk_window_groups
+GROUP BY g
+ORDER BY g ASC
+LIMIT 1;
+----
+logical_plan
+01)Sort: topk_window_groups.g ASC NULLS LAST, fetch=1
+02)--Projection: topk_window_groups.g, count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS n
+03)----WindowAggr: windowExpr=[[count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+04)------Aggregate: groupBy=[[topk_window_groups.g]], aggr=[[]]
+05)--------TableScan: topk_window_groups projection=[g]
+physical_plan
+01)ProjectionExec: expr=[g@0 as g, count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as n]
+02)--SortExec: TopK(fetch=1), expr=[g@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----WindowAggExec: wdw=[count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+04)------AggregateExec: mode=Single, gby=[g@0 as g], aggr=[]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+set datafusion.optimizer.enable_topk_aggregation = false;
+
+query II
+SELECT g, COUNT(*) OVER (ORDER BY g DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n
+FROM topk_window_groups
+GROUP BY g
+ORDER BY g ASC
+LIMIT 1;
+----
+1 2
+
+statement ok
+set datafusion.optimizer.enable_topk_aggregation = true;
+
+query II
+SELECT g, COUNT(*) OVER (ORDER BY g DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n
+FROM topk_window_groups
+GROUP BY g
+ORDER BY g ASC
+LIMIT 1;
+----
+1 2
+
+# The preceding-row frame selects BoundedWindowAggExec, which must also stop TopK.
+query TT
+EXPLAIN SELECT g, COUNT(*) OVER (ORDER BY g DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n
+FROM topk_window_groups
+GROUP BY g
+ORDER BY g ASC
+LIMIT 1;
+----
+logical_plan
+01)Sort: topk_window_groups.g ASC NULLS LAST, fetch=1
+02)--Projection: topk_window_groups.g, count(Int64(1)) ORDER BY [topk_window_groups.g DESC NULLS FIRST] ROWS BETWEEN 1 PRECEDING AND CURRENT ROW AS n
+03)----WindowAggr: windowExpr=[[count(Int64(1)) ORDER BY [topk_window_groups.g DESC NULLS FIRST] ROWS BETWEEN 1 PRECEDING AND CURRENT ROW]]
+04)------Aggregate: groupBy=[[topk_window_groups.g]], aggr=[[]]
+05)--------TableScan: topk_window_groups projection=[g]
+physical_plan
+01)ProjectionExec: expr=[g@0 as g, count(Int64(1)) ORDER BY [topk_window_groups.g DESC NULLS FIRST] ROWS BETWEEN 1 PRECEDING AND CURRENT ROW@1 as n]
+02)--SortExec: TopK(fetch=1), expr=[g@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----BoundedWindowAggExec: wdw=[count(Int64(1)) ORDER BY [topk_window_groups.g DESC NULLS FIRST] ROWS BETWEEN 1 PRECEDING AND CURRENT ROW: Field { "count(Int64(1)) ORDER BY [topk_window_groups.g DESC NULLS FIRST] ROWS BETWEEN 1 PRECEDING AND CURRENT ROW": Int64 }, frame: ROWS BETWEEN 1 PRECEDING AND CURRENT ROW], mode=[Sorted]
+04)------SortExec: expr=[g@0 DESC], preserve_partitioning=[false]
+05)--------AggregateExec: mode=Single, gby=[g@0 as g], aggr=[]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+drop table topk_window_groups;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+# The same with PARTITION BY, and with the limit on a MIN or MAX.
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE topk_groups(g INT, x INT) AS VALUES (1, 10), (2, 40), (3, 30), (1, 20);
+
+# Groups 1 and 3 share a window partition.
+query II
+SELECT g, COUNT(*) OVER (PARTITION BY g % 2) AS n
+FROM topk_groups GROUP BY g ORDER BY g LIMIT 1;
+----
+1 2
+
+# The limit is on a MAX. The rule needs NULLS LAST for a MAX of a nullable column.
+query III
+SELECT g, MAX(x) AS m, COUNT(*) OVER () AS n
+FROM topk_groups GROUP BY g ORDER BY m DESC NULLS LAST LIMIT 1;
+----
+2 40 3
+
+# The limit is on a MIN, and the window reads it.
+query III
+SELECT g, m, SUM(m) OVER () AS total
+FROM (SELECT g, MIN(x) AS m FROM topk_groups GROUP BY g) ORDER BY m LIMIT 1;
+----
+1 10 80
+
+# A window below the aggregate has read its input already, so the aggregate keeps
+# its limit.
+query II
+SELECT g, MAX(n) AS m
+FROM (SELECT g, x + COUNT(*) OVER () AS n FROM topk_groups) GROUP BY g
+ORDER BY m DESC NULLS LAST LIMIT 1;
+----
+2 44
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+# The aggregate has `lim`.
+query TT
+EXPLAIN SELECT g, MAX(n) AS m
+FROM (SELECT g, x + COUNT(*) OVER () AS n FROM topk_groups) GROUP BY g
+ORDER BY m DESC NULLS LAST LIMIT 1;
+----
+physical_plan
+01)ProjectionExec: expr=[g@0 as g, max(n)@1 as m]
+02)--SortExec: TopK(fetch=1), expr=[max(n)@1 DESC NULLS LAST], preserve_partitioning=[false]
+03)----AggregateExec: mode=Single, gby=[g@0 as g], aggr=[max(n)], lim=[1]
+04)------ProjectionExec: expr=[g@0 as g, CAST(x@1 AS Int64) + count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@2 as n]
+05)--------WindowAggExec: wdw=[count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Without a window the aggregate keeps its limit.
+query TT
+EXPLAIN SELECT g FROM topk_groups GROUP BY g ORDER BY g LIMIT 1;
+----
+physical_plan
+01)SortExec: TopK(fetch=1), expr=[g@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--AggregateExec: mode=Single, gby=[g@0 as g], aggr=[], lim=[1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Without a window the MIN keeps its limit.
+query TT
+EXPLAIN SELECT g, MIN(x) AS m FROM topk_groups GROUP BY g ORDER BY m LIMIT 1;
+----
+physical_plan
+01)ProjectionExec: expr=[g@0 as g, min(topk_groups.x)@1 as m]
+02)--SortExec: TopK(fetch=1), expr=[min(topk_groups.x)@1 ASC NULLS LAST], preserve_partitioning=[false]
+03)----AggregateExec: mode=Single, gby=[g@0 as g], aggr=[min(topk_groups.x)], lim=[1]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+set datafusion.explain.physical_plan_only = false;
+
+statement ok
+drop table topk_groups;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+# A computed column that reuses the aggregate's name must not get a TopK limit;
+# See: https://github.com/apache/datafusion/issues/27195
+statement ok
+CREATE TABLE topk_computed_alias (g BIGINT, x BIGINT) AS VALUES (1, 100), (2, 90), (3, 10), (4, 5);
+
+query II
+SELECT g, -"min(topk_computed_alias.x)" AS "min(topk_computed_alias.x)"
+FROM (SELECT g, min(x) FROM topk_computed_alias GROUP BY g)
+ORDER BY "min(topk_computed_alias.x)"
+LIMIT 2;
+----
+1 -100
+2 -90
+
+query TT
+EXPLAIN SELECT g, -"min(topk_computed_alias.x)" AS "min(topk_computed_alias.x)"
+FROM (SELECT g, min(x) FROM topk_computed_alias GROUP BY g)
+ORDER BY "min(topk_computed_alias.x)"
+LIMIT 2;
+----
+logical_plan
+01)Sort: min(topk_computed_alias.x) ASC NULLS LAST, fetch=2
+02)--Projection: topk_computed_alias.g, (- min(topk_computed_alias.x)) AS min(topk_computed_alias.x)
+03)----Aggregate: groupBy=[[topk_computed_alias.g]], aggr=[[min(topk_computed_alias.x)]]
+04)------TableScan: topk_computed_alias projection=[g, x]
+physical_plan
+01)SortPreservingMergeExec: [min(topk_computed_alias.x)@1 ASC NULLS LAST], fetch=2
+02)--SortExec: TopK(fetch=2), expr=[min(topk_computed_alias.x)@1 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[g@0 as g, (- min(topk_computed_alias.x)@1) as min(topk_computed_alias.x)]
+04)------AggregateExec: mode=FinalPartitioned, gby=[g@0 as g], aggr=[min(topk_computed_alias.x)]
+05)--------RepartitionExec: partitioning=Hash([g@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[g@0 as g], aggr=[min(topk_computed_alias.x)]
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The same bug for SELECT DISTINCT, where the reused name is a plain column name
+query I
+SELECT -g AS g FROM (SELECT DISTINCT g FROM topk_computed_alias)
+ORDER BY g DESC
+LIMIT 2;
+----
+-1
+-2
+
+statement ok
+DROP TABLE topk_computed_alias;
+
+# The limit must not reach an aggregate below the one the sort reads: two groups
+# with the same MIN are one row of the DISTINCT.
+statement ok
+CREATE TABLE topk_nested(k BIGINT, x BIGINT) AS VALUES (1, 10), (2, 10), (3, 5), (4, 1), (5, 1);
+
+query I
+SELECT DISTINCT m FROM (SELECT k, min(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m LIMIT 2;
+----
+1
+5
+
+query I
+SELECT DISTINCT m FROM (SELECT k, max(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m DESC NULLS LAST LIMIT 2;
+----
+10
+5
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+query I
+SELECT DISTINCT m FROM (SELECT k, min(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m LIMIT 2;
+----
+1
+5
+
+query I
+SELECT DISTINCT m FROM (SELECT k, max(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m DESC NULLS LAST LIMIT 2;
+----
+10
+5
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+# Only the outer aggregate has `lim`.
+query TT
+EXPLAIN SELECT DISTINCT m FROM (SELECT k, min(x) AS m FROM topk_nested GROUP BY k)
+ORDER BY m LIMIT 2;
+----
+physical_plan
+01)SortExec: TopK(fetch=2), expr=[m@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--AggregateExec: mode=Single, gby=[m@0 as m], aggr=[], lim=[2]
+03)----ProjectionExec: expr=[min(topk_nested.x)@1 as m]
+04)------AggregateExec: mode=Single, gby=[k@0 as k], aggr=[min(topk_nested.x)]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+set datafusion.explain.physical_plan_only = false;
+
+statement ok
+drop table topk_nested;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+# Repeated NaN keys must form one group. Evicting that group must also work.
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+query RI
+SELECT k, MAX(v) FROM (VALUES
+  (CAST('NaN' AS DOUBLE), 1),
+  (CAST('NaN' AS DOUBLE), 2),
+  (CAST(0 AS DOUBLE), 3)
+) AS t(k, v)
+GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 3;
+----
+0 3
+NaN 2
+
+query RI
+SELECT k, MAX(v) FROM (VALUES
+  (CAST('NaN' AS DOUBLE), 1),
+  (CAST('NaN' AS DOUBLE), 2),
+  (CAST(0 AS DOUBLE), 3)
+) AS t(k, v)
+GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 1;
+----
+0 3
+
+# A new group enters a full heap by the total order of floats, in which -0.0 is
+# below 0.0 and NaN is above Infinity.
+statement ok
+CREATE TABLE topk_floats(g INT, x DOUBLE) AS VALUES
+  (1, -0.0::DOUBLE), (2, 0.0), (3, 1.0), (4, 'NaN'), (5, 'Infinity'), (6, 0.0), (7, -0.0::DOUBLE), (8, NULL);
+
+query IR
+SELECT g, min(x) AS m FROM topk_floats WHERE g IN (3, 4) GROUP BY g ORDER BY m LIMIT 1;
+----
+3 1
+
+query IR
+SELECT g, max(x) AS m FROM topk_floats WHERE g IN (4, 5) GROUP BY g ORDER BY m DESC NULLS LAST LIMIT 1;
+----
+4 NaN
+
+query I
+SELECT g FROM (SELECT g, min(x) AS m FROM topk_floats WHERE g IN (1, 2) GROUP BY g ORDER BY m LIMIT 1);
+----
+1
+
+query I
+SELECT g FROM (SELECT g, max(x) AS m FROM topk_floats WHERE g IN (6, 7) GROUP BY g ORDER BY m DESC NULLS LAST LIMIT 1);
+----
+6
+
+query R
+SELECT DISTINCT x FROM topk_floats WHERE g IN (3, 4, 5) ORDER BY x LIMIT 1;
+----
+1
+
+query IR
+SELECT g, min(x) AS m FROM topk_floats WHERE g IN (3, 4, 8) GROUP BY g ORDER BY m NULLS LAST LIMIT 1;
+----
+3 1
+
+# The NaN that the inner aggregate returns reaches the outer heap as a group key.
+query R
+SELECT DISTINCT m FROM (SELECT g % 2 AS k, max(x) AS m FROM topk_floats WHERE g IN (3, 4, 6) GROUP BY k)
+ORDER BY m LIMIT 1;
+----
+1
+
+statement ok
+drop table topk_floats;
+
+statement ok
+set datafusion.execution.target_partitions = 4;

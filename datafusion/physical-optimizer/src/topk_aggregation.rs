@@ -26,10 +26,13 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::aggregates::LimitOptions;
-use datafusion_physical_plan::aggregates::{AggregateExec, topk_types_supported};
+use datafusion_physical_plan::aggregates::{
+    AggregateExec, AggregateInputMode, topk_types_supported,
+};
 use datafusion_physical_plan::execution_plan::CardinalityEffect;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
+use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use itertools::Itertools;
 
 /// An optimizer rule that passes a `limit` hint to aggregations if the whole result is not needed
@@ -123,7 +126,7 @@ impl TopKAggregation {
         let order_desc = order.options.descending;
         let nulls_first = order.options.nulls_first;
         let order = order.expr.downcast_ref::<Column>()?;
-        let mut cur_col_name = order.name().to_string();
+        let mut sort_col = order.clone();
         let limit = sort.fetch()?;
 
         let mut cardinality_preserved = true;
@@ -135,24 +138,38 @@ impl TopKAggregation {
                 // either we run into an Aggregate and transform it
                 match Self::transform_agg(
                     aggr,
-                    &cur_col_name,
+                    sort_col.name(),
                     order_desc,
                     nulls_first,
                     limit,
                 ) {
                     None => cardinality_preserved = false,
-                    Some(plan) => return Ok(Transformed::yes(plan)),
-                }
-            } else if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
-                // track renames due to successive projections
-                for proj_expr in proj.expr() {
-                    let Some(src_col) = proj_expr.expr.downcast_ref::<Column>() else {
-                        continue;
-                    };
-                    if proj_expr.alias == cur_col_name {
-                        cur_col_name = src_col.name().to_string();
+                    Some(plan) => {
+                        // An aggregate below the first stage of this one has to
+                        // return all its groups.
+                        if aggr.mode().input_mode() == AggregateInputMode::Raw {
+                            cardinality_preserved = false;
+                        }
+                        return Ok(Transformed::yes(plan));
                     }
                 }
+            } else if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
+                let Some(src_col) = proj
+                    .expr()
+                    .get(sort_col.index())
+                    .and_then(|e| e.expr.downcast_ref::<Column>())
+                else {
+                    // The sort orders by the computed value, whose order can differ
+                    // from the aggregate's (e.g. `-min(x)` reverses it).
+                    cardinality_preserved = false;
+                    return Ok(Transformed::no(plan));
+                };
+                sort_col = src_col.clone();
+            } else if plan.downcast_ref::<WindowAggExec>().is_some()
+                || plan.downcast_ref::<BoundedWindowAggExec>().is_some()
+            {
+                // Window values can depend on rows removed by a bounded aggregate.
+                cardinality_preserved = false;
             } else {
                 // or we continue down through types that don't reduce cardinality
                 match plan.cardinality_effect() {
