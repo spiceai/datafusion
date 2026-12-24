@@ -779,19 +779,17 @@ SELECT count(*) FROM m WHERE x IN (SELECT x FROM m)
 
 # NOT MATERIALIZED
 # PostgreSQL: 1 (differs). DuckDB: 0.
-query I rowsort
+# Inlined, `x` is another random() on each side, and a volatile IN is refused.
+query error ANY, ALL or IN over a subquery with a volatile function
 WITH m AS NOT MATERIALIZED (SELECT random() AS x)
 SELECT count(*) FROM m WHERE x IN (SELECT x FROM m)
-----
-0
 
 # no keyword
 # PostgreSQL: 1 (differs). DuckDB: 1 (differs).
-query I rowsort
+# Inlined, `x` is another random() on each side, and a volatile IN is refused.
+query error ANY, ALL or IN over a subquery with a volatile function
 WITH m AS (SELECT random() AS x)
 SELECT count(*) FROM m WHERE x IN (SELECT x FROM m)
-----
-0
 
 # A volatile scalar subquery inside the body. An uncorrelated scalar subquery
 # is evaluated once per query, so the result is 1 in every mode.
