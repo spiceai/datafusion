@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, Result};
-use datafusion_expr::Expr;
 use datafusion_expr::logical_plan::{Aggregate, LogicalPlan, Projection};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{
-    columnize_expr, find_aggregate_exprs, grouping_set_to_exprlist, merge_schema,
+    columnize_expr, find_aggregate_exprs, grouping_set_to_exprlist, is_volatile_over,
+    merge_schema,
 };
+use datafusion_expr::{Distinct, Expr};
 
 use super::ExprSimplifier;
 use crate::optimizer::ApplyOrder;
@@ -60,6 +61,17 @@ impl SimplifyExpressions {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        // `ReplaceDistinctWithAggregate` refuses some volatile functions, and has to see them:
+        // `f() AND NOT f()` would be simplified to false.
+        if let LogicalPlan::Distinct(Distinct::On(on)) = &plan {
+            let sort = on.sort_expr.iter().flatten().map(|sort| &sort.expr);
+            for expr in on.on_expr.iter().chain(&on.select_expr).chain(sort) {
+                if is_volatile_over(expr, &[])? {
+                    return Ok(Transformed::no(plan));
+                }
+            }
+        }
+
         let schema = if let Some(merge_schema) = merge_into_schema(&plan)? {
             DFSchemaRef::new(merge_schema)
         } else if !plan.inputs().is_empty() {
