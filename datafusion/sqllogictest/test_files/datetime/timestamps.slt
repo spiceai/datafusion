@@ -7256,3 +7256,58 @@ RESET datafusion.explain.physical_plan_only;
 
 statement ok
 SET datafusion.execution.target_partitions = 4;
+
+# A comparison with a timestamp cast to a time zone counts the UTC offset. The
+# clocks in Berlin go from 02:00 to 03:00 on 2025-03-30
+statement ok
+CREATE TABLE ts_local(id INT, b TIMESTAMP) AS VALUES
+  (1, '2025-03-29T12:00:00'), (2, '2025-03-30T01:30:00'), (3, '2025-03-30T03:30:00'), (4, '2025-03-30T12:00:00');
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' > '2025-03-30T01:00:00Z' ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM ts_local WHERE '2025-03-30T01:30:00Z' > b AT TIME ZONE 'Europe/Berlin' ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' = '2025-03-30T01:30:00Z' ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' BETWEEN '2025-03-30T00:30:00Z' AND '2025-03-30T01:30:00Z' ORDER BY id;
+----
+2
+3
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' IN ('2025-03-30T00:30:00Z', '2025-03-30T10:00:00Z') ORDER BY id;
+----
+2
+4
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE '-05:00' < '2025-03-30T08:00:00Z' ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE '-05:00' = '2025-03-30T17:00:00Z' ORDER BY id;
+----
+4
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'UTC' > '2025-03-30T01:30:00Z' ORDER BY id;
+----
+3
+4
+
+statement ok
+DROP TABLE ts_local;
