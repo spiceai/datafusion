@@ -17,14 +17,14 @@
 
 use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::fmt::Display;
 
-use arrow::array::Array;
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result, ScalarValue, not_impl_err};
+use datafusion_common::{Column, DFSchema, DataFusionError, Result};
 use datafusion_expr::expr::{
-    AggregateFunction, Between, BinaryExpr, Cast, Exists, HigherOrderFunction,
-    InSubquery, ScalarFunction, SetComparison, Sort, TryCast,
+    AggregateFunction, Between, BinaryExpr, Exists, HigherOrderFunction, InSubquery,
+    ScalarFunction, SetComparison, Sort,
 };
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
@@ -36,7 +36,28 @@ use super::Unparser;
 /// How each refusal of an `= ANY` or `<> ALL` over an array starts. Do not change it:
 /// `datafusion-table-providers` looks for this text and then evaluates the plan in
 /// DataFusion. With another text the query fails there. What follows it can change.
-pub(super) const ARRAY_COMPARISON_REFUSAL: &str = "= ANY or <> ALL over an array";
+const REFUSAL: &str = "= ANY or <> ALL over an array";
+
+/// The error for a comparison over an array that has no SQL, or for a function of arrays
+/// that has none. `rest` continues the sentence. This is the only way to make one.
+pub(super) fn array_refusal(rest: impl Display) -> DataFusionError {
+    DataFusionError::NotImplemented(format!("{REFUSAL}{rest}"))
+}
+
+/// Makes the error of anything else in a query with such a comparison a [`array_refusal`] too.
+/// The error alone does not say that DataFusion can evaluate the plan.
+pub(super) fn refusal_beside_comparison(error: DataFusionError) -> DataFusionError {
+    match error.find_root() {
+        DataFusionError::NotImplemented(cause) if !cause.contains(REFUSAL) => {
+            let cause = cause.split(DataFusionError::BACK_TRACE_SEP).next();
+            array_refusal(format_args!(
+                " in a query that has no SQL for this engine: {}",
+                cause.unwrap_or_default()
+            ))
+        }
+        _ => error,
+    }
+}
 
 /// The node that an expression belongs to, and the nodes around the subquery it is in.
 struct Scope<'a> {
@@ -54,14 +75,28 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The scope around an input of this node. A `LATERAL` input of a join reads the columns
-    /// of its siblings.
-    fn around_input(&'a self) -> Option<&'a Scope<'a>> {
-        if matches!(self.node, LogicalPlan::Join(_)) {
+    /// The scope around an input of this node. The right input of a join can be `LATERAL`,
+    /// and reads the columns of the left one.
+    fn around_input(&'a self, input: usize) -> Option<&'a Scope<'a>> {
+        if input > 0 && matches!(self.node, LogicalPlan::Join(_)) {
             Some(self)
         } else {
             self.outer
         }
+    }
+
+    /// Whether a column of a subquery that the first input of this node has can be a column
+    /// of another relation: the right input of a join that is not marked as `LATERAL` can be
+    /// a derived table, which does not see the left one.
+    fn is_uncertain(&self) -> bool {
+        let LogicalPlan::Join(join) = self.node else {
+            return false;
+        };
+        let mut right = &join.right;
+        while let LogicalPlan::SubqueryAlias(alias) = right.as_ref() {
+            right = &alias.input;
+        }
+        !matches!(right.as_ref(), LogicalPlan::Subquery(_))
     }
 
     fn schema(&self) -> Result<&DFSchema> {
@@ -80,27 +115,23 @@ impl<'a> Scope<'a> {
 }
 
 /// Refuses each `x = ANY (array)` of `plan` whose array the engine can make differently.
-pub(super) fn check_plan(unparser: &Unparser, plan: &LogicalPlan) -> Result<()> {
-    if unparser.dialect.is_datafusion() {
-        return Ok(());
-    }
-    let mut origins = Origins::new(unparser);
+/// Returns whether there is one.
+pub(super) fn check_plan(unparser: &Unparser, plan: &LogicalPlan) -> Result<bool> {
+    let mut origins = Origins::new(unparser, Some(plan));
     origins.find_in_plan(plan, None)?;
-    origins.finish()
+    Ok(origins.has_comparison)
 }
 
 /// [`check_plan`] for an expression without a plan. Its columns count as columns of a table.
-pub(super) fn check_expr(unparser: &Unparser, expr: &Expr) -> Result<()> {
-    if unparser.dialect.is_datafusion() {
-        return Ok(());
-    }
-    let mut origins = Origins::new(unparser);
+pub(super) fn check_expr(unparser: &Unparser, expr: &Expr) -> Result<bool> {
+    let mut origins = Origins::new(unparser, None);
     origins.find_in_expr(expr, None)?;
-    origins.finish()
+    Ok(origins.has_comparison)
 }
 
 struct Origins<'u> {
     unparser: &'u Unparser<'u>,
+    root: Option<&'u LogicalPlan>,
     /// Outputs that were followed, by the address of the node and the index. A column can be
     /// read many times.
     followed: HashSet<(usize, usize)>,
@@ -111,65 +142,23 @@ struct Origins<'u> {
     all: HashSet<usize>,
     /// Whether there is an `x = ANY (array)`.
     has_comparison: bool,
-    /// What has no SQL for the engine, anywhere in the plan.
-    unwritable: Option<&'static str>,
+    /// How many scopes were searched for a column of a query around a subquery.
+    #[cfg(test)]
+    searched: usize,
 }
 
 impl<'u> Origins<'u> {
-    fn new(unparser: &'u Unparser<'u>) -> Self {
+    fn new(unparser: &'u Unparser<'u>, root: Option<&'u LogicalPlan>) -> Self {
         Self {
             unparser,
+            root,
             followed: HashSet::new(),
             rows: HashSet::new(),
             all: HashSet::new(),
             has_comparison: false,
-            unwritable: None,
+            #[cfg(test)]
+            searched: 0,
         }
-    }
-
-    /// Refuses a comparison beside something that has no SQL. The error of that alone does
-    /// not say that DataFusion can evaluate the plan.
-    fn finish(self) -> Result<()> {
-        match self.unwritable {
-            Some(what) if self.has_comparison => not_impl_err!(
-                "{ARRAY_COMPARISON_REFUSAL} in a query with {what}, which has no SQL for this engine"
-            ),
-            _ => Ok(()),
-        }
-    }
-
-    fn unwritable(&self, expr: &Expr) -> Result<Option<&'static str>> {
-        let writes = |name, args: &[Expr]| {
-            self.unparser
-                .dialect
-                .array_function_is_equivalent(name, args)
-        };
-        Ok(match expr {
-            Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })
-                if has_array(field.data_type()) =>
-            {
-                Some("a cast to an array")
-            }
-            Expr::Literal(value, _)
-                if holds_empty_array(value)? && !writes("make_array", &[]) =>
-            {
-                Some("an empty array")
-            }
-            Expr::ScalarFunction(ScalarFunction { func, args })
-                if func.name() == "make_array"
-                    && args.is_empty()
-                    && !writes("make_array", &[]) =>
-            {
-                Some("an empty array")
-            }
-            Expr::ScalarFunction(ScalarFunction { func, .. })
-                if func.name() == "generate_series"
-                    && !writes("generate_series", &[]) =>
-            {
-                Some("generate_series as an array")
-            }
-            _ => None,
-        })
     }
 
     fn find_in_plan(
@@ -183,8 +172,8 @@ impl<'u> Origins<'u> {
                 self.find_in_expr(expr, Some(&scope))?;
                 Ok(TreeNodeRecursion::Continue)
             })?;
-            for input in plan.inputs() {
-                self.find_in_plan(input, scope.around_input())?;
+            for (i, input) in plan.inputs().into_iter().enumerate() {
+                self.find_in_plan(input, scope.around_input(i))?;
             }
             Ok(())
         })
@@ -199,15 +188,14 @@ impl<'u> Origins<'u> {
                 self.has_comparison = true;
                 let dialect = self.unparser.dialect;
                 if !dialect.array_function_is_equivalent(func.name(), args) {
-                    return not_impl_err!(
-                        "{ARRAY_COMPARISON_REFUSAL}, which this engine is not known to have"
-                    );
+                    return Err(array_refusal(
+                        ", which this engine is not known to have",
+                    ));
                 }
-                self.check_nesting(array, scope)?;
-                self.check(array, scope)?;
-            }
-            if self.unwritable.is_none() {
-                self.unwritable = self.unwritable(e)?;
+                if !dialect.is_datafusion() {
+                    self.check_nesting(array, scope)?;
+                    self.check(array, scope)?;
+                }
             }
             if let Some(subquery) = subquery_of(e) {
                 self.find_in_plan(&subquery.subquery, scope)?;
@@ -254,7 +242,7 @@ impl<'u> Origins<'u> {
         if !self.unparser.dialect.supports_any_over_nested_arrays()
             && self.data_type(array, scope)?.is_some_and(is_nested)
         {
-            return not_impl_err!("{ARRAY_COMPARISON_REFUSAL} of arrays");
+            return Err(array_refusal(" of arrays"));
         }
         Ok(())
     }
@@ -378,12 +366,12 @@ impl<'u> Origins<'u> {
                 }
                 LogicalPlan::Distinct(Distinct::All(input)) => {
                     for index in 0..input.schema().fields().len() {
-                        self.check_output(input, index, scope.around_input())?;
+                        self.check_output(input, index, scope.outer)?;
                     }
                 }
                 LogicalPlan::Unnest(u) => {
                     for (index, _) in &u.list_type_columns {
-                        self.check_output(&u.input, *index, scope.around_input())?;
+                        self.check_output(&u.input, *index, scope.outer)?;
                     }
                 }
                 _ => {
@@ -408,8 +396,8 @@ impl<'u> Origins<'u> {
                     return refuse("ORDER BY");
                 }
             }
-            for input in plan.inputs() {
-                self.check_rows(input, scope.around_input())?;
+            for (i, input) in plan.inputs().into_iter().enumerate() {
+                self.check_rows(input, scope.around_input(i))?;
             }
             Ok(())
         })
@@ -421,19 +409,19 @@ impl<'u> Origins<'u> {
             return Ok(());
         };
         let inputs = scope.node.inputs();
-        for input in &inputs {
+        for (i, input) in inputs.iter().enumerate() {
             if let Some(index) = input.schema().maybe_index_of_column(column) {
-                return self.check_output(input, index, scope.around_input());
+                return self.check_output(input, index, scope.around_input(i));
             }
         }
-        for input in inputs {
-            self.check_all(input, scope.around_input())?;
+        for (i, input) in inputs.into_iter().enumerate() {
+            self.check_all(input, scope.around_input(i))?;
         }
         Ok(())
     }
 
-    /// [`Self::follow`] for a column of a query around this one, at any depth. Not every
-    /// `LATERAL` input is marked in the plan, so each scope with this name counts.
+    /// [`Self::follow`] for a column of a query around this one, at any depth. It is of the
+    /// nearest scope with this name, and of the ones around that while this is uncertain.
     fn follow_outer(
         &mut self,
         column: &Column,
@@ -442,17 +430,25 @@ impl<'u> Origins<'u> {
         let mut found = false;
         let mut scope = nearest;
         while let Some(s) = scope {
+            #[cfg(test)]
+            {
+                self.searched += 1;
+            }
             let inputs = s.node.inputs();
-            if inputs.iter().any(|i| i.schema().has_column(column)) {
+            let input = inputs.iter().position(|i| i.schema().has_column(column));
+            if let Some(input) = input {
                 self.follow(column, Some(s))?;
                 found = true;
+                if input == 0 && !s.is_uncertain() {
+                    break;
+                }
             }
             scope = s.outer;
         }
-        if found {
-            return Ok(());
+        match self.root {
+            Some(root) if !found => self.check_all(root, None),
+            _ => Ok(()),
         }
-        self.follow(column, nearest)
     }
 
     /// Checks the expression that output `index` of `plan` comes from.
@@ -491,7 +487,7 @@ impl<'u> Origins<'u> {
                         self.check(&w.window_expr[window], Some(&scope))
                     }
                     Some(_) => self.check_all(plan, outer),
-                    None => self.check_output(&w.input, index, scope.around_input()),
+                    None => self.check_output(&w.input, index, outer),
                 }
             }
             LogicalPlan::Values(v) => v
@@ -501,26 +497,23 @@ impl<'u> Origins<'u> {
                 .try_for_each(|value| self.check(value, Some(&scope))),
             LogicalPlan::Join(join) => {
                 let left = join.left.schema().fields().len();
-                let (input, index) = match join.join_type {
+                let (input, i, index) = match join.join_type {
                     JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-                        (&join.right, index)
+                        (&join.right, 1, index)
                     }
-                    _ if index < left => (&join.left, index),
-                    _ => (&join.right, index - left),
+                    _ if index < left => (&join.left, 0, index),
+                    _ => (&join.right, 1, index - left),
                 };
                 // The mark of a mark join is in neither input.
                 if index < input.schema().fields().len() {
-                    self.check_output(input, index, scope.around_input())
+                    self.check_output(input, index, scope.around_input(i))
                 } else {
                     self.check_all(plan, outer)
                 }
             }
-            LogicalPlan::Unnest(u) if index < u.dependency_indices.len() => self
-                .check_output(
-                    &u.input,
-                    u.dependency_indices[index],
-                    scope.around_input(),
-                ),
+            LogicalPlan::Unnest(u) if index < u.dependency_indices.len() => {
+                self.check_output(&u.input, u.dependency_indices[index], outer)
+            }
             LogicalPlan::Subquery(s) => self.check_output(&s.subquery, index, outer),
             // These have the columns of their inputs.
             LogicalPlan::SubqueryAlias(_)
@@ -533,7 +526,7 @@ impl<'u> Origins<'u> {
             | LogicalPlan::RecursiveQuery(_) => plan
                 .inputs()
                 .into_iter()
-                .try_for_each(|i| self.check_output(i, index, scope.around_input())),
+                .try_for_each(|i| self.check_output(i, index, outer)),
             LogicalPlan::TableScan(_) | LogicalPlan::EmptyRelation(_) => Ok(()),
             _ => self.check_all(plan, outer),
         })
@@ -550,8 +543,8 @@ impl<'u> Origins<'u> {
                 self.check(expr, Some(&scope))?;
                 Ok(TreeNodeRecursion::Continue)
             })?;
-            for input in plan.inputs() {
-                self.check_all(input, scope.around_input())?;
+            for (i, input) in plan.inputs().into_iter().enumerate() {
+                self.check_all(input, scope.around_input(i))?;
             }
             Ok(())
         })
@@ -559,9 +552,9 @@ impl<'u> Origins<'u> {
 }
 
 fn refuse(name: &str) -> Result<()> {
-    not_impl_err!(
-        "{ARRAY_COMPARISON_REFUSAL} that is made with {name}, which can have another result in the engine that this SQL is for"
-    )
+    Err(array_refusal(format_args!(
+        " that is made with {name}, which can have another result in the engine that this SQL is for"
+    )))
 }
 
 fn subquery_of(expr: &Expr) -> Option<&Subquery> {
@@ -587,37 +580,117 @@ fn has_one_order(data_type: &DataType) -> bool {
     }
 }
 
-fn holds_empty_array(value: &ScalarValue) -> Result<bool> {
-    let array: &dyn Array = match value {
-        ScalarValue::List(a) => a.as_ref(),
-        ScalarValue::LargeList(a) => a.as_ref(),
-        ScalarValue::FixedSizeList(a) => a.as_ref(),
-        ScalarValue::ListView(a) => a.as_ref(),
-        ScalarValue::LargeListView(a) => a.as_ref(),
-        _ => return Ok(false),
-    };
-    if array.is_null(0) {
-        return Ok(false);
-    }
-    let elements = ScalarValue::convert_array_to_scalar_vec(array)?;
-    for element in elements.into_iter().flatten() {
-        if element.is_empty() {
-            return Ok(true);
-        }
-        for value in &element {
-            if holds_empty_array(value)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 fn has_array(data_type: &DataType) -> bool {
     match data_type {
         DataType::Struct(fields) => fields.iter().any(|f| has_array(f.data_type())),
         DataType::Dictionary(_, values) => has_array(values),
         // A map is a list of its entries.
         data_type => data_type.is_nested(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{Field, Schema};
+    use datafusion_expr::{
+        LogicalPlanBuilder, col, lit, logical_plan::table_scan, out_ref_col,
+    };
+    use datafusion_functions_nested::expr_fn::array_eq_any;
+
+    use super::*;
+    use crate::unparser::dialect::DuckDBDialect;
+
+    /// `t{i}`, for the row of `t{i - 1}` in the query around it.
+    fn table(i: usize) -> Result<LogicalPlanBuilder> {
+        let item = Field::new_list_field(DataType::Int64, true);
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("a", DataType::List(Arc::new(item)), true),
+        ]);
+        let table = table_scan(Some(format!("t{i}")), &schema, None)?;
+        let Some(outer) = i.checked_sub(1) else {
+            return Ok(table);
+        };
+        let outer = out_ref_col(DataType::Int64, format!("t{outer}.id"));
+        table.filter(col(format!("t{i}.id")).eq(outer))
+    }
+
+    fn lateral(plan: LogicalPlan) -> LogicalPlan {
+        LogicalPlan::Subquery(Subquery {
+            outer_ref_columns: plan.all_out_ref_exprs(),
+            subquery: Arc::new(plan),
+            spans: Default::default(),
+        })
+    }
+
+    fn searched(plan: LogicalPlan, last: usize) -> Result<usize> {
+        let array = col(format!("t{last}.a"));
+        let plan = LogicalPlanBuilder::from(plan)
+            .project([array_eq_any(array, lit(1i64))])?
+            .build()?;
+        let dialect = DuckDBDialect::new();
+        let unparser = Unparser::new(&dialect);
+        let mut origins = Origins::new(&unparser, Some(&plan));
+        origins.find_in_plan(&plan, None)?;
+        assert!(origins.has_comparison);
+        Ok(origins.searched)
+    }
+
+    #[test]
+    fn each_outer_column_of_lateral_joins_is_searched_in_one_scope() -> Result<()> {
+        for joins in [16, 32, 64, 128] {
+            // t0, LATERAL t1, LATERAL t2, ..
+            let mut chain = table(0)?;
+            for i in 1..=joins {
+                chain = chain.cross_join(lateral(table(i)?.build()?))?;
+            }
+            assert_eq!(searched(chain.build()?, joins)?, joins, "chain");
+
+            // t0, LATERAL (t1, LATERAL (t2, ..))
+            let mut nested = table(joins)?.build()?;
+            for i in (0..joins).rev() {
+                nested = table(i)?.cross_join(lateral(nested))?.build()?;
+            }
+            assert_eq!(searched(nested, joins)?, joins, "nested");
+        }
+        Ok(())
+    }
+
+    /// The text is in one place, so [`array_refusal`] is the only way to make an error with it.
+    /// `refusals_of_array_comparisons_have_the_text_that_callers_look_for` and
+    /// `any_over_an_array_that_would_not_replan_is_refused_for_datafusion` in
+    /// `core/tests/sql/unparser.rs` have a query for each call: add one with a new call.
+    #[test]
+    fn refusals_are_made_in_one_place() {
+        let sources = [
+            include_str!("array_origin.rs").split("mod tests").next(),
+            Some(include_str!("dialect.rs")),
+            Some(include_str!("expr.rs")),
+            Some(include_str!("mod.rs")),
+            Some(include_str!("plan.rs")),
+            Some(include_str!("replan.rs")),
+            Some(include_str!("utils.rs")),
+        ]
+        .map(Option::unwrap_or_default);
+        let count = |text: &str| -> usize {
+            sources.iter().map(|s| s.matches(text).count()).sum()
+        };
+        assert_eq!(count("\"= ANY or <> ALL over an array"), 1);
+        // The function itself, and its calls.
+        assert_eq!(count("array_refusal("), 1 + 13);
+    }
+
+    #[test]
+    fn a_column_of_a_derived_table_is_followed_in_each_scope_that_can_have_it()
+    -> Result<()> {
+        // The derived table `d` does not see the `t0` beside it, and reads the one of the
+        // query around the join. Which one is not known here.
+        let derived = table(1)?.build()?;
+        let inner = table(0)?.cross_join(derived)?.project([col("t1.a")])?;
+        let plan = table(0)?.cross_join(lateral(inner.build()?))?.build()?;
+        assert_eq!(searched(plan, 1)?, 2);
+        Ok(())
     }
 }

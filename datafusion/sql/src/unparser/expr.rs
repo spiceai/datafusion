@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::vec;
 
 use super::Unparser;
-use super::array_origin::{self, ARRAY_COMPARISON_REFUSAL};
+use super::array_origin;
 use super::dialect::{DistinctFromStyle, FloatLiteralStyle, IntervalStyle};
 use super::precedence::{
     binary, is_redundant_nesting, negate, operand_of, postfix_operand, predicate_operand,
@@ -107,8 +107,13 @@ impl Unparser<'_> {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == 0
             {
-                array_origin::check_expr(self, expr)?;
-                return self.with_own_render_state().render_expr_to_sql(expr);
+                let has_array_comparison = array_origin::check_expr(self, expr)?;
+                let sql = self.with_own_render_state().render_expr_to_sql(expr);
+                return if has_array_comparison {
+                    sql.map_err(array_origin::refusal_beside_comparison)
+                } else {
+                    sql
+                };
             }
             self.render_expr_to_sql(expr)
         })
@@ -233,9 +238,7 @@ impl Unparser<'_> {
                         } else if self.dialect.is_datafusion() {
                             self.scalar_function_to_sql(func_name, args)
                         } else {
-                            not_impl_err!(
-                                "{ARRAY_COMPARISON_REFUSAL} that is a scalar subquery"
-                            )
+                            Err(array_origin::array_refusal(" that is a scalar subquery"))
                         }
                     }
                     _ => self.scalar_function_to_sql(func_name, args),
@@ -867,10 +870,12 @@ impl Unparser<'_> {
     }
 
     fn array_to_sql(&self, elem: Vec<ast::Expr>) -> Result<ast::Expr> {
-        if elem.is_empty()
-            && !self.dialect.array_function_is_equivalent("make_array", &[])
-        {
-            return not_impl_err!("An empty array, which needs a type in this dialect");
+        // A dialect that does not have the comparison says nothing about arrays.
+        let knows = |name| self.dialect.array_function_is_equivalent(name, &[]);
+        if elem.is_empty() && knows("array_eq_any") && !knows("make_array") {
+            return Err(array_origin::array_refusal(
+                ", or an empty array, which needs a type in this dialect",
+            ));
         }
         Ok(ast::Expr::Array(Array {
             elem,

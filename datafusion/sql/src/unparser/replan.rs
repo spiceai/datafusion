@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! Plans the SQL for DataFusion again, with the tables and the functions of the plan it was
+//! written from.
+//!
+//! The optimizer makes names that no query can have, such as `__common_expr_1`, a name can
+//! be ambiguous in the SQL but not in the plan, and a name that a derived table hides can be
+//! found in the enclosing query.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, SchemaRef};
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{DFSchema, Result, TableReference, plan_err};
+use datafusion_expr::expr::{AggregateFunction, ScalarFunction};
+use datafusion_expr::logical_plan::builder::LogicalTableSource;
+use datafusion_expr::planner::{
+    ContextProvider, ExprPlanner, PlannerResult, RawDictionaryExpr,
+};
+use datafusion_expr::{
+    AggregateUDF, Expr, HigherOrderUDF, JoinType, LogicalPlan, ScalarUDF, TableSource,
+    WindowFunctionDefinition, WindowUDF,
+};
+use datafusion_functions_nested::planner::{FieldAccessPlanner, NestedFunctionPlanner};
+use sqlparser::ast;
+
+use super::{array_origin, plan::exists_outer_references};
+use crate::parser::DFParser;
+use crate::planner::SqlToRel;
+
+/// Refuses `sql` when DataFusion cannot plan it, or takes a column from another query than
+/// `plan` does.
+pub(super) fn check(plan: &LogicalPlan, sql: &ast::Statement) -> Result<()> {
+    let context = PlanContext::try_new(plan)?;
+    let planner = SqlToRel::new(&context);
+    let replanned = DFParser::parse_sql(&sql.to_string()).and_then(|statements| {
+        let mut references = 0;
+        for statement in statements {
+            references += outer_references(&planner.statement_to_plan(statement)?)?;
+        }
+        Ok(references)
+    });
+    let references = replanned.map_err(|e| {
+        array_origin::array_refusal(format_args!(
+            " in a query whose SQL DataFusion cannot plan again: {}",
+            e.strip_backtrace()
+        ))
+    })?;
+    if references != outer_references(plan)? {
+        return Err(array_origin::array_refusal(
+            " in a query whose SQL would take a column from another subquery",
+        ));
+    }
+    Ok(())
+}
+
+/// How many columns the subqueries of `plan` take from the queries around them, with the
+/// joins that are written as an `EXISTS`.
+fn outer_references(plan: &LogicalPlan) -> Result<usize> {
+    let mut count = 0;
+    let mut marks = vec![];
+    let mut read = HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Join(join) = node {
+            let references = exists_outer_references(join)?;
+            match join.join_type {
+                JoinType::LeftMark | JoinType::RightMark => {
+                    marks.push((join.schema.columns().pop(), references));
+                }
+                _ => count += references,
+            }
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                match e {
+                    Expr::OuterReferenceColumn(..) => count += 1,
+                    Expr::Column(column) => {
+                        read.insert(column.clone());
+                    }
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    // A mark that nothing reads is not written.
+    let read = marks
+        .into_iter()
+        .filter(|(mark, _)| mark.as_ref().is_some_and(|mark| read.contains(mark)));
+    Ok(count + read.map(|(_, references)| references).sum::<usize>())
+}
+
+/// The tables and the functions of a plan.
+struct PlanContext {
+    tables: HashMap<TableReference, Arc<dyn TableSource>>,
+    scalar: HashMap<String, Arc<ScalarUDF>>,
+    higher_order: HashMap<String, Arc<HigherOrderUDF>>,
+    aggregate: HashMap<String, Arc<AggregateUDF>>,
+    window: HashMap<String, Arc<WindowUDF>>,
+    planners: Vec<Arc<dyn ExprPlanner>>,
+    options: ConfigOptions,
+}
+
+impl PlanContext {
+    fn try_new(plan: &LogicalPlan) -> Result<Self> {
+        let mut context = Self {
+            tables: HashMap::new(),
+            scalar: HashMap::new(),
+            higher_order: HashMap::new(),
+            aggregate: HashMap::new(),
+            window: HashMap::new(),
+            planners: vec![],
+            options: ConfigOptions::default(),
+        };
+        plan.apply_with_subqueries(|node| {
+            match node {
+                LogicalPlan::TableScan(scan) => {
+                    context
+                        .tables
+                        .insert(scan.table_name.clone(), Arc::clone(&scan.source));
+                }
+                LogicalPlan::Dml(dml) => {
+                    context
+                        .tables
+                        .insert(dml.table_name.clone(), Arc::clone(&dml.target));
+                }
+                _ => {}
+            }
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    context.add_function(e);
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        context.planners = vec![
+            Arc::new(NestedFunctionPlanner),
+            Arc::new(FieldAccessPlanner),
+            Arc::new(StructPlanner(context.scalar.get("named_struct").cloned())),
+        ];
+        Ok(context)
+    }
+
+    fn add_function(&mut self, expr: &Expr) {
+        match expr {
+            Expr::ScalarFunction(ScalarFunction { func, .. }) => {
+                self.scalar
+                    .insert(func.name().to_string(), Arc::clone(func));
+            }
+            Expr::HigherOrderFunction(f) => {
+                self.higher_order
+                    .insert(f.func.name().to_string(), Arc::clone(&f.func));
+            }
+            Expr::AggregateFunction(AggregateFunction { func, .. }) => {
+                self.aggregate
+                    .insert(func.name().to_string(), Arc::clone(func));
+            }
+            Expr::WindowFunction(window) => match &window.fun {
+                WindowFunctionDefinition::AggregateUDF(func) => {
+                    self.aggregate
+                        .insert(func.name().to_string(), Arc::clone(func));
+                }
+                WindowFunctionDefinition::WindowUDF(func) => {
+                    self.window
+                        .insert(func.name().to_string(), Arc::clone(func));
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+impl ContextProvider for PlanContext {
+    fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>> {
+        match self.tables.get(&name) {
+            Some(table) => Ok(Arc::clone(table)),
+            None => plan_err!("table '{name}' not found"),
+        }
+    }
+
+    fn create_cte_work_table(
+        &self,
+        _name: &str,
+        schema: SchemaRef,
+    ) -> Result<Arc<dyn TableSource>> {
+        Ok(Arc::new(LogicalTableSource::new(schema)))
+    }
+
+    fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
+        &self.planners
+    }
+
+    fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
+        self.scalar.get(name).cloned()
+    }
+
+    fn get_higher_order_meta(&self, name: &str) -> Option<Arc<HigherOrderUDF>> {
+        self.higher_order.get(name).cloned()
+    }
+
+    fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
+        self.aggregate.get(name).cloned()
+    }
+
+    fn get_window_meta(&self, name: &str) -> Option<Arc<WindowUDF>> {
+        self.window.get(name).cloned()
+    }
+
+    fn get_variable_type(&self, _variable_names: &[String]) -> Option<DataType> {
+        None
+    }
+
+    fn options(&self) -> &ConfigOptions {
+        &self.options
+    }
+
+    fn udf_names(&self) -> Vec<String> {
+        self.scalar.keys().cloned().collect()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.higher_order.keys().cloned().collect()
+    }
+
+    fn udaf_names(&self) -> Vec<String> {
+        self.aggregate.keys().cloned().collect()
+    }
+
+    fn udwf_names(&self) -> Vec<String> {
+        self.window.keys().cloned().collect()
+    }
+}
+
+/// Plans `{'a': 1}` with the function of the plan it was written from.
+#[derive(Debug)]
+struct StructPlanner(Option<Arc<ScalarUDF>>);
+
+impl ExprPlanner for StructPlanner {
+    fn plan_dictionary_literal(
+        &self,
+        expr: RawDictionaryExpr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<RawDictionaryExpr>> {
+        let Some(named_struct) = &self.0 else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        let args = expr.keys.into_iter().zip(expr.values);
+        let args = args.flat_map(|(key, value)| [key, value]).collect();
+        Ok(PlannerResult::Planned(named_struct.call(args)))
+    }
+}

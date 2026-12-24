@@ -13,6 +13,7 @@ use super::{
         TableRelationBuilder, TableWithJoinsBuilder, is_numbered_alias,
         renumbered_derived_table_alias,
     },
+    replan,
     rewrite::{
         TableAliasRewriter, inject_column_aliases_into_subquery, normalize_union_schema,
         remove_dangling_qualifier, requalify_column_onto_derived_table,
@@ -560,12 +561,21 @@ impl Unparser<'_> {
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
         {
-            array_origin::check_plan(self, plan)?;
-            let unparser = self.with_own_render_state();
+            let has_array_comparison = array_origin::check_plan(self, plan)?;
+            let mut unparser = self.with_own_render_state();
+            unparser.is_replanned = has_array_comparison && self.dialect.is_datafusion();
             let _ = unparser
                 .statement_names
                 .set(unparser.statement_names_of(plan)?);
-            return unparser.render_statement(plan);
+            let sql = unparser.render_statement(plan);
+            if !has_array_comparison {
+                return sql;
+            }
+            let sql = sql.map_err(array_origin::refusal_beside_comparison)?;
+            if unparser.is_replanned {
+                replan::check(plan, &sql)?;
+            }
+            return Ok(sql);
         }
         self.render_statement(plan)
     }
@@ -5665,6 +5675,7 @@ impl Unparser<'_> {
                             }
                         }
                         if let Some(projection) = left_projection {
+                            self.refuse_key_read_as_a_column(&projection, join)?;
                             select.projection(projection);
                         }
                     }
@@ -8260,6 +8271,7 @@ impl Unparser<'_> {
         } else {
             ast::Expr::value(ast::Value::Number("1".to_string(), false))
         };
+        self.refuse_key_read_as_a_column(&select.projection, join)?;
         select.projection = vec![ast::SelectItem::UnnamedExpr(output)];
         select.distinct = None;
 
@@ -8293,6 +8305,46 @@ impl Unparser<'_> {
 
         query_builder.body(Box::new(SetExpr::Select(select)));
         Ok(query_builder.build()?)
+    }
+
+    /// Refuses a key of `join` that names a computed output in `items`, the `SELECT` list
+    /// beside the `WHERE` that reads the key. No output is in scope there, so the key is a
+    /// column of the same name, or none.
+    ///
+    /// Other statements are written as they were (spiceai/spiceai#13469).
+    fn refuse_key_read_as_a_column(
+        &self,
+        items: &[ast::SelectItem],
+        join: &Join,
+    ) -> Result<()> {
+        if !self.is_replanned {
+            return Ok(());
+        }
+        let on = join.on.iter().flat_map(|(left, right)| [left, right]);
+        let keys: HashSet<&str> = on
+            .chain(&join.filter)
+            .flat_map(|key| key.column_refs())
+            .map(|column| column.name.as_str())
+            .collect();
+        for item in items {
+            let ast::SelectItem::ExprWithAlias { expr, alias } = item else {
+                continue;
+            };
+            let column = match expr {
+                ast::Expr::Identifier(column) => Some(column),
+                ast::Expr::CompoundIdentifier(path) => path.last(),
+                _ => None,
+            };
+            if column.is_none_or(|column| column.value != alias.value)
+                && keys.contains(alias.value.as_str())
+            {
+                return Err(array_origin::array_refusal(format_args!(
+                    " in a query with an EXISTS-style join on {}, which its SQL computes in the SELECT list and cannot read in the WHERE clause",
+                    alias.value
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Wraps a non-SELECT set expression (e.g. a `UNION`) as an unaliased
@@ -9985,6 +10037,45 @@ fn not_in_key_match(left: &Expr, right: &Expr) -> Expr {
         .eq(right.clone())
         .or(left.clone().is_null())
         .or(right.clone().is_null())
+}
+
+/// How many columns of the enclosing query [`Unparser::build_exists_subquery`] writes for
+/// `join`.
+pub(super) fn exists_outer_references(join: &Join) -> Result<usize> {
+    let swapped = match join.join_type {
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => false,
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => true,
+        _ => return Ok(0),
+    };
+    let probe = if swapped { &join.right } else { &join.left };
+    let columns = |expr: &Expr, is_probe: &dyn Fn(&Column) -> bool| {
+        let mut count = 0;
+        expr.apply(|e| {
+            if let Expr::Column(column) = e
+                && is_probe(column)
+            {
+                count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok::<_, DataFusionError>(count)
+    };
+    let value_keys = join.null_aware_value_key_count()?;
+    let mut count = 0;
+    for (i, key) in join.on.iter().enumerate() {
+        let (value, _) = Unparser::probe_and_build_keys(join, key);
+        // `IN` compares its value outside the subquery, `not_in_key_match` reads it twice.
+        let written = match value_keys {
+            1 if i == 0 => 0,
+            keys if i < keys => 2,
+            _ => 1,
+        };
+        count += written * columns(value, &|_| true)?;
+    }
+    if let Some(filter) = &join.filter {
+        count += columns(filter, &|column| probe.schema().has_column(column))?;
+    }
+    Ok(count)
 }
 
 /// How many relations of each name `plan` introduces, keyed by `key`: its scans

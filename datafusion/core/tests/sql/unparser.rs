@@ -1449,7 +1449,7 @@ const EQ_ANY_QUERIES: [&str; 28] = [
 async fn unparse_eq_any(
     ctx: &SessionContext,
     dialect: &dyn Dialect,
-) -> Result<Vec<(&'static str, [String; 2], Vec<String>)>> {
+) -> Result<Vec<(&'static str, Vec<String>, Vec<String>)>> {
     ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, y BIGINT, a BIGINT[]) AS VALUES (1, 1, 1, [1, NULL]), (2, NULL, 5, [3, NULL]), (3, 2, NULL, []), (4, 7, 2, NULL)")
         .await?
         .collect()
@@ -1462,10 +1462,16 @@ async fn unparse_eq_any(
         }
         let plan = ctx.sql(query).await?.into_unoptimized_plan();
         let optimized = ctx.state().optimize(&plan)?;
-        let sql = [
-            unparser.plan_to_sql(&plan)?.to_string(),
-            unparser.plan_to_sql(&optimized)?.to_string(),
-        ];
+        let mut sql = vec![unparser.plan_to_sql(&plan)?.to_string()];
+        // The optimizer gives an expression that is read twice a name that is reserved in
+        // DataFusion.
+        if dialect.is_datafusion() && format!("{optimized}").contains("__common_expr") {
+            let error = unparser.plan_to_sql(&optimized).expect_err(query);
+            let error = error.strip_backtrace();
+            assert!(error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON), "{error}");
+        } else {
+            sql.push(unparser.plan_to_sql(&optimized)?.to_string());
+        }
         queries.push((query, sql, csv_rows(ctx, query).await?));
     }
     Ok(queries)
@@ -1475,10 +1481,7 @@ async fn unparse_eq_any(
 async fn eq_any_with_a_null_round_trips() -> Result<()> {
     let ctx = SessionContext::new();
     for (query, unparsed, rows) in unparse_eq_any(&ctx, &DefaultDialect {}).await? {
-        let [plan, optimized] = unparsed;
-        // The optimizer gives an expression that is read twice a name that is reserved here.
-        let optimized = (!optimized.contains("__common_expr")).then_some(optimized);
-        for sql in std::iter::once(plan).chain(optimized) {
+        for sql in unparsed {
             let actual = csv_rows(&ctx, &sql).await;
             assert!(
                 actual.as_ref().is_ok_and(|r| *r == rows),
@@ -1891,6 +1894,30 @@ async fn refusals_of_array_comparisons_have_the_text_that_callers_look_for() -> 
             "SELECT 1 = ANY(array_agg(id)) AS r, count(u) AS n FROM (SELECT id, generate_series(1, x) AS u FROM t) z",
             &both[1..],
         ),
+        (
+            "SELECT unnest(NULL::BIGINT[]) AS u FROM t WHERE x = ANY(a)",
+            &both[1..],
+        ),
+        (
+            "SELECT array_eq_any([CAST(array_length(CASE WHEN random() < 0.5 THEN a END) AS BIGINT)], x) AS r FROM t",
+            &both[1..],
+        ),
+        (
+            "SELECT array_eq_any([true, false], array_has(a, CAST(random() AS BIGINT))) AS r FROM t",
+            &both[1..],
+        ),
+        ("SELECT x = ANY(a) AS r, a::VARCHAR[] AS s FROM t", both),
+        // Also without a comparison, for what this dialect alone refuses.
+        ("SELECT [] AS s", &both[1..]),
+        ("SELECT generate_series(1, x) AS s FROM t", &both[1..]),
+        (
+            "SELECT array_length(CASE WHEN random() < 0.5 THEN a END) AS s FROM t",
+            &both[1..],
+        ),
+        (
+            "SELECT array_has(a, CAST(random() AS BIGINT)) AS s FROM t",
+            &both[1..],
+        ),
     ] {
         let plan = ctx.sql(query).await?.into_optimized_plan()?;
         for dialect in dialects {
@@ -2016,13 +2043,164 @@ async fn any_over_every_array_is_written_for_datafusion() -> Result<()> {
         let rows = csv_rows(&ctx, query).await?;
         let plan = ctx.sql(query).await?.into_unoptimized_plan();
         for plan in [ctx.state().optimize(&plan)?, plan] {
-            let sql = unparser.plan_to_sql(&plan)?.to_string();
             // The planner reserves the names that the optimizer gives.
-            if !sql.contains("__common_expr") {
-                assert_eq!(csv_rows(&ctx, &sql).await?, rows, "{query}\n{sql}");
+            if format!("{plan}").contains("__common_expr") {
+                let error = unparser.plan_to_sql(&plan).expect_err(query);
+                let error = error.strip_backtrace();
+                assert!(error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON), "{error}");
+                assert!(error.contains("reserved DataFusion column name"), "{error}");
+                continue;
+            }
+            let sql = unparser.plan_to_sql(&plan)?.to_string();
+            assert_eq!(csv_rows(&ctx, &sql).await?, rows, "{query}\n{sql}");
+        }
+    }
+    Ok(())
+}
+
+/// SQL for DataFusion that it would plan as another query, or not at all, is refused. The
+/// caller then evaluates the plan.
+#[tokio::test]
+async fn any_over_an_array_that_would_not_replan_is_refused_for_datafusion() -> Result<()>
+{
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, a BIGINT[], b BIGINT[]) AS VALUES (1, 1, [1, NULL], [2]), (2, 3, [2, NULL], [4]), (5, 2, [1, 3], [2])")
+        .await?
+        .collect()
+        .await?;
+    let unparser = Unparser::default();
+    let flags = "(SELECT true AS flag, [false] AS flags) u";
+    let key = "which its SQL computes in the SELECT list";
+    for (query, raw, optimized) in [
+        (
+            format!("SELECT x = ANY(a) AS r FROM t INTERSECT SELECT flag = ANY(flags) AS flag FROM {flags}"),
+            Some(key),
+            Some(key),
+        ),
+        (
+            format!("SELECT x = ANY(a) AS r FROM t INTERSECT SELECT flag <> ALL(flags) AS flag FROM {flags}"),
+            Some(key),
+            Some(key),
+        ),
+        (
+            format!("SELECT x = ANY(a) AS r FROM t EXCEPT SELECT flag = ANY(flags) AS flag FROM {flags}"),
+            Some(key),
+            Some(key),
+        ),
+        // The comparison is kept, and the key beside it is lost.
+        (
+            "SELECT x = 1 AS r FROM t WHERE x = ANY(a) INTERSECT SELECT NOT flag AS flag FROM (SELECT true AS flag) u".to_string(),
+            Some(key),
+            Some(key),
+        ),
+        // The key of the left side is a column of `t` too.
+        (
+            "SELECT id = ANY(a) AS x FROM t INTERSECT SELECT flag FROM (SELECT true AS flag) u".to_string(),
+            Some(key),
+            None,
+        ),
+        // `s.x` below the inner derived table is the one of the outer query.
+        (
+            "SELECT id, x = ANY(a) AS r FROM t s WHERE x IN (SELECT id AS id FROM t s WHERE x = ANY(b))".to_string(),
+            None,
+            Some("take a column from another subquery"),
+        ),
+        (
+            "SELECT id, x = ANY(a) AS r FROM (SELECT DISTINCT ON (x) * FROM t ORDER BY x, a, id) s".to_string(),
+            None,
+            Some("cannot plan again: Schema error"),
+        ),
+        // The same names on both sides, a mark that is not read, and a correlated subquery.
+        (
+            "SELECT x FROM t WHERE x = ANY(a) INTERSECT SELECT x FROM t WHERE id > 1 OR x <> ALL(b)".to_string(),
+            None,
+            None,
+        ),
+        (
+            "SELECT x = ANY(a) AS r FROM (SELECT * FROM t WHERE x < ANY (SELECT id FROM t)) s".to_string(),
+            None,
+            None,
+        ),
+        (
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE t.x = ANY(s.b))".to_string(),
+            None,
+            None,
+        ),
+        (
+            "SELECT x = ANY(a) AS r, {'k': x} AS s, sum(x) OVER (PARTITION BY id) AS w FROM t".to_string(),
+            None,
+            None,
+        ),
+    ] {
+        let rows = sorted_lines(&ctx, &query).await?;
+        let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+        for (plan, refused) in
+            [(ctx.state().optimize(&plan)?, optimized), (plan, raw)]
+        {
+            match (unparser.plan_to_sql(&plan), refused) {
+                (Ok(sql), None) => {
+                    let sql = sql.to_string();
+                    assert_eq!(sorted_lines(&ctx, &sql).await?, rows, "{query}\n{sql}");
+                }
+                (Err(error), Some(refused)) => {
+                    let error = error.strip_backtrace();
+                    assert!(error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON), "{error}");
+                    assert!(error.contains(refused), "{query}\n{error}");
+                }
+                (sql, _) => panic!("{query}\n{plan}\n{sql:?}"),
             }
         }
     }
+    Ok(())
+}
+
+/// Queries without a comparison over an array are written as before there was a guard: only
+/// PostgreSQL cannot have `ARRAY[]`.
+#[tokio::test]
+async fn arrays_without_a_comparison_are_written() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (x BIGINT, a BIGINT[]) AS VALUES (1, [1, NULL])")
+        .await?
+        .collect()
+        .await?;
+    let custom = CustomDialectBuilder::new().build();
+    for dialect in [
+        &DefaultDialect {} as &dyn Dialect,
+        &DuckDBDialect::new(),
+        &MySqlDialect {},
+        &SqliteDialect {},
+        &BigQueryDialect {},
+        &SnowflakeDialect::new(),
+        &custom,
+        &OtherDialect {},
+        &PostgreSqlDialect {},
+    ] {
+        let is_postgres = dialect.use_array_keyword_for_array_literals();
+        for (query, expected, is_empty) in [
+            ("SELECT [] AS v", "[]", true),
+            ("SELECT coalesce(a, []) AS v FROM t", "[]", true),
+            ("SELECT [1, 2]::BIGINT[2] AS v", "[1, 2]", false),
+            ("SELECT [[1, 2]]::BIGINT[2][] AS v", "[1, 2]", false),
+        ] {
+            let plan = ctx.sql(query).await?.into_optimized_plan()?;
+            let sql = Unparser::new(dialect).plan_to_sql(&plan);
+            if is_postgres && is_empty {
+                let error = sql.expect_err(query).strip_backtrace();
+                assert!(error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON), "{error}");
+            } else {
+                let sql = sql?.to_string();
+                assert!(sql.contains(expected), "{query}\n{sql}");
+            }
+        }
+    }
+    // A comparison beside the array of a fixed size is written too.
+    let query = "SELECT x = ANY(a) AS r, [1, 2]::BIGINT[2] AS v FROM t";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let postgres = Unparser::new(&PostgreSqlDialect {}).plan_to_sql(&plan)?;
+    assert_eq!(
+        postgres.to_string(),
+        r#"SELECT "t"."x" = ANY("t"."a") AS "r", ARRAY[1, 2] AS "v" FROM "t""#
+    );
     Ok(())
 }
 

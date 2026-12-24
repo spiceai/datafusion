@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use super::array_origin::ARRAY_COMPARISON_REFUSAL;
+use super::array_origin;
 use super::{
     Unparser, utils::bigquery_array_element_to_sql, utils::bigquery_date_trunc_to_sql,
     utils::bigquery_filtered_aggregate_to_sql, utils::bigquery_percentile_to_sql,
@@ -469,6 +469,9 @@ pub trait Dialect: Send + Sync {
     /// dialect that wraps another one has to forward this. Add a function only after a
     /// comparison of its results, with NULL, empty and nested arrays, elements that are NULL
     /// or `-0.0`, and arguments out of range. SQL that fails there counts as another result.
+    ///
+    /// `make_array` without arguments is an empty array. A dialect with `array_eq_any` but
+    /// without it refuses each `[]`, also in a query without a comparison.
     fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
         false
     }
@@ -940,9 +943,9 @@ impl Dialect for PostgreSqlDialect {
     ) -> Result<Option<ast::Expr>> {
         // A set-returning function there: it makes rows, also of the columns beside it.
         if func_name == "generate_series" {
-            return not_impl_err!(
-                "generate_series as an array in PostgreSQL, which returns a row for each element"
-            );
+            return Err(array_origin::array_refusal(
+                ", or generate_series as an array in PostgreSQL, which returns a row for each element",
+            ));
         }
 
         if func_name == "array_has" {
@@ -973,9 +976,9 @@ impl PostgreSqlDialect {
         array: &Expr,
     ) -> Result<Option<ast::Expr>> {
         if is_volatile_over(array, &[])? {
-            return not_impl_err!(
-                "array_length of a volatile array in PostgreSQL, which would read the array twice"
-            );
+            return Err(array_origin::array_refusal(
+                ", or array_length of a volatile array in PostgreSQL, which would read the array twice",
+            ));
         }
         let array = || unparser.expr_to_sql_with_nesting(array);
         let first = ast::Expr::value(ast::Value::Number("1".to_string(), false));
@@ -1018,9 +1021,9 @@ impl PostgreSqlDialect {
             return Ok(Some(ast::Expr::Nested(Box::new(found))));
         }
         if is_volatile_over(needle, &[])? {
-            return not_impl_err!(
-                "array_has with a volatile element in PostgreSQL, which would read the element twice"
-            );
+            return Err(array_origin::array_refusal(
+                ", or array_has with a volatile element in PostgreSQL, which would read the element twice",
+            ));
         }
         let mut condition = unparser.expr_to_sql(&needle.clone().is_not_null())?;
         if needle.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))? {
@@ -1339,9 +1342,9 @@ impl Dialect for DuckDBDialect {
 /// false for a NULL array.
 fn duckdb_eq_any(array: &Expr, element: &Expr) -> Result<Expr> {
     if is_volatile_over(array, &[])? {
-        return not_impl_err!(
-            "{ARRAY_COMPARISON_REFUSAL} that is volatile, which the SQL for DuckDB would read more than once"
-        );
+        return Err(array_origin::array_refusal(
+            " that is volatile, which the SQL for DuckDB would read more than once",
+        ));
     }
     let has_null = array_position_udf()
         .call(vec![array.clone(), lit(ScalarValue::Null)])
