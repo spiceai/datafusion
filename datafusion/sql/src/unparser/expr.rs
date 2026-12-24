@@ -866,8 +866,17 @@ impl Unparser<'_> {
             .iter()
             .map(|e| self.expr_to_sql_with_nesting(e))
             .collect::<Result<Vec<_>>>()?;
+        self.array_to_sql(args)
+    }
+
+    fn array_to_sql(&self, elem: Vec<ast::Expr>) -> Result<ast::Expr> {
+        if elem.is_empty()
+            && !self.dialect.array_function_is_equivalent("make_array", &[])
+        {
+            return not_impl_err!("An empty array, which needs a type in this dialect");
+        }
         Ok(ast::Expr::Array(Array {
-            elem: args,
+            elem,
             named: self.dialect.use_array_keyword_for_array_literals(),
         }))
     }
@@ -893,10 +902,7 @@ impl Unparser<'_> {
     pub(super) fn unnest_array_to_sql(&self, array: &Expr) -> Result<ast::Expr> {
         match array {
             Expr::Literal(value, _) if value.is_null() && value.data_type().is_list() => {
-                Ok(ast::Expr::Array(Array {
-                    elem: vec![],
-                    named: self.dialect.use_array_keyword_for_array_literals(),
-                }))
+                self.array_to_sql(vec![])
             }
             Expr::Alias(alias) => self.unnest_array_to_sql(&alias.expr),
             _ => self.expr_to_sql(array),
@@ -910,10 +916,7 @@ impl Unparser<'_> {
             elem.push(self.scalar_to_sql(&value)?);
         }
 
-        Ok(ast::Expr::Array(Array {
-            elem,
-            named: self.dialect.use_array_keyword_for_array_literals(),
-        }))
+        self.array_to_sql(elem)
     }
 
     fn array_element_to_sql(&self, args: &[Expr]) -> Result<ast::Expr> {

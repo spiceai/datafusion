@@ -1457,6 +1457,9 @@ async fn unparse_eq_any(
     let unparser = Unparser::new(dialect);
     let mut queries = vec![];
     for query in EQ_ANY_QUERIES {
+        if query.contains("ARRAY[ARRAY") && !dialect.supports_any_over_nested_arrays() {
+            continue;
+        }
         let plan = ctx.sql(query).await?.into_unoptimized_plan();
         let optimized = ctx.state().optimize(&plan)?;
         let sql = [
@@ -1472,10 +1475,10 @@ async fn unparse_eq_any(
 async fn eq_any_with_a_null_round_trips() -> Result<()> {
     let ctx = SessionContext::new();
     for (query, unparsed, rows) in unparse_eq_any(&ctx, &DefaultDialect {}).await? {
-        // The optimizer writes the argument of `coalesce` twice, so it gives it a name
-        // that is reserved here.
-        let plans = if query.contains("coalesce(") { 1 } else { 2 };
-        for sql in unparsed.into_iter().take(plans) {
+        let [plan, optimized] = unparsed;
+        // The optimizer gives an expression that is read twice a name that is reserved here.
+        let optimized = (!optimized.contains("__common_expr")).then_some(optimized);
+        for sql in [plan].into_iter().chain(optimized) {
             let actual = csv_rows(&ctx, &sql).await;
             assert!(
                 actual.as_ref().is_ok_and(|r| *r == rows),
@@ -1516,11 +1519,8 @@ async fn eq_any_is_the_operator_except_in_duckdb() -> Result<()> {
 #[tokio::test]
 async fn unnest_of_a_null_array_round_trips() -> Result<()> {
     let ctx = SessionContext::new();
-    let dialects: [Box<dyn Dialect>; 3] = [
-        Box::new(DefaultDialect {}),
-        Box::new(DuckDBDialect::new()),
-        Box::new(PostgreSqlDialect {}),
-    ];
+    let dialects: [Box<dyn Dialect>; 2] =
+        [Box::new(DefaultDialect {}), Box::new(DuckDBDialect::new())];
     for query in [
         "SELECT count(*) AS n FROM (SELECT unnest(NULL::bigint[]) AS u) s",
         "SELECT count(u) AS n FROM (SELECT unnest(NULL::bigint[]) AS u) s",
@@ -1534,6 +1534,9 @@ async fn unnest_of_a_null_array_round_trips() -> Result<()> {
                 .to_string();
             assert_eq!(csv_rows(&ctx, &sql).await?, ["0"], "{query}\n{sql}");
         }
+        // PostgreSQL cannot determine the type of `ARRAY[]`.
+        let sql = Unparser::new(&PostgreSqlDialect {}).plan_to_sql(&plan);
+        sql.expect_err(query);
     }
     Ok(())
 }
@@ -1600,10 +1603,13 @@ async fn any_over_an_array_that_duckdb_makes_differently_is_refused() -> Result<
         "SELECT 'ab' = ANY(string_to_array(w, NULL)) AS r FROM t",
         "SELECT 1 = ANY(flatten([a])) AS r FROM t",
         "SELECT 1 = ANY(greatest(a, [x])) AS r FROM t",
-        // The comparison would be `2 = ..` after it is simplified.
-        "SELECT 2 = ANY([coalesce(array_length(array_distinct(a))::BIGINT, 1)]) AS r FROM t",
-        "SELECT [1] = ANY([coalesce(array_distinct(a), [1])]) AS r FROM t",
-        "SELECT 2 = ANY([coalesce((SELECT max(array_length(array_distinct(a)))::BIGINT FROM t), 1)]) AS r FROM t",
+        "SELECT 1 = ANY(array_concat([a], a)[1]) AS r FROM t",
+        "SELECT true <> ALL([array_has(a, x), NULL]) AS r FROM t",
+        "SELECT true <> ALL([array_has_any(a, a), NULL]) AS r FROM t",
+        "SELECT true <> ALL([array_position(a, x) = 1, NULL]) AS r FROM t",
+        "SELECT 1 <> ALL([array_length(a, 2)::BIGINT, NULL]) AS r FROM t",
+        "SELECT 1 <> ALL(CASE WHEN a < [x] THEN a END) AS r FROM t",
+        "SELECT 1 = ANY(coalesce(nullif(a, [x]), [1])) AS r FROM t",
         // Another node of the plan makes the array.
         "SELECT 3 = ANY(d) AS r FROM (SELECT array_distinct(a) AS d FROM t LIMIT 1) s",
         "SELECT 3 = ANY(d) AS r FROM (SELECT a AS d FROM t UNION ALL SELECT array_distinct(a) FROM t) s",
@@ -1615,25 +1621,55 @@ async fn any_over_an_array_that_duckdb_makes_differently_is_refused() -> Result<
         "SELECT 3 = ANY(coalesce((SELECT array_distinct(a) FROM t), [1])) AS r",
         "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE t.id = ANY(array_distinct(s.a)))",
         "SELECT d FROM (SELECT id, array_distinct(a) AS d FROM t) s WHERE EXISTS (SELECT 1 FROM t WHERE t.x = ANY(s.d))",
+        // A function decides which rows the array comes from. A filter counts also when each
+        // row has its own array.
+        "SELECT 3 = ANY(a) AS r FROM (SELECT a, array_distinct(a) AS d FROM t) s WHERE array_length(d) > 1",
+        "SELECT 1 <> ALL(coalesce((SELECT [1] FROM t WHERE array_length(array_distinct(a)) = 2), [2])) AS r",
+        "SELECT 1 = ANY(coalesce((SELECT a FROM t ORDER BY array_length(array_distinct(a)), id LIMIT 1), [2])) AS r",
+        "SELECT 1 = ANY(coalesce((SELECT a FROM t ORDER BY a, id LIMIT 1), [2])) AS r",
+        "SELECT 1 <> ALL(array_agg(id)) AS r FROM t WHERE array_length(array_distinct(a)) = 2",
+        "SELECT 1 <> ALL(array_agg(id)) AS r FROM t GROUP BY array_length(array_distinct(a))",
+        "SELECT 1 <> ALL(array_agg(id) FILTER (WHERE array_length(array_distinct(a)) = 2)) AS r FROM t",
+        "SELECT 1 <> ALL(array_agg(id ORDER BY a)) AS r FROM t",
+        "SELECT 2 <> ALL(r.a) AS v FROM t l LEFT JOIN t r ON l.id = r.id AND array_length(array_distinct(l.a)) = 2",
+        "SELECT 1 = ANY(d) AS r FROM (SELECT array_agg(id) OVER (ORDER BY id) AS d FROM t WHERE array_length(array_distinct(a)) = 2) s",
+        "SELECT 1 = ANY(d) AS r FROM (SELECT array_agg(u) AS d FROM (SELECT unnest(array_distinct(a)) AS u FROM t) s) s",
+        "SELECT 1 = ANY(d) AS r FROM (SELECT array_agg(id) AS d FROM (SELECT DISTINCT id, array_distinct(a) FROM t) s) s",
+        "SELECT 1 = ANY(d) AS r FROM (SELECT array_agg(id) AS d FROM t WHERE x IN (SELECT x FROM t WHERE array_length(array_distinct(a)) = 2)) s",
+    ];
+    // The optimizer makes these a comparison without an array, and it is written as if the
+    // query had that one. Whoever pushes the query down has to know `array_distinct`.
+    let simplified = [
+        "SELECT 2 = ANY([coalesce(array_length(array_distinct(a))::BIGINT, 1)]) AS r FROM t",
+        "SELECT 2 <> ALL([coalesce(array_length(array_distinct(a))::BIGINT, 1)]) AS r FROM t",
+        "SELECT [1] = ANY([coalesce(array_distinct(a), [1])]) AS r FROM t",
+        "SELECT 2 = ANY([coalesce((SELECT max(array_length(array_distinct(a)))::BIGINT FROM t), 1)]) AS r FROM t",
     ];
     let written = [
         "SELECT array_distinct(a) AS r FROM t",
         // The comparison does not read the other array.
         "SELECT array_position(a, NULL) AS p, array_length(array_distinct([id])) AS d FROM t",
         "SELECT 3 = ANY(a) AS r, array_distinct(a) AS d FROM t",
-        "SELECT 3 = ANY(a) AS r FROM (SELECT a, array_distinct(a) AS d FROM t) s WHERE array_length(d) > 1",
+        "SELECT 3 = ANY(a) AS r FROM (SELECT a, array_distinct(a) AS d FROM t) s",
         "SELECT array_length(array_distinct(a))::BIGINT = ANY(a) AS r FROM t",
         "SELECT 3 = ANY(array_append(a, 4)) AS r FROM t",
-        "SELECT 3 = ANY(a || [x]) AS r FROM t",
         "SELECT 3 = ANY(array_resize(a, 3)) AS r FROM t",
         "SELECT 3 = ANY(array_pop_back(array_slice(a, 1, 2))) AS r FROM t",
         "SELECT 3 = ANY(a[1:2]) AS r FROM t",
         "SELECT 3 = ANY(d) AS r FROM (SELECT array_agg(x) AS d FROM t) s",
         "SELECT 3 = ANY([abs(x), id, NULL]) AS r FROM t",
         "SELECT 3 = ANY(a[1:2]) AND 'AB' = ANY([upper(w), NULL]) AS r FROM t",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT array_agg(x ORDER BY id) AS d FROM t WHERE array_length(a) = 2 AND a = [1, NULL]) s",
+        "SELECT 3 = ANY(array_append(range(1, x), 5)) AS r FROM t",
     ];
     let duckdb = DuckDBDialect::new();
     let unparser = Unparser::new(&duckdb);
+    for query in simplified {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        unparser.plan_to_sql(&plan).expect_err(query);
+        let sql = unparser.plan_to_sql(&ctx.state().optimize(&plan)?)?;
+        assert!(!sql.to_string().contains("array_has"), "{query}\n{sql}");
+    }
     for (query, is_refused) in refused
         .map(|q| (q, true))
         .into_iter()
@@ -1684,6 +1720,50 @@ async fn array_has_in_postgres_is_not_any() -> Result<()> {
         for plan in [ctx.state().optimize(&plan)?, plan] {
             let sql = unparser.plan_to_sql(&plan)?.to_string();
             assert_eq!(csv_rows(&ctx, &sql).await?, rows, "{query}\n{sql}");
+        }
+    }
+    Ok(())
+}
+
+/// PostgreSQL has no array of arrays, and `ARRAY[]` has no type.
+#[tokio::test]
+async fn arrays_that_postgres_does_not_have_are_refused() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (x BIGINT, a BIGINT[]) AS VALUES (1, [1, NULL])")
+        .await?
+        .collect()
+        .await?;
+    let dialect = PostgreSqlDialect {};
+    for (query, expected) in [
+        ("SELECT [1] <> ALL([a]) AS r FROM t", Err("array of arrays")),
+        (
+            "SELECT a <> ALL([[]::BIGINT[]]) AS r FROM t",
+            Err("array of arrays"),
+        ),
+        (
+            "SELECT a = ANY([[x], a]) AS r FROM t",
+            Err("array of arrays"),
+        ),
+        (
+            "SELECT x = ANY(coalesce(a, [])) AS r FROM t",
+            Err("make_array"),
+        ),
+        ("SELECT a <> [] AS r FROM t", Err("needs a type")),
+        (
+            "SELECT x <> ALL(a) AS r FROM t",
+            Ok(
+                r#"SELECT CASE WHEN "t"."a" IS NULL THEN NULL WHEN (coalesce(array_length("t"."a", 1), cardinality("t"."a")) = 0) THEN true ELSE NOT ("t"."x" = ANY("t"."a")) END AS "r" FROM "t""#,
+            ),
+        ),
+    ] {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        let sql = Unparser::new(&dialect).plan_to_sql(&plan);
+        match expected {
+            Ok(expected) => assert_eq!(sql?.to_string(), expected),
+            Err(expected) => {
+                let error = sql.expect_err(query).strip_backtrace();
+                assert!(error.contains(expected), "{query}\n{error}");
+            }
         }
     }
     Ok(())

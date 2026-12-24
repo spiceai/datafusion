@@ -6,32 +6,48 @@
 //!
 //! An engine can return another array for the same function, with a NULL more or less, and
 //! `NOT (x = ANY (array))` then keeps other rows. The comparison is refused unless
-//! [`Dialect::array_function_is_equivalent`] knows each function the array is made with.
+//! [`Dialect::array_function_is_equivalent`] knows each function the array is made with,
+//! and each one that decides which rows the array comes from.
+//!
+//! This sees a comparison only while the plan has one. The optimizer simplifies
+//! `x = ANY (ARRAY[f(a)])` to `x = f(a)`, and then `f` is written as in any other query. An
+//! engine that pushes queries down has to know itself which functions it can push down.
 //!
 //! [`Dialect::array_function_is_equivalent`]: super::dialect::Dialect::array_function_is_equivalent
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, not_impl_err};
 use datafusion_expr::expr::{
-    AggregateFunction, Exists, HigherOrderFunction, InSubquery, ScalarFunction,
-    SetComparison,
+    AggregateFunction, Between, BinaryExpr, Exists, HigherOrderFunction, InSubquery,
+    ScalarFunction, SetComparison,
 };
 use datafusion_expr::utils::merge_schema;
-use datafusion_expr::{Distinct, Expr, ExprSchemable, JoinType, LogicalPlan, Subquery};
+use datafusion_expr::{
+    Distinct, Expr, ExprSchemable, JoinType, LogicalPlan, Operator, Subquery,
+};
 
 use super::Unparser;
 
 /// The node that an expression belongs to, and the nodes around the subquery it is in.
-#[derive(Clone, Copy)]
 struct Scope<'a> {
     node: &'a LogicalPlan,
     outer: Option<&'a Scope<'a>>,
+    schema: OnceCell<DFSchema>,
 }
 
 impl<'a> Scope<'a> {
+    fn new(node: &'a LogicalPlan, outer: Option<&'a Scope<'a>>) -> Self {
+        Self {
+            node,
+            outer,
+            schema: OnceCell::new(),
+        }
+    }
+
     /// The scope around `input`. A `LATERAL` input reads the columns of its siblings.
     fn around(&'a self, input: &LogicalPlan) -> Option<&'a Scope<'a>> {
         if matches!(input, LogicalPlan::Subquery(_)) {
@@ -41,14 +57,18 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn schema(&self) -> Result<DFSchema> {
-        match self.node {
+    fn schema(&self) -> Result<&DFSchema> {
+        if let Some(schema) = self.schema.get() {
+            return Ok(schema);
+        }
+        let schema = match self.node {
             LogicalPlan::TableScan(scan) => DFSchema::try_from_qualified_schema(
                 scan.table_name.clone(),
                 &scan.source.schema(),
-            ),
-            node => Ok(merge_schema(&node.inputs())),
-        }
+            )?,
+            node => merge_schema(&node.inputs()),
+        };
+        Ok(self.schema.get_or_init(|| schema))
     }
 }
 
@@ -67,6 +87,8 @@ struct Origins<'u> {
     /// Outputs that were followed, by the address of the node and the index. A column can be
     /// read many times.
     followed: HashSet<(usize, usize)>,
+    /// Nodes whose rows were checked, by address.
+    rows: HashSet<usize>,
 }
 
 impl<'u> Origins<'u> {
@@ -74,6 +96,7 @@ impl<'u> Origins<'u> {
         Self {
             unparser,
             followed: HashSet::new(),
+            rows: HashSet::new(),
         }
     }
 
@@ -83,7 +106,7 @@ impl<'u> Origins<'u> {
         outer: Option<&Scope<'_>>,
     ) -> Result<()> {
         crate::stack::maybe_grow(|| {
-            let scope = Scope { node: plan, outer };
+            let scope = Scope::new(plan, outer);
             plan.apply_expressions(|expr| {
                 self.find_in_expr(expr, Some(&scope))?;
                 Ok(TreeNodeRecursion::Continue)
@@ -101,6 +124,7 @@ impl<'u> Origins<'u> {
                 && func.name() == "array_eq_any"
                 && let Some(array) = args.first()
             {
+                self.check_nesting(array, scope)?;
                 self.check(array, scope)?;
             }
             if let Some(subquery) = subquery_of(e) {
@@ -136,7 +160,47 @@ impl<'u> Origins<'u> {
         })
     }
 
+    fn check_nesting(&self, array: &Expr, scope: Option<&Scope<'_>>) -> Result<()> {
+        let is_nested = |t: DataType| match t {
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f) => has_array(f.data_type()),
+            _ => false,
+        };
+        if !self.unparser.dialect.supports_any_over_nested_arrays()
+            && self.data_type(array, scope)?.is_some_and(is_nested)
+        {
+            return not_impl_err!("= ANY or <> ALL over an array of arrays");
+        }
+        Ok(())
+    }
+
+    /// The type of `expr`, if it is known.
+    fn data_type(
+        &self,
+        expr: &Expr,
+        scope: Option<&Scope<'_>>,
+    ) -> Result<Option<DataType>> {
+        Ok(match scope {
+            Some(scope) => expr.get_type(scope.schema()?).ok(),
+            None => self.unparser.resolved_data_type(expr),
+        })
+    }
+
+    /// Refuses a function, a comparison or a sort of arrays that the engine is not known to
+    /// evaluate the same.
     fn check_function(&self, expr: &Expr, scope: Option<&Scope<'_>>) -> Result<()> {
+        // A type can be unknown only for an expression without a plan.
+        let refuse_arrays = |name: &str, exprs: &[&Expr]| {
+            for expr in exprs {
+                if self.data_type(expr, scope)?.is_some_and(|t| has_array(&t)) {
+                    return refuse(name);
+                }
+            }
+            Ok(())
+        };
         let (name, args) = match expr {
             // Its array is checked on its own.
             Expr::ScalarFunction(f) if f.func.name() == "array_eq_any" => return Ok(()),
@@ -145,9 +209,37 @@ impl<'u> Origins<'u> {
                 (func.name(), args)
             }
             Expr::AggregateFunction(AggregateFunction { func, params }) => {
+                let keys = params.order_by.iter().map(|s| &s.expr);
+                refuse_arrays("ORDER BY", &keys.collect::<Vec<_>>())?;
                 (func.name(), &params.args)
             }
-            Expr::WindowFunction(window) => (window.fun.name(), &window.params.args),
+            Expr::WindowFunction(window) => {
+                let keys = window.params.order_by.iter().map(|s| &s.expr);
+                refuse_arrays("ORDER BY", &keys.collect::<Vec<_>>())?;
+                (window.fun.name(), &window.params.args)
+            }
+            // Arrays are equal for the same elements everywhere, also with a NULL.
+            Expr::BinaryExpr(BinaryExpr { op, .. })
+                if op.is_logic_operator()
+                    || matches!(
+                        op,
+                        Operator::Eq
+                            | Operator::NotEq
+                            | Operator::IsDistinctFrom
+                            | Operator::IsNotDistinctFrom
+                    ) =>
+            {
+                return Ok(());
+            }
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                return refuse_arrays(&op.to_string(), &[left, right]);
+            }
+            Expr::Between(Between { expr, .. }) => {
+                return refuse_arrays("BETWEEN", &[expr]);
+            }
+            Expr::SetComparison(SetComparison { expr, .. }) => {
+                return refuse_arrays("ANY or ALL", &[expr]);
+            }
             _ => return Ok(()),
         };
         if self
@@ -157,20 +249,78 @@ impl<'u> Origins<'u> {
         {
             return Ok(());
         }
-        let schema = scope.map(Scope::schema).transpose()?;
-        let is_scalar = |e: &Expr| {
-            let data_type = match &schema {
-                Some(schema) => e.get_type(schema).ok(),
-                None => self.unparser.resolved_data_type(e),
-            };
-            data_type.is_some_and(|t| !has_array(&t))
-        };
-        if is_scalar(expr) && args.iter().all(is_scalar) {
+        for expr in args.iter().chain([expr]) {
+            if self.data_type(expr, scope)?.is_none_or(|t| has_array(&t)) {
+                return refuse(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the expressions that select or order the rows of `plan`. They decide which array
+    /// a scalar subquery, an aggregate or a window has, and whether an outer join has one.
+    fn check_rows(
+        &mut self,
+        plan: &LogicalPlan,
+        outer: Option<&Scope<'_>>,
+    ) -> Result<()> {
+        if !self.rows.insert(std::ptr::from_ref(plan).addr()) {
             return Ok(());
         }
-        not_impl_err!(
-            "= ANY or <> ALL over an array that is made with {name}, which can return another array in the engine that this SQL is for"
-        )
+        let scope = Scope::new(plan, outer);
+        crate::stack::maybe_grow(|| {
+            match plan {
+                // Only the outputs that are read count, and `check_output` has those.
+                LogicalPlan::Projection(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::Values(_) => {}
+                LogicalPlan::Aggregate(a) => a
+                    .group_expr
+                    .iter()
+                    .try_for_each(|e| self.check(e, Some(&scope)))?,
+                LogicalPlan::Distinct(Distinct::On(on)) => {
+                    let sort = on.sort_expr.iter().flatten().map(|s| &s.expr);
+                    for expr in on.on_expr.iter().chain(sort) {
+                        self.check(expr, Some(&scope))?;
+                    }
+                }
+                LogicalPlan::Distinct(Distinct::All(input)) => {
+                    for index in 0..input.schema().fields().len() {
+                        self.check_output(input, index, scope.around(input))?;
+                    }
+                }
+                LogicalPlan::Unnest(u) => {
+                    for (index, _) in &u.list_type_columns {
+                        self.check_output(&u.input, *index, scope.around(&u.input))?;
+                    }
+                }
+                _ => {
+                    plan.apply_expressions(|expr| {
+                        self.check(expr, Some(&scope))?;
+                        Ok(TreeNodeRecursion::Continue)
+                    })?;
+                }
+            }
+            let keys: Vec<&Expr> = match plan {
+                LogicalPlan::Sort(sort) => sort.expr.iter().map(|s| &s.expr).collect(),
+                LogicalPlan::Distinct(Distinct::On(on)) => {
+                    on.sort_expr.iter().flatten().map(|s| &s.expr).collect()
+                }
+                _ => vec![],
+            };
+            for key in keys {
+                if self
+                    .data_type(key, Some(&scope))?
+                    .is_some_and(|t| has_array(&t))
+                {
+                    return refuse("ORDER BY");
+                }
+            }
+            for input in plan.inputs() {
+                self.check_rows(input, scope.around(input))?;
+            }
+            Ok(())
+        })
     }
 
     /// Checks the expression that `column` comes from.
@@ -203,7 +353,8 @@ impl<'u> Origins<'u> {
         {
             return Ok(());
         }
-        let scope = Scope { node: plan, outer };
+        self.check_rows(plan, outer)?;
+        let scope = Scope::new(plan, outer);
         crate::stack::maybe_grow(|| match plan {
             LogicalPlan::Projection(p) if index < p.expr.len() => {
                 self.check(&p.expr[index], Some(&scope))
@@ -276,7 +427,7 @@ impl<'u> Origins<'u> {
     /// Checks every expression of `plan`, for a node whose outputs are not known.
     fn check_all(&mut self, plan: &LogicalPlan, outer: Option<&Scope<'_>>) -> Result<()> {
         crate::stack::maybe_grow(|| {
-            let scope = Scope { node: plan, outer };
+            let scope = Scope::new(plan, outer);
             plan.apply_expressions(|expr| {
                 self.check(expr, Some(&scope))?;
                 Ok(TreeNodeRecursion::Continue)
@@ -287,6 +438,12 @@ impl<'u> Origins<'u> {
             Ok(())
         })
     }
+}
+
+fn refuse(name: &str) -> Result<()> {
+    not_impl_err!(
+        "= ANY or <> ALL over an array that is made with {name}, which can return another array in the engine that this SQL is for"
+    )
 }
 
 fn subquery_of(expr: &Expr) -> Option<&Subquery> {

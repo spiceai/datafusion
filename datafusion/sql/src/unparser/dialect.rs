@@ -459,33 +459,40 @@ pub trait Dialect: Send + Sync {
     ///
     /// The default has the functions that are the same in DuckDB, so a dialect that wraps
     /// another one and does not forward this method can refuse more. Add a function only
-    /// after a comparison of its results, with NULL and empty arrays, NULL elements, and
-    /// arguments out of range.
+    /// after a comparison of its results, with NULL, empty and nested arrays, elements that
+    /// are NULL or `-0.0`, and arguments out of range. SQL that fails there counts as another
+    /// result.
     fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
-        let is_literal =
-            |i| matches!(args.get(i), Some(Expr::Literal(v, _)) if !v.is_null());
         match func_name {
             "make_array" | "array_append" | "array_prepend" | "array_reverse"
-            | "array_pop_front" | "array_pop_back" | "array_element" | "array_length"
-            | "array_has" | "array_has_any" | "array_has_all" | "range"
-            | "generate_series" | "map" | "map_keys" | "map_values" | "map_extract"
-            | "named_struct" | "get_field" | "coalesce" | "nullif" | "array_agg"
-            | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => true,
-            "array_position" => args.len() == 2,
+            | "array_pop_front" | "array_pop_back" | "array_element" | "named_struct"
+            | "get_field" | "coalesce" | "array_agg" => true,
+            // DuckDB has only the first dimension.
+            "array_length" => args.len() == 1,
+            // Not of dates: DuckDB has another day of the month with an interval.
+            "range" | "generate_series" => {
+                args.len() < 3
+                    || matches!(args[2], Expr::Literal(ScalarValue::Int64(_), _))
+            }
             // A negative stride starts at another element.
             "array_slice" => {
                 args.len() == 3
-                    || matches!(args, [_, _, _, Expr::Literal(ScalarValue::Int64(Some(1..)), _)])
+                    || matches!(
+                        args,
+                        [_, _, _, Expr::Literal(ScalarValue::Int64(Some(1..)), _)]
+                    )
             }
             // NULL for a NULL size here, and empty there.
-            "array_resize" => is_literal(1),
-            // NULL here, and empty there, when all arrays are NULL.
-            "array_concat" => args.iter().enumerate().any(|(i, arg)| {
-                is_literal(i)
-                    || matches!(arg, Expr::ScalarFunction(f) if f.func.name() == "make_array")
-            }),
+            "array_resize" => {
+                matches!(args.get(1), Some(Expr::Literal(size, _)) if !size.is_null())
+            }
             _ => false,
         }
+    }
+
+    /// Whether `x = ANY (array)` compares `x` with the elements of an array of arrays.
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        true
     }
 
     /// Allows the dialect to override scalar function unparsing if the dialect has specific rules.
@@ -923,12 +930,18 @@ impl Dialect for PostgreSqlDialect {
 
     fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
         match func_name {
-            "make_array" | "array_append" | "array_prepend" | "array_has"
-            | "string_to_array" | "cardinality" | "coalesce" | "nullif" | "array_agg"
-            | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => true,
-            "array_position" => args.len() == 2,
+            // `ARRAY[]` has no type.
+            "make_array" => !args.is_empty(),
+            "array_length" => args.len() == 1,
+            "array_append" | "array_prepend" | "string_to_array" | "cardinality"
+            | "coalesce" | "array_agg" => true,
             _ => false,
         }
+    }
+
+    /// An array of arrays is one array with two dimensions, and `= ANY` reads its numbers.
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        false
     }
 
     fn scalar_function_to_sql_overrides(
@@ -939,6 +952,12 @@ impl Dialect for PostgreSqlDialect {
     ) -> Result<Option<ast::Expr>> {
         if func_name == "array_has" {
             return self.array_has_to_sql(unparser, args);
+        }
+
+        if func_name == "array_length"
+            && let [array] = args
+        {
+            return self.array_length_to_sql(unparser, array);
         }
 
         if func_name == "round" {
@@ -952,6 +971,28 @@ impl Dialect for PostgreSqlDialect {
 }
 
 impl PostgreSqlDialect {
+    /// `array_length` needs a dimension, and is NULL for an empty array.
+    fn array_length_to_sql(
+        &self,
+        unparser: &Unparser,
+        array: &Expr,
+    ) -> Result<Option<ast::Expr>> {
+        if is_volatile_over(array, &[])? {
+            return not_impl_err!(
+                "array_length of a volatile array in PostgreSQL, which would read the array twice"
+            );
+        }
+        let array = || unparser.expr_to_sql_with_nesting(array);
+        let first = ast::Expr::value(ast::Value::Number("1".to_string(), false));
+        Ok(Some(function_call(
+            "coalesce",
+            [
+                function_call("array_length", [array()?, first]),
+                function_call("cardinality", [array()?]),
+            ],
+        )))
+    }
+
     /// `array_has` is false, and not NULL as `= ANY`, when the element is not found and the
     /// array has a NULL. `array_positions` has no element then. It also finds a NULL, where
     /// `array_has` is NULL.
