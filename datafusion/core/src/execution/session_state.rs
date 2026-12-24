@@ -2119,8 +2119,8 @@ struct SessionContextProvider<'a> {
     tables: HashMap<ResolvedTableReference, Arc<dyn TableSource>>,
 }
 
-#[cfg(feature = "sql")]
 /// The volatility of a call: that of the function, or volatile if an argument is.
+#[cfg(feature = "sql")]
 fn table_function_volatility(
     function: &TableFunction,
     args: &[Expr],
@@ -2133,6 +2133,7 @@ fn table_function_volatility(
     Ok(function.function().volatility())
 }
 
+#[cfg(feature = "sql")]
 impl ContextProvider for SessionContextProvider<'_> {
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
         self.state.expr_planners()
