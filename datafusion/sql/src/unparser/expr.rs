@@ -1890,6 +1890,18 @@ impl Unparser<'_> {
             | ScalarValue::BinaryView(None)
             | ScalarValue::FixedSizeBinary(_, None)
             | ScalarValue::LargeBinary(None) => Ok(ast::Expr::value(ast::Value::Null)),
+            // The values of a NULL list are empty, so it would be written as `[]`.
+            ScalarValue::FixedSizeList(_)
+            | ScalarValue::List(_)
+            | ScalarValue::LargeList(_)
+            | ScalarValue::ListView(_)
+            | ScalarValue::LargeListView(_)
+            | ScalarValue::Struct(_)
+            | ScalarValue::Map(_)
+                if v.is_null() =>
+            {
+                Ok(ast::Expr::value(ast::Value::Null))
+            }
             ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::List(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(a.values()),
@@ -3089,6 +3101,16 @@ mod tests {
                     None,
                 ),
                 "[1, 2, 3]",
+            ),
+            (
+                Expr::Literal(
+                    ScalarValue::List(Arc::new(ListArray::new_null(
+                        Arc::new(Field::new_list_field(DataType::Int32, true)),
+                        1,
+                    ))),
+                    None,
+                ),
+                "NULL",
             ),
             (
                 Expr::Literal(
