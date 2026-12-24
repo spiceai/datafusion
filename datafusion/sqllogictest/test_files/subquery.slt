@@ -5356,6 +5356,40 @@ select random() < any (select v from set_cmp_agg_inner limit 1);
 query error ANY or ALL with a volatile function on the left side
 select random() < any (select 1 union all select 2);
 
+# The planner takes equal scalar subqueries for one value, also volatile ones.
+query error ANY or ALL with a volatile function on the left side
+select (select uuid()) = any (select uuid()), (select uuid()) <> all (select uuid());
+
+query error ANY or ALL with a volatile function on the left side
+select (select max(random()) from set_cmp_agg_inner) = any (select max(random()) from set_cmp_agg_inner);
+
+query error ANY or ALL with a volatile function on the left side
+select random() < all (select max(random() + 1) from set_cmp_agg_inner);
+
+query error ANY or ALL over a correlated aggregate with a volatile function
+select o.k, 0 <= any (select count(*) from set_cmp_agg_inner i where i.k = o.k and random() < 2) from set_cmp_agg_outer o order by o.k;
+
+# For a volatile left side, a correlated aggregate cannot be under anything but
+# projections and aliases, and a limit has to be a literal.
+query IB
+select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 NULL
+
+query error ANY or ALL with a volatile function on the left side
+select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k limit 1) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL with a volatile function on the left side
+select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k order by 1) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL with a volatile function on the left side
+select o.k, random() < any (select distinct max(v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select 1 limit 1 + 0);
+
 # A list of one aggregate value is a comparison with it.
 query IB
 select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where m in (x)) from set_cmp_agg_outer o order by o.k;

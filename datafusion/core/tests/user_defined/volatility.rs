@@ -9,14 +9,15 @@ use std::sync::{
 
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::test_util::batches_to_string;
 use datafusion::common::{Result, ScalarValue, assert_batches_eq};
 use datafusion::logical_expr::expr::{HigherOrderFunction, WindowFunction};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
     HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
-    PartitionEvaluator, ValueOrLambda, Volatility, col, create_udaf, create_udf,
-    create_udwf,
+    PartitionEvaluator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, ValueOrLambda, Volatility, col, create_udaf, create_udf, create_udwf,
 };
 use datafusion::prelude::SessionContext;
 use datafusion_functions_aggregate::average::AvgAccumulator;
@@ -163,5 +164,122 @@ async fn volatile_higher_order_function_is_not_eliminated() -> Result<()> {
         &results[1]
     );
     assert_eq!(calls, vec![2, 2]);
+    Ok(())
+}
+
+/// Each occurrence of a volatile subquery is an evaluation of its own.
+#[tokio::test]
+async fn set_comparison_evaluates_each_volatile_subquery() -> Result<()> {
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Tick {
+        signature: Signature,
+        nullable: bool,
+    }
+
+    static CALLS: AtomicI64 = AtomicI64::new(0);
+
+    impl ScalarUDFImpl for Tick {
+        fn name(&self) -> &str {
+            if self.nullable {
+                "nullable_tick"
+            } else {
+                "tick"
+            }
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+        fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+            Ok(Arc::new(Field::new(
+                self.name(),
+                DataType::Int64,
+                self.nullable,
+            )))
+        }
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let value = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(value))))
+        }
+    }
+
+    let ctx = SessionContext::new();
+    for nullable in [false, true] {
+        ctx.register_udf(ScalarUDF::from(Tick {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+            nullable,
+        }));
+    }
+
+    const LEFT: &str = "ANY or ALL with a volatile function on the left side";
+    const NULLABLE: &str =
+        "ANY or ALL over a subquery with a volatile function and values that can be NULL";
+    const CORRELATED: &str =
+        "ANY or ALL over a correlated aggregate with a volatile function";
+    let aggregate = "(SELECT max(tick()) FROM (VALUES (1)) t(v))";
+    for (query, expected) in [
+        ("SELECT (SELECT tick()) = ANY (SELECT tick()) AS r".to_string(), Err(LEFT)),
+        ("SELECT (SELECT tick()) <> ALL (SELECT tick()) AS r".to_string(), Err(LEFT)),
+        (format!("SELECT {aggregate} = ANY {aggregate} AS r"), Err(LEFT)),
+        // The planner would take the two left sides for one value.
+        (
+            "SELECT (SELECT tick()) = ANY (SELECT 1) AS a, (SELECT tick()) = ANY (SELECT 1) AS b"
+                .to_string(),
+            Err(LEFT),
+        ),
+        (
+            "SELECT (SELECT tick()) = ANY (SELECT count(*) FROM (VALUES (1)) t(v) HAVING count(*) > 0) AS r"
+                .to_string(),
+            Err(LEFT),
+        ),
+        ("SELECT 1 = ANY (SELECT nullable_tick()) AS r".to_string(), Err(NULLABLE)),
+        (format!("SELECT 1 = ANY {aggregate} AS r"), Err(NULLABLE)),
+        (
+            "SELECT 1 = ANY (SELECT count(*) FROM (VALUES (1)) i(k) WHERE i.k = o.k AND tick() > 0) AS r
+             FROM (VALUES (1), (2)) o(k)"
+                .to_string(),
+            Err(CORRELATED),
+        ),
+        // One call for each column, so one of them compares with 1.
+        (
+            "SELECT count(*) AS r FROM (VALUES (1)) o(k)
+             WHERE (1 = ANY (SELECT tick())) <> (1 = ANY (SELECT tick()))"
+                .to_string(),
+            Ok(("1", 2)),
+        ),
+        (
+            "SELECT count(*) AS r FROM (VALUES (1)) o(k)
+             WHERE (1 <> ALL (SELECT tick())) <> (1 <> ALL (SELECT tick()))"
+                .to_string(),
+            Ok(("1", 2)),
+        ),
+        // A volatile left side is one comparison with the constant.
+        (
+            "SELECT CAST(tick() = ANY (SELECT 1) AS INT) + CAST(tick() = ANY (SELECT 1) AS INT) AS r"
+                .to_string(),
+            Ok(("1", 2)),
+        ),
+    ] {
+        CALLS.store(0, Ordering::SeqCst);
+        let result = match ctx.sql(&query).await {
+            Ok(frame) => frame.collect().await,
+            Err(error) => Err(error),
+        };
+        match (result, expected) {
+            (Ok(batches), Ok((value, count))) => {
+                let rows: Vec<_> = batches.iter().filter(|b| b.num_rows() > 0).collect();
+                assert_eq!(rows.len(), 1, "{query}");
+                let actual = array_value_to_string(rows[0].column(0), 0)?;
+                assert_eq!(actual, value, "{query}");
+                assert_eq!(CALLS.load(Ordering::SeqCst), count, "{query}");
+            }
+            (Err(error), Err(reason)) => {
+                assert!(error.to_string().contains(reason), "{query}: {error}");
+            }
+            (actual, _) => panic!("{query}: {actual:?}"),
+        }
+    }
     Ok(())
 }

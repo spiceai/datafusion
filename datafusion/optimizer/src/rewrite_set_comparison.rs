@@ -145,15 +145,29 @@ fn build_set_comparison_subquery(
     // avoid `head_output_expr` for aggr/window plan, it will gives group-by expr if exists
     let first_column = Column::from(subquery_schema.qualified_field(0));
 
+    // The planner and the simplifier take equal scalar subqueries for one value,
+    // also volatile ones. So no form below may add a volatile scalar subquery, or
+    // compare one of the left side.
+    if has_volatile_subquery(&expr)? {
+        return not_impl_err!("ANY or ALL with a volatile function on the left side");
+    }
+    let volatile_subquery = is_volatile_plan(&subquery.subquery)?;
+
     // ANY and ALL over exactly one value are the comparison with that value.
     // The scalar form keeps the aggregate's row for an outer row that matches
     // no subquery row (`max` NULL, `count` 0), which the EXISTS form below
     // loses once decorrelation turns the subquery into a join.
     let scalar_allowed = subquery.outer_ref_columns.is_empty()
         || matches!(correlated_scalar, CorrelatedScalarSubquery::Allowed);
-    if scalar_allowed && returns_exactly_one_row(&subquery.subquery)
-        || subquery.outer_ref_columns.is_empty() && is_one_row_plan(&subquery.subquery)?
-    {
+    let one_row = scalar_allowed && returns_exactly_one_row(&subquery.subquery)
+        || subquery.outer_ref_columns.is_empty() && is_one_row_plan(&subquery.subquery)?;
+    if one_row && volatile_subquery && !subquery.outer_ref_columns.is_empty() {
+        // The EXISTS form would lose the row the aggregate returns over no input.
+        return not_impl_err!(
+            "ANY or ALL over a correlated aggregate with a volatile function"
+        );
+    }
+    if one_row && !volatile_subquery {
         let scalar = Subquery {
             subquery: Arc::new(
                 LogicalPlanBuilder::from(subquery.subquery.as_ref().clone())
@@ -178,7 +192,7 @@ fn build_set_comparison_subquery(
     // keep the EXISTS form. So do expressions that can fail above the aggregate,
     // which this form evaluates over no input and for groups the HAVING drops.
     if scalar_allowed
-        && !is_volatile_plan(&subquery.subquery)?
+        && !volatile_subquery
         && let Some((having, one_row)) = split_having_over_one_row(&subquery.subquery)
         && !having.contains_outer()
         && expr_reads_input(&having, &one_row)
@@ -225,7 +239,7 @@ fn build_set_comparison_subquery(
         && let Some(having) = over_aggregate.having()
     {
         // The HAVING and the value would be read from different evaluations.
-        if is_volatile_plan(&subquery.subquery)? {
+        if volatile_subquery {
             return not_impl_err!(
                 "ANY or ALL over a correlated aggregate with a HAVING and a volatile function"
             );
@@ -269,12 +283,12 @@ fn build_set_comparison_subquery(
     }
 
     // The EXISTS below evaluate the left side for each value of the subquery.
-    if is_volatile_with_subqueries(&expr)? {
+    if expr.is_volatile() {
         return not_impl_err!("ANY or ALL with a volatile function on the left side");
     }
     // They evaluate the subquery once each. With values that can be
     // NULL, different evaluations can add up to a result no single one has.
-    if subquery_schema.field(0).is_nullable() && is_volatile_plan(&subquery.subquery)? {
+    if subquery_schema.field(0).is_nullable() && volatile_subquery {
         return not_impl_err!(
             "ANY or ALL over a subquery with a volatile function and values that can be NULL"
         );
@@ -650,9 +664,9 @@ fn is_volatile_plan(plan: &LogicalPlan) -> Result<bool> {
     Ok(volatile)
 }
 
-/// Whether `expr` or a subquery in it calls a volatile function.
-fn is_volatile_with_subqueries(expr: &Expr) -> Result<bool> {
-    let mut volatile = expr.is_volatile();
+/// Whether a subquery in `expr` calls a volatile function.
+fn has_volatile_subquery(expr: &Expr) -> Result<bool> {
+    let mut volatile = false;
     expr.apply(|expr| {
         if let Expr::ScalarSubquery(subquery)
         | Expr::Exists(Exists { subquery, .. })
