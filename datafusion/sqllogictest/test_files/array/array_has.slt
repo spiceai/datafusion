@@ -758,6 +758,35 @@ from (values (1, NULL), (2, NULL), (3, 4)) t(x, y);
 2 true NULL 0
 3 false NULL 1
 
+# The same comparison in GROUP BY, HAVING, ORDER BY and DISTINCT ON.
+query BI
+select x = any(make_array(NULL, 2)), count(*) from (values (1), (2), (3), (NULL)) t(x)
+group by x = any(make_array(NULL, 2)) having not (x = any(make_array(NULL, 2))) is null
+order by x = any(make_array(NULL, 2));
+----
+true 1
+
+query BI
+select not (x = any(make_array(NULL, 2))) as r, count(*) from (values (1), (2), (3), (NULL)) t(x)
+group by not (x = any(make_array(NULL, 2))) order by 2;
+----
+false 1
+NULL 3
+
+query BI
+select distinct on (x = any(make_array(NULL, 2))) x = any(make_array(NULL, 2)), x from (values (1), (2), (3)) t(x)
+order by x = any(make_array(NULL, 2)), x;
+----
+true 2
+NULL 1
+
+# The column name is that of `array_has`, also when the comparison is nested.
+query TTT
+describe select x = any(make_array(NULL, 2)), not (x = any(make_array(NULL, 2))) from (values (1)) t(x);
+----
+array_has(make_array(NULL,Int64(2)),t.x) Boolean YES
+NOT array_has(make_array(NULL,Int64(2)),t.x) Boolean YES
+
 # An array of structs keeps the plan of `array_has`, which is false beside a NULL.
 query B
 select named_struct('a', 1) = any(make_array(named_struct('a', 1), NULL));

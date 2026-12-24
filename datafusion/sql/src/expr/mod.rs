@@ -17,6 +17,7 @@ use sqlparser::ast::{
 };
 use sqlparser::ast::{Query, Visit, Visitor};
 
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     DFSchema, Diagnostic, HashMap, Result, ScalarValue, Span, internal_datafusion_err,
     internal_err, not_impl_err, plan_err,
@@ -1605,10 +1606,30 @@ fn plan_eq_any_with_null_elements(needle: Expr, array: Expr) -> Result<Expr> {
     let has_null = array_position(array.clone(), null, lit(1i64)).is_not_null();
     let not_found =
         when(has_null, lit(ScalarValue::Boolean(None))).otherwise(lit(false))?;
-    let has = array_has(array, needle);
-    // The name of the result column stays that of the plain form.
-    let name = has.schema_name().to_string();
-    Ok(has.or(not_found).alias(name))
+    Ok(array_has(array, needle).or(not_found))
+}
+
+/// Gives a SELECT item without an alias the name it has when each comparison planned by
+/// [`plan_eq_any_with_null_elements`] is the plain `array_has`. The name cannot be an alias
+/// inside the expression, because a GROUP BY would then not match it.
+pub(crate) fn name_eq_any_as_array_has(expr: Expr) -> Result<Expr> {
+    let plain = expr.clone().transform_down(|e| {
+        if let Expr::BinaryExpr(BinaryExpr { left, op, .. }) = &e
+            && *op == Operator::Or
+            && let Expr::ScalarFunction(has) = left.as_ref()
+            && has.func.name() == "array_has"
+            && let [array, needle] = has.args.as_slice()
+            && plan_eq_any_with_null_elements(needle.clone(), array.clone())? == e
+        {
+            return Ok(Transformed::yes(left.as_ref().clone()));
+        }
+        Ok(Transformed::no(e))
+    })?;
+    if plain.transformed {
+        let name = plain.data.schema_name().to_string();
+        return Ok(expr.alias(name));
+    }
+    Ok(expr)
 }
 
 /// Plans a `<left> <op> ANY(<right>)` expression for non-subquery operands.
