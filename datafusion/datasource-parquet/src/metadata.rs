@@ -28,7 +28,7 @@ use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
-    internal_datafusion_err,
+    exec_err, internal_datafusion_err,
 };
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
@@ -609,8 +609,8 @@ impl<'a> DFParquetMetadata<'a> {
                                 num_rows,
                             ) {
                                 // The file can store the column as another type than
-                                // the accumulators have. The NULL that they start with
-                                // is not a bound of the file.
+                                // the table. Nothing is known about it then: the NULL
+                                // that the accumulators start with is not a bound.
                                 debug!("Failed to summarize column statistics: {e}");
                                 min_accs[idx] = None;
                                 max_accs[idx] = None;
@@ -768,11 +768,20 @@ fn summarize_column_statistics(
 ) -> Result<()> {
     let parquet_index = stats_converter.parquet_column_index();
     let arrow_field = logical_file_schema.field(logical_schema_index);
+    let file_type =
+        min_max_aggregate_data_type(stats_converter.arrow_field().data_type());
+    let table_type = min_max_aggregate_data_type(arrow_field.data_type());
+    let same_values = match (file_type, table_type) {
+        (DataType::Timestamp(file_unit, _), DataType::Timestamp(table_unit, _)) => {
+            file_unit == table_unit
+        }
+        _ => file_type == table_type,
+    };
+    if !same_values {
+        return exec_err!("the file stores {table_type} as {file_type}");
+    }
     // The accumulators ignore time zones, so they would take the value without the offset.
-    if cast_adds_utc_offset(
-        min_max_aggregate_data_type(stats_converter.arrow_field().data_type()),
-        min_max_aggregate_data_type(arrow_field.data_type()),
-    ) {
+    if cast_adds_utc_offset(file_type, table_type) {
         accumulators.max_accs[logical_schema_index] = None;
         accumulators.min_accs[logical_schema_index] = None;
     }
@@ -1411,7 +1420,9 @@ mod tests {
     mod statistics_tests {
         use super::*;
         use arrow::datatypes::Field;
-        use parquet::basic::Type as PhysicalType;
+        use parquet::basic::{
+            LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
+        };
         use parquet::file::metadata::ColumnChunkMetaData;
         use parquet::file::reader::{FileReader, SerializedFileReader};
         use parquet::file::statistics::Statistics as ParquetStatistics;
@@ -1682,6 +1693,50 @@ mod tests {
                 result.column_statistics[0].distinct_count,
                 Precision::Exact(42)
             );
+        }
+
+        #[test]
+        fn test_column_of_another_type() {
+            // Two microseconds of the same millisecond
+            let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
+                .with_logical_type(Some(LogicalType::timestamp(
+                    false,
+                    ParquetTimeUnit::MICROS,
+                )))
+                .build()
+                .unwrap();
+            let schema = SchemaType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(column)])
+                .build()
+                .unwrap();
+            let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+            let statistics = |unit, zone: Option<&str>, min, max| {
+                let stats = ParquetStatistics::int64(min, max, Some(2), Some(0), false);
+                let row_group =
+                    create_row_group_with_stats(&schema_descr, vec![Some(stats)], 2);
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), vec![row_group]);
+                let table_type = DataType::Timestamp(unit, zone.map(Into::into));
+                let table = Schema::new(vec![Field::new("b", table_type, true)]);
+                DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(table),
+                )
+                .unwrap()
+                .column_statistics
+                .remove(0)
+            };
+
+            for zone in [None, Some("UTC"), Some("+02:00")] {
+                for (min, max) in [(Some(1), Some(2)), (None, None)] {
+                    let same = statistics(TimeUnit::Microsecond, zone, min, max);
+                    assert_eq!(same.null_count, Precision::Exact(0));
+                    assert_eq!(same.distinct_count, Precision::Exact(2));
+
+                    let other = statistics(TimeUnit::Millisecond, zone, min, max);
+                    assert_eq!(other, ColumnStatistics::new_unknown());
+                }
+            }
         }
 
         #[test]
