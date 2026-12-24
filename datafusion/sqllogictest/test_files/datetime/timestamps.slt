@@ -7309,5 +7309,30 @@ SELECT id FROM ts_local WHERE b AT TIME ZONE 'UTC' > '2025-03-30T01:30:00Z' ORDE
 3
 4
 
+# `AT TIME ZONE` is a function. A cast can be moved from the column to the literal, and then
+# has to count the offset too
+query I
+SELECT id FROM ts_local WHERE arrow_cast(b, 'Timestamp(Nanosecond, Some("Europe/Berlin"))') > arrow_cast('2025-03-30T01:00:00Z', 'Timestamp(Nanosecond, Some("Europe/Berlin"))') ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM ts_local WHERE arrow_cast(b, 'Timestamp(Nanosecond, Some("Europe/Berlin"))') = arrow_cast('2025-03-30T01:30:00Z', 'Timestamp(Nanosecond, Some("Europe/Berlin"))') ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM ts_local WHERE arrow_cast(b, 'Timestamp(Nanosecond, Some("Europe/Berlin"))') BETWEEN arrow_cast('2025-03-30T00:30:00Z', 'Timestamp(Nanosecond, Some("Europe/Berlin"))') AND arrow_cast('2025-03-30T01:30:00Z', 'Timestamp(Nanosecond, Some("Europe/Berlin"))') ORDER BY id;
+----
+2
+3
+
+query I
+SELECT id FROM ts_local WHERE arrow_cast(b, 'Timestamp(Nanosecond, Some("Europe/Berlin"))') IN (arrow_cast('2025-03-30T00:30:00Z', 'Timestamp(Nanosecond, Some("Europe/Berlin"))'), arrow_cast('2025-03-30T10:00:00Z', 'Timestamp(Nanosecond, Some("Europe/Berlin"))')) ORDER BY id;
+----
+2
+4
+
 statement ok
 DROP TABLE ts_local;

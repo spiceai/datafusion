@@ -1538,6 +1538,45 @@ mod tests {
         Ok(())
     }
 
+    /// 12:00 in Berlin is stored as 11:00, and the column is local time without a zone: the
+    /// boundary would move by an hour.
+    #[tokio::test]
+    async fn test_range_output_partitioning_rejects_split_point_with_utc_offset()
+    -> Result<()> {
+        let ctx = SessionContext::new();
+        let output_partitioning =
+            LogicalPartitioning::Range(LogicalRangePartitioning::try_new(
+                vec![col("a").sort(true, true)],
+                vec![SplitPoint::new(vec![ScalarValue::TimestampSecond(
+                    Some(1_735_729_200),
+                    Some("Europe/Berlin".into()),
+                )])],
+            )?);
+
+        let opt = ListingOptions::new(Arc::new(JsonFormat::default()))
+            .with_file_extension_opt(Some(""))
+            .with_output_partitioning(Some(output_partitioning));
+        let table = listing_table_with_files(
+            &ctx,
+            &["bucket/key-prefix/file0"],
+            "test:///bucket/key-prefix/",
+            opt,
+            Schema::new(vec![Field::new(
+                "a",
+                DataType::Timestamp(TimeUnit::Second, None),
+                false,
+            )]),
+        )?;
+
+        let err = table.scan(&ctx.state(), None, &[], None).await.unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "with type Timestamp(s, \"Europe/Berlin\") cannot be represented exactly as ordering expression type Timestamp(s)"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_partition_filter_preserves_declared_output_partitioning() -> Result<()>
     {

@@ -1568,6 +1568,20 @@ mod tests {
         assert!(is_lossy_temporal_cast(&ts, &DataType::Date32));
     }
 
+    /// A comparison keeps such a cast in [`timestamp_preimage`]. Other callers have only this.
+    #[test]
+    fn test_try_cast_to_timestamp_without_time_zone() {
+        let ts = |tz: Option<&str>| {
+            ScalarValue::TimestampSecond(Some(1_735_729_200), tz.map(Into::into))
+        };
+        let naive = DataType::Timestamp(TimeUnit::Second, None);
+        for tz in ["+01:00", "Europe/Berlin"] {
+            assert_eq!(try_cast_literal_to_type(&ts(Some(tz)), &naive), None);
+        }
+        let utc = try_cast_literal_to_type(&ts(Some("UTC")), &naive);
+        assert_eq!(utc, Some(ts(None)));
+    }
+
     #[test]
     fn test_cast_adds_utc_offset() {
         let ts = |tz: Option<&str>| {
