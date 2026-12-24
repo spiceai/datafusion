@@ -421,6 +421,33 @@ SELECT max(b) FROM other_type;
 statement ok
 DROP TABLE other_type;
 
+# The table has a time zone and the file has none
+
+statement ok
+set datafusion.execution.time_zone = '+02:00';
+
+statement ok
+COPY (SELECT column1::TIMESTAMP AS b FROM VALUES ('2025-01-01T10:00:00'), ('2025-01-01T12:00:00')) TO 'test_files/scratch/parquet_statistics/other_zone/0.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE other_zone (b TIMESTAMP WITH TIME ZONE) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/other_zone/';
+
+query P
+SELECT max(b) FROM other_zone;
+----
+2025-01-01T12:00:00+02:00
+
+query P
+SELECT min(b) FROM other_zone;
+----
+2025-01-01T10:00:00+02:00
+
+statement ok
+DROP TABLE other_zone;
+
+statement ok
+RESET datafusion.execution.time_zone;
+
 # Sorted files whose names are in the reverse order of their rows
 
 statement ok
