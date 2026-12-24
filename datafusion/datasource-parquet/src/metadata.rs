@@ -591,15 +591,21 @@ impl<'a> DFParquetMetadata<'a> {
                                 column_byte_sizes: &mut column_byte_sizes,
                                 distinct_counts_array: &mut distinct_counts_array,
                             };
-                            summarize_column_statistics(
+                            if let Err(e) = summarize_column_statistics(
                                 logical_file_schema,
                                 &mut accumulators,
                                 idx,
                                 &stats_converter,
                                 row_groups_metadata,
                                 num_rows,
-                            )
-                            .ok();
+                            ) {
+                                // The file can store the column as another type than
+                                // the accumulators have. The NULL that they start with
+                                // is not a bound of the file.
+                                debug!("Failed to summarize column statistics: {e}");
+                                min_accs[idx] = None;
+                                max_accs[idx] = None;
+                            }
                         }
                         Err(e) => {
                             debug!("Failed to create statistics converter: {e}");
