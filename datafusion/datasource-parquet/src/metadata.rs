@@ -28,7 +28,7 @@ use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
-    internal_datafusion_err,
+    exec_err, internal_datafusion_err,
 };
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
@@ -600,8 +600,8 @@ impl<'a> DFParquetMetadata<'a> {
                                 num_rows,
                             ) {
                                 // The file can store the column as another type than
-                                // the accumulators have. The NULL that they start with
-                                // is not a bound of the file.
+                                // the table. Nothing is known about it then: the NULL
+                                // that the accumulators start with is not a bound.
                                 debug!("Failed to summarize column statistics: {e}");
                                 min_accs[idx] = None;
                                 max_accs[idx] = None;
@@ -762,6 +762,15 @@ fn summarize_column_statistics(
     let file_type =
         min_max_aggregate_data_type(stats_converter.arrow_field().data_type());
     let table_type = min_max_aggregate_data_type(arrow_field.data_type());
+    let same_values = match (file_type, table_type) {
+        (DataType::Timestamp(file_unit, _), DataType::Timestamp(table_unit, _)) => {
+            file_unit == table_unit
+        }
+        _ => file_type == table_type,
+    };
+    if !same_values {
+        return exec_err!("the file stores {table_type} as {file_type}");
+    }
     if cast_adds_utc_offset(file_type, table_type) {
         accumulators.max_accs[logical_schema_index] = None;
         accumulators.min_accs[logical_schema_index] = None;
@@ -792,17 +801,8 @@ fn summarize_column_statistics(
     accumulators.null_counts_array[logical_schema_index] =
         summarize_null_counts(stats_converter, row_groups_metadata)?;
 
-    // A cast to another type, such as a coarser unit, can make values equal.
-    let keeps_values_distinct = match (file_type, table_type) {
-        (DataType::Timestamp(file_unit, _), DataType::Timestamp(table_unit, _)) => {
-            file_unit == table_unit
-        }
-        _ => file_type == table_type,
-    };
-    if keeps_values_distinct {
-        accumulators.distinct_counts_array[logical_schema_index] =
-            summarize_distinct_counts(parquet_index, row_groups_metadata);
-    }
+    accumulators.distinct_counts_array[logical_schema_index] =
+        summarize_distinct_counts(parquet_index, row_groups_metadata);
 
     accumulators.column_byte_sizes[logical_schema_index] = compute_arrow_column_size(
         arrow_field.data_type(),
@@ -1569,7 +1569,7 @@ mod tests {
         }
 
         #[test]
-        fn test_distinct_count_of_another_type() {
+        fn test_column_of_another_type() {
             // Two microseconds of the same millisecond
             let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
                 .with_logical_type(Some(LogicalType::timestamp(
@@ -1583,7 +1583,7 @@ mod tests {
                 .build()
                 .unwrap();
             let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
-            let distinct_count = |unit, zone: Option<&str>, min, max| {
+            let statistics = |unit, zone: Option<&str>, min, max| {
                 let stats = ParquetStatistics::int64(min, max, Some(2), Some(0), false);
                 let row_group =
                     create_row_group_with_stats(&schema_descr, vec![Some(stats)], 2);
@@ -1596,20 +1596,18 @@ mod tests {
                     &Arc::new(table),
                 )
                 .unwrap()
-                .column_statistics[0]
-                    .distinct_count
+                .column_statistics
+                .remove(0)
             };
 
             for zone in [None, Some("UTC"), Some("+02:00")] {
                 for (min, max) in [(Some(1), Some(2)), (None, None)] {
-                    assert_eq!(
-                        distinct_count(TimeUnit::Microsecond, zone, min, max),
-                        Precision::Exact(2)
-                    );
-                    assert_eq!(
-                        distinct_count(TimeUnit::Millisecond, zone, min, max),
-                        Precision::Absent
-                    );
+                    let same = statistics(TimeUnit::Microsecond, zone, min, max);
+                    assert_eq!(same.null_count, Precision::Exact(0));
+                    assert_eq!(same.distinct_count, Precision::Exact(2));
+
+                    let other = statistics(TimeUnit::Millisecond, zone, min, max);
+                    assert_eq!(other, ColumnStatistics::new_unknown());
                 }
             }
         }
