@@ -457,11 +457,11 @@ pub trait Dialect: Send + Sync {
     /// engine: the same elements in the same order, with their NULLs, and NULL for the same
     /// arguments. `x = ANY (array)` is refused when its array is made with another function.
     ///
-    /// The default has the functions that are the same in DuckDB, so a dialect that wraps
-    /// another one and does not forward this method can refuse more. Add a function only
-    /// after a comparison of its results, with NULL, empty and nested arrays, elements that
-    /// are NULL or `-0.0`, and arguments out of range. SQL that fails there counts as another
-    /// result.
+    /// The default has the functions that are the same in DuckDB 1.5.2 and 2.0.1, so a
+    /// dialect that wraps another one and does not forward this method can refuse more. Add
+    /// a function only after a comparison of its results, with NULL, empty and nested
+    /// arrays, elements that are NULL or `-0.0`, and arguments out of range. SQL that fails
+    /// there counts as another result. Compare again for a new version of the engine.
     fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
         match func_name {
             "make_array" | "array_append" | "array_prepend" | "array_reverse"

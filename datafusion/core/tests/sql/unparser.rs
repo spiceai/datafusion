@@ -1478,7 +1478,7 @@ async fn eq_any_with_a_null_round_trips() -> Result<()> {
         let [plan, optimized] = unparsed;
         // The optimizer gives an expression that is read twice a name that is reserved here.
         let optimized = (!optimized.contains("__common_expr")).then_some(optimized);
-        for sql in [plan].into_iter().chain(optimized) {
+        for sql in std::iter::once(plan).chain(optimized) {
             let actual = csv_rows(&ctx, &sql).await;
             assert!(
                 actual.as_ref().is_ok_and(|r| *r == rows),
@@ -1631,6 +1631,10 @@ async fn any_over_an_array_that_duckdb_makes_differently_is_refused() -> Result<
         "SELECT 1 <> ALL(array_agg(id)) AS r FROM t GROUP BY array_length(array_distinct(a))",
         "SELECT 1 <> ALL(array_agg(id) FILTER (WHERE array_length(array_distinct(a)) = 2)) AS r FROM t",
         "SELECT 1 <> ALL(array_agg(id ORDER BY a)) AS r FROM t",
+        // `-0.0` and `0.0`, and texts of a collation, have another order in some engines.
+        "SELECT 1 = ANY(array_slice(array_agg(id ORDER BY x::DOUBLE), 1, 1)) AS r FROM t",
+        "SELECT 1 = ANY(array_slice(array_agg(id ORDER BY w), 1, 1)) AS r FROM t",
+        "SELECT 1 = ANY(d) AS r FROM (SELECT array_agg(id) OVER (ORDER BY x::DOUBLE) AS d FROM t) s",
         "SELECT 2 <> ALL(r.a) AS v FROM t l LEFT JOIN t r ON l.id = r.id AND array_length(array_distinct(l.a)) = 2",
         "SELECT 1 = ANY(d) AS r FROM (SELECT array_agg(id) OVER (ORDER BY id) AS d FROM t WHERE array_length(array_distinct(a)) = 2) s",
         "SELECT 1 = ANY(d) AS r FROM (SELECT array_agg(u) AS d FROM (SELECT unnest(array_distinct(a)) AS u FROM t) s) s",

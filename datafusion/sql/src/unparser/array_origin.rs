@@ -23,7 +23,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, not_impl_err};
 use datafusion_expr::expr::{
     AggregateFunction, Between, BinaryExpr, Exists, HigherOrderFunction, InSubquery,
-    ScalarFunction, SetComparison,
+    ScalarFunction, SetComparison, Sort,
 };
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
@@ -201,6 +201,18 @@ impl<'u> Origins<'u> {
             }
             Ok(())
         };
+        // Engines put `-0.0` and `0.0`, and texts of a collation, in another order.
+        let check_keys = |order_by: &[Sort]| {
+            for key in order_by {
+                if self
+                    .data_type(&key.expr, scope)?
+                    .is_some_and(|t| !has_one_order(&t))
+                {
+                    return refuse("ORDER BY");
+                }
+            }
+            Ok(())
+        };
         let (name, args) = match expr {
             // Its array is checked on its own.
             Expr::ScalarFunction(f) if f.func.name() == "array_eq_any" => return Ok(()),
@@ -209,13 +221,11 @@ impl<'u> Origins<'u> {
                 (func.name(), args)
             }
             Expr::AggregateFunction(AggregateFunction { func, params }) => {
-                let keys = params.order_by.iter().map(|s| &s.expr);
-                refuse_arrays("ORDER BY", &keys.collect::<Vec<_>>())?;
+                check_keys(&params.order_by)?;
                 (func.name(), &params.args)
             }
             Expr::WindowFunction(window) => {
-                let keys = window.params.order_by.iter().map(|s| &s.expr);
-                refuse_arrays("ORDER BY", &keys.collect::<Vec<_>>())?;
+                check_keys(&window.params.order_by)?;
                 (window.fun.name(), &window.params.args)
             }
             // Arrays are equal for the same elements everywhere, also with a NULL.
@@ -453,6 +463,19 @@ fn subquery_of(expr: &Expr) -> Option<&Subquery> {
         | Expr::InSubquery(InSubquery { subquery, .. })
         | Expr::SetComparison(SetComparison { subquery, .. }) => Some(subquery),
         _ => None,
+    }
+}
+
+/// Whether every engine sorts the values of this type in the same order.
+fn has_one_order(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, values) => has_one_order(values),
+        t => {
+            t.is_integer()
+                || t.is_decimal()
+                || t.is_temporal()
+                || matches!(t, DataType::Boolean | DataType::Null)
+        }
     }
 }
 
