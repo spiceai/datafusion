@@ -338,6 +338,12 @@ physical_plan
 01)ProjectionExec: expr=[2 as count(other_zone.b)]
 02)--PlaceholderRowExec
 
+# A filter counts the offset too
+query P
+SELECT b FROM other_zone WHERE b < '2025-01-01T11:00:00+02:00';
+----
+2025-01-01T10:00:00+02:00
+
 statement ok
 DROP TABLE other_zone;
 
