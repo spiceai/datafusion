@@ -1572,8 +1572,8 @@ fn refuse_volatile_array_comparison(left: &Expr, right: &Expr) -> Result<()> {
 }
 
 /// Whether `array` can hold a NULL element that [`plan_eq_any_with_null_elements`] has
-/// to look for: an array constructor with a nullable element, or an array that reads no
-/// column, such as a cast constructor or a parameter. An array column is not included, and
+/// to look for: an array constructor, also below a cast, with a nullable element, or another
+/// array that reads no column, such as a parameter. An array column is not included, and
 /// neither is an array of structs, lists or maps, in which `array_position` cannot look.
 fn constant_array_may_hold_null(array: &Expr, schema: &DFSchema) -> bool {
     let is_flat = array.get_type(schema).is_ok_and(|t| match t {
@@ -1582,8 +1582,12 @@ fn constant_array_may_hold_null(array: &Expr, schema: &DFSchema) -> bool {
         | DataType::FixedSizeList(element, _) => !element.data_type().is_nested(),
         _ => false,
     });
+    let mut constructor = array;
+    while let Expr::Cast(cast) = constructor {
+        constructor = &cast.expr;
+    }
     is_flat
-        && match array {
+        && match constructor {
             Expr::ScalarFunction(ScalarFunction { func, args })
                 if func.name() == "make_array" =>
             {
