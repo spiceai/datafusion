@@ -3885,7 +3885,7 @@ impl Display for Expr {
             Expr::ScalarSubquery(subquery) => write!(f, "({subquery:?})"),
             Expr::BinaryExpr(expr) => write!(f, "{expr}"),
             Expr::ScalarFunction(fun) => {
-                fmt_function(f, fun.func.display_name(), false, &fun.args, true)
+                fmt_function(f, fun.name(), false, &fun.args, true)
             }
             Expr::WindowFunction(window_fun) => {
                 let WindowFunction { fun, params } = window_fun.as_ref();

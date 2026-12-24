@@ -620,3 +620,68 @@ async fn test_conditional_functions_field_metadata() -> Result<()> {
     }
     Ok(())
 }
+
+/// A dictionary can have a NULL as a value, under a key that is not NULL.
+#[tokio::test]
+async fn any_and_all_over_dictionaries_with_a_null_value() -> Result<()> {
+    use arrow::array::{DictionaryArray, Int32Array, Int64Array, ListArray};
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::Int32Type;
+
+    let dictionary = |keys: Vec<i32>| -> ArrayRef {
+        let values = Int64Array::from(vec![None, Some(1), Some(2), Some(3)]);
+        Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(keys),
+            Arc::new(values),
+        ))
+    };
+    // x: NULL, 1, 3, 3 and a: [1, 2], [NULL, 2], [NULL, 2], [1, 2]
+    let elements = dictionary(vec![1, 2, 0, 2, 0, 2, 1, 2]);
+    let item = Arc::new(Field::new_list_field(elements.data_type().clone(), true));
+    let a = ListArray::new(item, OffsetBuffer::from_lengths([2; 4]), elements, None);
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        (
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            true,
+        ),
+        ("x", dictionary(vec![0, 1, 3, 3]), true),
+        ("a", Arc::new(a), true),
+    ])?;
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", batch)?;
+    for (any, all, reference) in [
+        ("x = ANY(a)", "x <> ALL(a)", "x = a[1] OR x = a[2]"),
+        (
+            "x = ANY(ARRAY[1, 2])",
+            "x <> ALL(ARRAY[1, 2])",
+            "x = 1 OR x = 2",
+        ),
+        (
+            "x = ANY(ARRAY[1, NULL])",
+            "x <> ALL(ARRAY[1, NULL])",
+            "x = 1 OR x = NULL",
+        ),
+        ("3 = ANY(a)", "3 <> ALL(a)", "3 = a[1] OR 3 = a[2]"),
+        (
+            "x = ANY(ARRAY[x, id])",
+            "x <> ALL(ARRAY[x, id])",
+            "x = x OR x = id",
+        ),
+    ] {
+        let rows = |any: String| {
+            let ctx = &ctx;
+            async move {
+                let query = format!("SELECT id, {any} AS r FROM t ORDER BY id");
+                let batches = ctx.sql(&query).await?.collect().await?;
+                Ok::<_, datafusion_common::DataFusionError>(batches_to_sort_string(
+                    &batches,
+                ))
+            }
+        };
+        let expected = rows(reference.to_string()).await?;
+        assert_eq!(rows(any.to_string()).await?, expected, "{any}");
+        assert_eq!(rows(format!("NOT ({all})")).await?, expected, "{all}");
+    }
+    Ok(())
+}

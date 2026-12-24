@@ -35,7 +35,7 @@ use datafusion_expr::{
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_functions_nested::expr_fn::{
-    array_eq_any, array_has, array_max, array_min, array_position, cardinality,
+    array_eq_any, array_max, array_min, array_position, cardinality,
 };
 
 mod binary_op;
@@ -1627,7 +1627,7 @@ fn plan_all_op(
         array_position(haystack.clone(), lit(ScalarValue::Null), lit(1i64)).is_not_null();
 
     let decisive_condition = match compare_op {
-        BinaryOperator::NotEq => array_has(haystack.clone(), needle.clone()),
+        BinaryOperator::NotEq => array_eq_any(haystack.clone(), needle.clone()),
         BinaryOperator::Eq => {
             let all_equal = array_min(haystack.clone())
                 .eq(needle.clone())

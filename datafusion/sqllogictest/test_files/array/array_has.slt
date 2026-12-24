@@ -882,10 +882,46 @@ natural join (select count(*) filter (where 2 = any(array_repeat(k, 1))) from (v
 query TTT
 describe select count(*) filter (where 2 = any(array_repeat(k, 1))), sum(k) filter (where 2 = any(array_repeat(k, 1))) from (values (2)) t(k);
 ----
-count(*) FILTER (WHERE array_has(array_repeat(t.k, Int64(1)), Int64(2))) Int64 NO
-sum(t.k) FILTER (WHERE array_has(array_repeat(t.k, Int64(1)), Int64(2))) Int64 YES
+count(*) FILTER (WHERE array_eq_any(array_repeat(t.k, Int64(1)), Int64(2))) Int64 NO
+sum(t.k) FILTER (WHERE array_eq_any(array_repeat(t.k, Int64(1)), Int64(2))) Int64 YES
 
-# `= ANY` and `array_has` differ beside a NULL, so one does not group by the other.
+# `= ANY` and `array_has` differ beside a NULL, so each has its own value in one query.
+query BB
+select unnest(make_array(2 = any(make_array(1, NULL)))) as m, unnest(make_array(array_has(make_array(1, NULL), 2))) as h;
+----
+NULL false
+
+query II
+select count(x = any(make_array(1, NULL))) as m, count(array_has(make_array(1, NULL), x)) as h from (values (1), (2)) t(x);
+----
+1 2
+
+query II
+select count(x = any(make_array(1, NULL))) over () as m, count(array_has(make_array(1, NULL), x)) over () as h from (values (1), (2)) t(x);
+----
+1 2
+1 2
+
+query II
+select count(*) filter (where (x = any(make_array(1, NULL))) is null) as m, count(*) filter (where array_has(make_array(1, NULL), x) is null) as h
+from (values (1), (2)) t(x);
+----
+1 0
+
+query BBI rowsort
+select array_has(a, 3), 3 = any(a), count(*) from (values (make_array(1, NULL)), (make_array(2)), (make_array(3))) t(a) group by array_has(a, 3), 3 = any(a);
+----
+false NULL 1
+false false 1
+true true 1
+
+query I
+select l.x from (values (1, make_array(1, NULL)), (2, make_array(1, NULL))) l(x, a) join (values (true)) r(b)
+on (l.x = any(l.a)) = r.b and array_has(l.a, l.x) = r.b;
+----
+1
+
+# So one does not group by the other.
 query error must be in GROUP BY
 select 2 = any(a), count(*) from (values (make_array(1, NULL))) t(a) group by array_has(a, 2);
 
@@ -898,6 +934,19 @@ select make_array(2) <> all(make_array(make_array(1), NULL)), make_array(1) <> a
   named_struct('x', 2) <> all(make_array(named_struct('x', 1), NULL)), named_struct('x', 1) <> all(make_array(named_struct('x', 1), NULL));
 ----
 NULL false true NULL false
+
+# Zeros of either sign are equal, as with `=`. The array and the element are constants or columns.
+query BBBBB
+select -0.0 = any(make_array(0.0)), 0.0 = any(make_array(-0.0, NULL)), -0.0 <> all(make_array(0.0)), -0.0 <> all(make_array(1.0, NULL)),
+  make_array(-0.0) = any(make_array(make_array(0.0)));
+----
+true true false NULL true
+
+query BBBB
+select x = any(a), x <> all(a), x = 0.0, x = any(make_array(0.0, y)) from (values (-0.0, make_array(0.0, NULL), 1.0), (0.0, make_array(1.0, -0.0), NULL)) t(x, a, y);
+----
+true false true true
+true false true true
 
 # The same comparison in GROUP BY, HAVING, ORDER BY and DISTINCT ON.
 query BI
@@ -921,12 +970,12 @@ order by x = any(make_array(NULL, 2)), x;
 true 2
 NULL 1
 
-# The column name is that of `array_has`, also when the comparison is nested.
+# The column has the name of the function.
 query TTT
 describe select x = any(make_array(NULL, 2)), not (x = any(make_array(NULL, 2))) from (values (1)) t(x);
 ----
-array_has(make_array(NULL,Int64(2)),t.x) Boolean YES
-NOT array_has(make_array(NULL,Int64(2)),t.x) Boolean YES
+array_eq_any(make_array(NULL,Int64(2)),t.x) Boolean YES
+NOT array_eq_any(make_array(NULL,Int64(2)),t.x) Boolean YES
 
 # Elements that are structs, lists or maps. DuckDB gives the same rows.
 query BBBBBB
@@ -941,12 +990,12 @@ query TT
 explain select 2 = any(range(0, k)) as hit from (values (1), (3)) t(k);
 ----
 logical_plan
-01)Projection: array_has(range(Int64(0), t.k), Int64(2)) AS hit
+01)Projection: array_eq_any(range(Int64(0), t.k), Int64(2)) AS hit
 02)--SubqueryAlias: t
 03)----Projection: column1 AS k
 04)------Values: (Int64(1)), (Int64(3))
 physical_plan
-01)ProjectionExec: expr=[array_has(range(0, column1@0), 2) as hit]
+01)ProjectionExec: expr=[array_eq_any(range(0, column1@0), 2) as hit]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Without a NULL the plan and the column name are those of `array_has`.
@@ -954,24 +1003,24 @@ query TT
 explain select x = any(make_array(1, 2)::BIGINT[]) from (select column1 as x from (values (1), (2))) t;
 ----
 logical_plan
-01)Projection: t.x IN ([Int64(1), Int64(2)]) AS array_has(make_array(Int64(1),Int64(2)),t.x)
+01)Projection: t.x IN ([Int64(1), Int64(2)]) AS array_eq_any(make_array(Int64(1),Int64(2)),t.x)
 02)--SubqueryAlias: t
 03)----Projection: column1 AS x
 04)------Values: (Int64(1)), (Int64(2))
 physical_plan
-01)ProjectionExec: expr=[column1@0 IN (SET) ([1, 2]) as array_has(make_array(Int64(1),Int64(2)),t.x)]
+01)ProjectionExec: expr=[column1@0 IN (SET) ([1, 2]) as array_eq_any(make_array(Int64(1),Int64(2)),t.x)]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 query TT
 explain select count(x = any(make_array(1, 2)::BIGINT[])) from (select column1 as x from (values (1), (2))) t;
 ----
 logical_plan
-01)Aggregate: groupBy=[[]], aggr=[[count(t.x IN ([Int64(1), Int64(2)])) AS count(array_has(make_array(Int64(1),Int64(2)),t.x))]]
+01)Aggregate: groupBy=[[]], aggr=[[count(t.x IN ([Int64(1), Int64(2)])) AS count(array_eq_any(make_array(Int64(1),Int64(2)),t.x))]]
 02)--SubqueryAlias: t
 03)----Projection: column1 AS x
 04)------Values: (Int64(1)), (Int64(2))
 physical_plan
-01)AggregateExec: mode=Single, gby=[], aggr=[count(t.x IN 1, 2) as count(array_has(make_array(Int64(1),Int64(2)),t.x))]
+01)AggregateExec: mode=Single, gby=[], aggr=[count(t.x IN 1, 2) as count(array_eq_any(make_array(Int64(1),Int64(2)),t.x))]
 02)--ProjectionExec: expr=[column1@0 as x]
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
