@@ -22,6 +22,7 @@ use std::mem::size_of_val;
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Int32Type, IntervalUnit, Schema, TimeUnit,
 };
+use datafusion::assert_batches_eq;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DFSchemaRef, Spans, not_impl_err, plan_err};
 use datafusion::error::Result;
@@ -3226,6 +3227,27 @@ async fn substrait_roundtrip(
     let plan2 = from_substrait_plan(&ctx.state(), &proto).await?;
     let plan2 = ctx.state().optimize(&plan2)?;
     Ok(plan2)
+}
+
+/// `= ANY` is displayed as `array_has`, so only the rows show which function is read back.
+#[tokio::test]
+async fn eq_any_keeps_null() -> Result<()> {
+    let ctx = create_context().await?;
+    let sql = "SELECT 3 = ANY(a) IS NULL AS any, array_has(a, 3) IS NULL AS has FROM (VALUES ([1, NULL])) t(a)";
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let plan = substrait_roundtrip(&plan, &ctx).await?;
+    let batches = DataFrame::new(ctx.state(), plan).collect().await?;
+    assert_batches_eq!(
+        [
+            "+------+-------+",
+            "| any  | has   |",
+            "+------+-------+",
+            "| true | false |",
+            "+------+-------+",
+        ],
+        &batches
+    );
+    Ok(())
 }
 
 async fn test_alias(sql_with_alias: &str, sql_no_alias: &str) -> Result<()> {

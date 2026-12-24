@@ -17,7 +17,6 @@ use sqlparser::ast::{
 };
 use sqlparser::ast::{Query, Visit, Visitor};
 
-use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     DFSchema, Diagnostic, HashMap, Result, ScalarValue, Span, internal_datafusion_err,
     internal_err, not_impl_err, plan_err,
@@ -36,9 +35,8 @@ use datafusion_expr::{
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_functions_nested::expr_fn::{
-    array_has, array_max, array_min, array_position, cardinality,
+    array_eq_any, array_has, array_max, array_min, array_position, cardinality,
 };
-use datafusion_functions_nested::position::array_position_udf;
 
 mod binary_op;
 mod function;
@@ -786,16 +784,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     let left_expr = self.sql_to_expr(*left, schema, planner_context)?;
                     let right_expr = self.sql_to_expr(*right, schema, planner_context)?;
                     refuse_volatile_array_comparison(&left_expr, &right_expr)?;
-                    let not_found = if compare_op == BinaryOperator::Eq {
-                        eq_any_not_found(&left_expr, &right_expr, schema)?
-                    } else {
-                        None
-                    };
-                    let found = plan_any_op(left_expr, right_expr, &compare_op)?;
-                    Ok(match not_found {
-                        Some(not_found) => found.or(not_found),
-                        None => found,
-                    })
+                    plan_any_op(left_expr, right_expr, &compare_op)
                 }
             },
             SQLExpr::AllOp {
@@ -1566,105 +1555,14 @@ fn any_op_with_null_handling(bound: Expr, comparison: Expr, arr: Expr) -> Result
         .otherwise(lit(ScalarValue::Boolean(None)))
 }
 
-/// Most plans of these write a side more than once, so a volatile one would be compared
-/// with several of its values. `= ANY` does not, but equal scalar subqueries on its two
-/// sides would share one evaluation.
+/// `ALL`, and `ANY` with another operator than `=`, write a side more than once, so a
+/// volatile one would be compared with several of its values. `= ANY` is one function
+/// call, but equal scalar subqueries on its two sides would share one evaluation.
 fn refuse_volatile_array_comparison(left: &Expr, right: &Expr) -> Result<()> {
     if is_volatile_over(left, &[])? || is_volatile_over(right, &[])? {
         return not_impl_err!("ANY or ALL over an array with a volatile function");
     }
     Ok(())
-}
-
-/// The value of `needle = ANY(array)` when `array_has` does not find `needle`: NULL if the
-/// array has a NULL element, else FALSE, which folds away. Returns `None` where `array_has`
-/// is planned alone:
-/// * for an array constructor, also below a cast, whose elements cannot be NULL;
-/// * for an array that is a column, also below a cast. The result is wrong beside a NULL
-///   there: false, and not NULL.
-fn eq_any_not_found(
-    needle: &Expr,
-    array: &Expr,
-    schema: &DFSchema,
-) -> Result<Option<Expr>> {
-    // A TRY_CAST can make an element NULL, so what is below it does not count.
-    let mut source = array;
-    while let Expr::Cast(cast) = source {
-        source = &cast.expr;
-    }
-    if let Expr::ScalarFunction(ScalarFunction { func, args }) = source
-        && func.name() == "make_array"
-        && !args.iter().any(|arg| arg.nullable(schema).unwrap_or(true))
-    {
-        return Ok(None);
-    }
-    while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = source
-    {
-        source = expr;
-    }
-    if matches!(source, Expr::Column(_) | Expr::OuterReferenceColumn(..)) {
-        return Ok(None);
-    }
-
-    // The type of a parameter can be unknown until it is bound.
-    let known_type = |expr: &Expr| match expr.get_type(schema) {
-        Ok(DataType::Null) | Err(_) => None,
-        Ok(data_type) => Some(data_type),
-    };
-    let array_type = known_type(array);
-    let element_type = match &array_type {
-        Some(
-            DataType::List(element)
-            | DataType::LargeList(element)
-            | DataType::FixedSizeList(element, _),
-        ) => Some(element.data_type().clone()),
-        Some(_) => return Ok(None),
-        None if array.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))? => {
-            known_type(needle)
-        }
-        None => return Ok(None),
-    };
-    let null = match element_type {
-        Some(element) => lit(ScalarValue::try_new_null(&element)?),
-        // This has the type of `needle` once its parameter is bound.
-        None => when(lit(false), needle.clone()).end()?,
-    };
-    let null_result = lit(ScalarValue::Boolean(None));
-    let has_null = array_position_udf()
-        .call(vec![array.clone(), null])
-        .is_not_null();
-    if array_type.is_some() {
-        when(has_null, null_result).otherwise(lit(false))
-    } else {
-        // `array_position` does not accept a bound NULL.
-        when(array.clone().is_null(), null_result.clone())
-            .when(has_null, null_result)
-            .otherwise(lit(false))
-    }
-    .map(Some)
-}
-
-/// Gives a SELECT item without an alias the name it has when each `= ANY` in it is the
-/// plain `array_has`, without [`eq_any_not_found`]. The name cannot be an alias inside the
-/// expression, because a GROUP BY would then not match it.
-pub(crate) fn name_eq_any_as_array_has(expr: Expr, schema: &DFSchema) -> Result<Expr> {
-    let plain = expr.clone().transform_down(|e| {
-        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
-            && *op == Operator::Or
-            && let Expr::ScalarFunction(has) = left.as_ref()
-            && has.func.name() == "array_has"
-            && let [array, needle] = has.args.as_slice()
-            && eq_any_not_found(needle, array, schema)?.as_ref() == Some(right.as_ref())
-        {
-            return Ok(Transformed::yes(left.as_ref().clone()));
-        }
-        Ok(Transformed::no(e))
-    })?;
-    if plain.transformed {
-        let name = plain.data.schema_name().to_string();
-        return Ok(expr.alias(name));
-    }
-    Ok(expr)
 }
 
 /// Plans a `<left> <op> ANY(<right>)` expression for non-subquery operands.
@@ -1674,7 +1572,7 @@ fn plan_any_op(
     compare_op: &BinaryOperator,
 ) -> Result<Expr> {
     match compare_op {
-        BinaryOperator::Eq => Ok(array_has(right_expr, left_expr)),
+        BinaryOperator::Eq => Ok(array_eq_any(right_expr, left_expr)),
         BinaryOperator::NotEq => {
             let min = array_min(right_expr.clone());
             let max = array_max(right_expr.clone());

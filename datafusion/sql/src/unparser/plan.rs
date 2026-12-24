@@ -6574,7 +6574,7 @@ impl Unparser<'_> {
         let exprs = projection
             .expr
             .iter()
-            .map(|e| self.expr_to_sql(e))
+            .map(|e| self.unnest_array_to_sql(e))
             .collect::<Result<Vec<_>>>()?;
         unnest_relation.array_exprs(exprs);
 
@@ -6617,7 +6617,7 @@ impl Unparser<'_> {
             return Ok(None);
         };
 
-        let input_expr = self.expr_to_sql(first_expr)?;
+        let input_expr = self.unnest_array_to_sql(first_expr)?;
 
         let mut flatten = FlattenRelationBuilder::default();
         flatten.input_expr(input_expr);

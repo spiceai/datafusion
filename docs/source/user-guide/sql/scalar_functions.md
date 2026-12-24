@@ -3313,6 +3313,7 @@ _Alias of [current_date](#current_date)._
 - [array_distinct](#array_distinct)
 - [array_element](#array_element)
 - [array_empty](#array_empty)
+- [array_eq_any](#array_eq_any)
 - [array_except](#array_except)
 - [array_extract](#array_extract)
 - [array_filter](#array_filter)
@@ -3747,6 +3748,30 @@ array_element(array, index)
 ### `array_empty`
 
 _Alias of [empty](#empty)._
+
+### `array_eq_any`
+
+Returns the result of `element = ANY(array)`: true if the array contains the element. If it does not, returns NULL if the array has a NULL element and false otherwise. `array_has` returns false in both cases.
+
+```sql
+array_eq_any(array, element)
+```
+
+#### Arguments
+
+- **array**: Array expression. Can be a constant, column, or function, and any combination of array operators.
+- **element**: Scalar or Array expression. Can be a constant, column, or function, and any combination of array operators.
+
+#### Example
+
+```sql
+> select 2 = any([1, 2, NULL]) as a, 3 = any([1, 2, NULL]) as b, 3 = any([1, 2]) as c;
++------+------+-------+
+| a    | b    | c     |
++------+------+-------+
+| true | NULL | false |
++------+------+-------+
+```
 
 ### `array_except`
 

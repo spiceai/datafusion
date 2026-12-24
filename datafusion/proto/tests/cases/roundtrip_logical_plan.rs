@@ -1558,6 +1558,34 @@ async fn roundtrip_logical_plan_unnest() -> Result<()> {
     Ok(())
 }
 
+/// `= ANY` is displayed as `array_has`, so only the rows show which function is read back.
+#[tokio::test]
+async fn roundtrip_eq_any_keeps_null() -> Result<()> {
+    let ctx = SessionContext::new();
+    let sql =
+        "SELECT 3 = ANY(a) AS any, array_has(a, 3) AS has FROM (VALUES ([1, NULL])) t(a)";
+    let expected = "\
++-----+-------+
+| any | has   |
++-----+-------+
+|     | false |
++-----+-------+";
+
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let plan = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let bytes = datafusion_proto::bytes::physical_plan_to_bytes(plan)?;
+    let plan =
+        datafusion_proto::bytes::physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn roundtrip_expr_api() -> Result<()> {
     let ctx = SessionContext::new();
@@ -1584,6 +1612,7 @@ async fn roundtrip_expr_api() -> Result<()> {
             make_array(vec![lit(3), lit(4)]),
         ]),
         make_array(vec![lit(1), lit(2), lit(3)]),
+        array_eq_any(make_array(vec![lit(1), lit(2), lit(3)]), lit(4)),
         array_has(make_array(vec![lit(1), lit(2), lit(3)]), lit(1)),
         array_has_all(
             make_array(vec![lit(1), lit(2), lit(3)]),

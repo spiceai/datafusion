@@ -117,6 +117,15 @@ impl ScalarFunctionExpr {
         &self.name
     }
 
+    /// The name of the function in the text of this expression
+    fn display_name(&self) -> &str {
+        if self.name == self.fun.name() {
+            self.fun.display_name()
+        } else {
+            &self.name
+        }
+    }
+
     /// Input arguments
     pub fn args(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.args
@@ -186,7 +195,7 @@ impl ScalarFunctionExpr {
 
 impl fmt::Display for ScalarFunctionExpr {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}({})", self.name, expr_vec_fmt!(self.args))
+        write!(f, "{}({})", self.display_name(), expr_vec_fmt!(self.args))
     }
 }
 
@@ -350,7 +359,7 @@ impl PhysicalExpr for ScalarFunctionExpr {
     }
 
     fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}(", self.name)?;
+        write!(f, "{}(", self.display_name())?;
         for (i, expr) in self.args.iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;

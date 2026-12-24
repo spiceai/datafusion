@@ -26,7 +26,8 @@ use regex::Regex;
 use sqlparser::tokenizer::Span;
 use sqlparser::{
     ast::{
-        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo, WindowFrameBound,
+        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo,
+        WindowFrameBound, helpers::attached_token::AttachedToken,
     },
     keywords::ALL_KEYWORDS,
 };
@@ -903,16 +904,7 @@ impl PostgreSqlDialect {
             return internal_err!("array_has expected 2 arguments, got {}", args.len());
         };
 
-        Ok(Some(ast::Expr::AnyOp {
-            // Recurse through the annotated entry point so the stack-growth
-            // protection engages on nested arguments; see issue #23056.
-            left: Box::new(super::precedence::predicate_operand(
-                unparser.expr_to_sql_with_nesting(needle)?,
-            )),
-            compare_op: BinaryOperator::Eq,
-            right: Box::new(unparser.expr_to_sql_with_nesting(haystack)?),
-            is_some: false,
-        }))
+        unparser.eq_any_to_sql(haystack, needle).map(Some)
     }
 
     fn round_to_sql_enforce_numeric(
@@ -1124,6 +1116,36 @@ impl Dialect for DuckDBDialect {
             );
         }
 
+        if func_name == "array_eq_any"
+            && let [array, element] = args
+            && !matches!(array, Expr::ScalarSubquery(_))
+        {
+            // `array_distinct` drops a NULL in DuckDB. It does not change what `= ANY` finds.
+            let array = match array {
+                Expr::ScalarFunction(function)
+                    if function.func.name() == "array_distinct"
+                        && function.args.len() == 1 =>
+                {
+                    &function.args[0]
+                }
+                _ => array,
+            };
+            if !can_be_null_array(array) {
+                return unparser.eq_any_to_sql(array, element).map(Some);
+            }
+            // `= ANY` over a NULL array is false in DuckDB, and NULL in PostgreSQL and here.
+            return Ok(Some(ast::Expr::Case {
+                case_token: AttachedToken::empty(),
+                end_token: AttachedToken::empty(),
+                operand: None,
+                conditions: vec![ast::CaseWhen {
+                    condition: unparser.expr_to_sql(&array.clone().is_not_null())?,
+                    result: unparser.eq_any_to_sql(array, element)?,
+                }],
+                else_result: None,
+            }));
+        }
+
         Ok(None)
     }
 
@@ -1160,6 +1182,16 @@ impl Dialect for DuckDBDialect {
 
     fn distinct_from_style(&self) -> DistinctFromStyle {
         DistinctFromStyle::FullText
+    }
+}
+
+fn can_be_null_array(array: &Expr) -> bool {
+    match array {
+        Expr::Cast(cast) => can_be_null_array(&cast.expr),
+        Expr::Alias(alias) => can_be_null_array(&alias.expr),
+        Expr::Literal(value, _) => value.is_null(),
+        Expr::ScalarFunction(function) => function.func.name() != "make_array",
+        _ => true,
     }
 }
 

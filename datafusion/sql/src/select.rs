@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::expr::{QUALIFY_HELP, name_eq_any_as_array_has, reject_window_functions};
+use crate::expr::{QUALIFY_HELP, reject_window_functions};
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use crate::query::to_order_by_exprs_with_select;
 use crate::utils::{
@@ -1159,10 +1159,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     &plan.using_columns()?,
                 )?;
 
-                Ok(SelectExpr::Expression(name_eq_any_as_array_has(
-                    col,
-                    plan.schema(),
-                )?))
+                Ok(SelectExpr::Expression(col))
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 let select_expr =

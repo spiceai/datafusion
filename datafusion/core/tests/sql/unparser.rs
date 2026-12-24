@@ -38,7 +38,10 @@ use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
 use datafusion_expr::Expr;
-use datafusion_sql::unparser::dialect::{DefaultDialect, DuckDBDialect, MySqlDialect};
+use datafusion_sql::unparser::dialect::{
+    DefaultDialect, Dialect, DuckDBDialect, MySqlDialect, PostgreSqlDialect,
+    SnowflakeDialect, SqliteDialect,
+};
 use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
 use recursive::{set_minimum_stack_size, set_stack_allocation_size};
@@ -1408,27 +1411,39 @@ fn nest_each_operand(operators: &[&str], operands: &[String]) -> Vec<String> {
 }
 
 /// `= ANY` over an array that can hold a NULL.
-const EQ_ANY_QUERIES: [&str; 8] = [
+const EQ_ANY_QUERIES: [&str; 18] = [
     "SELECT x = ANY(ARRAY[x, NULL]) AS r FROM t",
     "SELECT y = ANY(ARRAY[x, NULL]) AS r FROM t",
     "SELECT id AS r FROM t WHERE NOT (y = ANY(ARRAY[x, 2]))",
     "SELECT id AS r FROM t WHERE NOT (3 = ANY(array_append(ARRAY[id], x)))",
+    "SELECT 3 = ANY(array_append(ARRAY[id], 2)) AS r FROM t",
+    "SELECT id AS r FROM t WHERE NOT (3 = ANY(array_distinct(ARRAY[id, NULL])))",
     "SELECT 3 = ANY(coalesce(ARRAY[id, x], ARRAY[1])) AS r FROM t",
     "SELECT 3 = ANY(ARRAY[1, NULL]) AS r FROM t",
     "SELECT y = ANY(ARRAY[x, NULL]) AS r, count(*) AS c FROM t GROUP BY y = ANY(ARRAY[x, NULL])",
     "SELECT ARRAY[id] = ANY(ARRAY[ARRAY[x], CASE WHEN id < 3 THEN ARRAY[y] END]) AS r FROM t",
+    "SELECT ARRAY[id] = ANY(ARRAY[ARRAY[3], NULL]) AS r FROM t",
+    // The array is a column.
+    "SELECT id, x = ANY(a) AS r, y + 1 = ANY(a) AS s FROM t",
+    "SELECT id AS r FROM t WHERE NOT (3 = ANY(a))",
+    "SELECT id, (3 = ANY(a)) IS NULL AS r FROM t",
+    "SELECT id, NOT (3 = ANY(a)) AS r FROM t",
+    "SELECT id, (3 = ANY(a)) = (x = 1) AS r, (y = 1) = ANY(ARRAY[4 = ANY(a), NULL]) AS s FROM t",
+    "SELECT id, CASE WHEN x = ANY(a) THEN 1 ELSE 2 END AS r, x > 1 OR 3 = ANY(a) AND id = 2 AS s FROM t",
+    "SELECT count(*) FILTER (WHERE NOT (3 = ANY(a))) AS r, max(1 = ANY(a)) AS s FROM t",
 ];
 
-/// The DuckDB SQL of each query in [`EQ_ANY_QUERIES`], from its plan before and after the
+/// The SQL of each query in [`EQ_ANY_QUERIES`], from its plan before and after the
 /// optimizer, and the rows here.
-async fn eq_any_as_duckdb_sql() -> Result<Vec<(String, [String; 2], Vec<String>)>> {
-    let ctx = SessionContext::new();
-    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, y BIGINT) AS VALUES (1, 1, 1), (2, NULL, 5), (3, 2, NULL), (4, 7, 2)")
+async fn unparse_eq_any(
+    ctx: &SessionContext,
+    dialect: &dyn Dialect,
+) -> Result<Vec<(&'static str, [String; 2], Vec<String>)>> {
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, y BIGINT, a BIGINT[]) AS VALUES (1, 1, 1, [1, NULL]), (2, NULL, 5, [3, NULL]), (3, 2, NULL, []), (4, 7, 2, NULL)")
         .await?
         .collect()
         .await?;
-    let dialect = DuckDBDialect::new();
-    let unparser = Unparser::new(&dialect);
+    let unparser = Unparser::new(dialect);
     let mut queries = vec![];
     for query in EQ_ANY_QUERIES {
         let plan = ctx.sql(query).await?.into_unoptimized_plan();
@@ -1437,22 +1452,75 @@ async fn eq_any_as_duckdb_sql() -> Result<Vec<(String, [String; 2], Vec<String>)
             unparser.plan_to_sql(&plan)?.to_string(),
             unparser.plan_to_sql(&optimized)?.to_string(),
         ];
-        queries.push((query.to_string(), sql, csv_rows(&ctx, query).await?));
+        queries.push((query, sql, csv_rows(ctx, query).await?));
     }
     Ok(queries)
 }
 
-/// DuckDB has no `array_position` with a start.
-/// `eq_any_with_a_null_runs_in_duckdb` runs the same SQL there.
 #[tokio::test]
-async fn eq_any_with_a_null_has_no_start_position() -> Result<()> {
-    for (query, unparsed, _) in eq_any_as_duckdb_sql().await? {
-        for sql in unparsed {
-            assert!(!sql.contains(", NULL, 1)"), "{query}\n{sql}");
+async fn eq_any_with_a_null_round_trips() -> Result<()> {
+    let ctx = SessionContext::new();
+    for (query, unparsed, rows) in unparse_eq_any(&ctx, &DefaultDialect {}).await? {
+        // The optimizer writes the argument of `coalesce` twice, so it gives it a name
+        // that is reserved here.
+        let plans = if query.contains("coalesce(") { 1 } else { 2 };
+        for sql in unparsed.into_iter().take(plans) {
+            let actual = csv_rows(&ctx, &sql).await;
             assert!(
-                sql.contains("array_position(") || !query.contains("[x, NULL]"),
-                "{query}\n{sql}"
+                actual.as_ref().is_ok_and(|r| *r == rows),
+                "{query}\n{sql}\n{actual:?}"
             );
+        }
+    }
+    Ok(())
+}
+
+/// Each dialect writes the operator, as `array_has` is false beside a NULL.
+#[tokio::test]
+async fn eq_any_is_the_operator_in_each_dialect() -> Result<()> {
+    let dialects: [Box<dyn Dialect>; 6] = [
+        Box::new(DefaultDialect {}),
+        Box::new(DuckDBDialect::new()),
+        Box::new(PostgreSqlDialect {}),
+        Box::new(MySqlDialect {}),
+        Box::new(SqliteDialect {}),
+        Box::new(SnowflakeDialect::new()),
+    ];
+    for dialect in dialects {
+        let ctx = SessionContext::new();
+        for (query, unparsed, _) in unparse_eq_any(&ctx, dialect.as_ref()).await? {
+            for sql in unparsed {
+                assert!(
+                    !sql.contains("array_eq_any") && !sql.contains("array_has"),
+                    "{query}\n{sql}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `UNNEST` does not accept a NULL without a type, and a NULL array has no rows.
+#[tokio::test]
+async fn unnest_of_a_null_array_round_trips() -> Result<()> {
+    let ctx = SessionContext::new();
+    let dialects: [Box<dyn Dialect>; 3] = [
+        Box::new(DefaultDialect {}),
+        Box::new(DuckDBDialect::new()),
+        Box::new(PostgreSqlDialect {}),
+    ];
+    for query in [
+        "SELECT count(*) AS n FROM (SELECT unnest(NULL::bigint[]) AS u) s",
+        "SELECT count(u) AS n FROM (SELECT unnest(NULL::bigint[]) AS u) s",
+        "SELECT count(*) AS n FROM unnest(NULL::bigint[]) AS s(u)",
+    ] {
+        assert_eq!(csv_rows(&ctx, query).await?, ["0"], "{query}");
+        let plan = ctx.sql(query).await?.into_optimized_plan()?;
+        for dialect in &dialects {
+            let sql = Unparser::new(dialect.as_ref())
+                .plan_to_sql(&plan)?
+                .to_string();
+            assert_eq!(csv_rows(&ctx, &sql).await?, ["0"], "{query}\n{sql}");
         }
     }
     Ok(())
@@ -1464,7 +1532,7 @@ async fn eq_any_with_a_null_runs_in_duckdb() -> Result<()> {
     let duckdb = |query: &str| -> Vec<String> {
         let output = std::process::Command::new("duckdb")
             .args(["-csv", "-noheader", "-nullvalue", "", "-c"])
-            .arg("CREATE TABLE t (id BIGINT, x BIGINT, y BIGINT); INSERT INTO t VALUES (1, 1, 1), (2, NULL, 5), (3, 2, NULL), (4, 7, 2)")
+            .arg("CREATE TABLE t (id BIGINT, x BIGINT, y BIGINT, a BIGINT[]); INSERT INTO t VALUES (1, 1, 1, [1, NULL]), (2, NULL, 5, [3, NULL]), (3, 2, NULL, []), (4, 7, 2, NULL)")
             .args(["-c", query])
             .output()
             .expect("run duckdb");
@@ -1478,9 +1546,15 @@ async fn eq_any_with_a_null_runs_in_duckdb() -> Result<()> {
         rows.sort_unstable();
         rows
     };
-    for (query, unparsed, rows) in eq_any_as_duckdb_sql().await? {
+    let ctx = SessionContext::new();
+    let dialect = DuckDBDialect::new();
+    for (query, unparsed, rows) in unparse_eq_any(&ctx, &dialect).await? {
         let rows: Vec<_> = rows.iter().map(|row| row.replace('"', "")).collect();
-        assert_eq!(rows, duckdb(&query), "{query}");
+        // DuckDB has false for the NULL array in `a`, and PostgreSQL has NULL.
+        // Its `array_distinct` drops a NULL.
+        if !query.contains("ANY(a)") && !query.contains("array_distinct(") {
+            assert_eq!(rows, duckdb(query), "{query}");
+        }
         for sql in unparsed {
             assert_eq!(rows, duckdb(&sql), "{query}\n{sql}");
         }

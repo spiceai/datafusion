@@ -177,6 +177,13 @@ impl ScalarUDF {
         self.inner.schema_name(args)
     }
 
+    /// Returns the name of this function in a plan that is displayed.
+    ///
+    /// See [`ScalarUDFImpl::display_name`] for more details
+    pub fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
     /// Returns the aliases for this function.
     ///
     /// See [`ScalarUDF::with_aliases`] for more details
@@ -550,6 +557,13 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
             ))
         }
         inner(self.name(), args)
+    }
+
+    /// Returns the name of this function in the text of an expression. That text is also
+    /// in the name of some columns, such as an aggregate with a FILTER. A function that has
+    /// another name in [`Self::schema_name`] returns it here too.
+    fn display_name(&self) -> &str {
+        self.name()
     }
 
     /// Returns a [`Signature`] describing the argument types for which this
@@ -1148,6 +1162,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
         self.inner.schema_name(args)
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
     }
 
     fn signature(&self) -> &Signature {

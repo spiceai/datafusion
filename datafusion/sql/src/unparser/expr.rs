@@ -222,7 +222,16 @@ impl Unparser<'_> {
                     return Ok(expr);
                 }
 
-                self.scalar_function_to_sql(func_name, args)
+                match args.as_slice() {
+                    // `= ANY((SELECT ..))` compares with the rows and not with an array.
+                    [array, element]
+                        if func_name == "array_eq_any"
+                            && !matches!(array, Expr::ScalarSubquery(_)) =>
+                    {
+                        self.eq_any_to_sql(array, element)
+                    }
+                    _ => self.scalar_function_to_sql(func_name, args),
+                }
             }
             Expr::Between(Between {
                 expr,
@@ -850,6 +859,37 @@ impl Unparser<'_> {
             elem: args,
             named: self.dialect.use_array_keyword_for_array_literals(),
         }))
+    }
+
+    /// Writes `element = ANY(array)`.
+    pub(super) fn eq_any_to_sql(
+        &self,
+        array: &Expr,
+        element: &Expr,
+    ) -> Result<ast::Expr> {
+        // Recurse through the annotated entry point so the stack-growth
+        // protection engages on nested arguments; see issue #23056.
+        Ok(ast::Expr::AnyOp {
+            left: Box::new(predicate_operand(self.expr_to_sql_with_nesting(element)?)),
+            compare_op: BinaryOperator::Eq,
+            right: Box::new(self.expr_to_sql_with_nesting(array)?),
+            is_some: false,
+        })
+    }
+
+    /// Writes the array of an `UNNEST`. A NULL array has no rows, as `[]`, and `UNNEST`
+    /// does not accept a NULL without a type.
+    pub(super) fn unnest_array_to_sql(&self, array: &Expr) -> Result<ast::Expr> {
+        match array {
+            Expr::Literal(value, _) if value.is_null() && value.data_type().is_list() => {
+                Ok(ast::Expr::Array(Array {
+                    elem: vec![],
+                    named: self.dialect.use_array_keyword_for_array_literals(),
+                }))
+            }
+            Expr::Alias(alias) => self.unnest_array_to_sql(&alias.expr),
+            _ => self.expr_to_sql(array),
+        }
     }
 
     fn scalar_value_list_to_sql(&self, array: &ArrayRef) -> Result<ast::Expr> {
@@ -1890,7 +1930,8 @@ impl Unparser<'_> {
             | ScalarValue::BinaryView(None)
             | ScalarValue::FixedSizeBinary(_, None)
             | ScalarValue::LargeBinary(None) => Ok(ast::Expr::value(ast::Value::Null)),
-            // The values of a NULL list are empty, so it would be written as `[]`.
+            // The values of a NULL list are empty, so it would be written as `[]`. That is
+            // right only in an `UNNEST`, see `unnest_array_to_sql`.
             ScalarValue::FixedSizeList(_)
             | ScalarValue::List(_)
             | ScalarValue::LargeList(_)
@@ -2296,7 +2337,8 @@ impl Unparser<'_> {
     /// Converts an UNNEST operation to an AST expression by wrapping it as a function call,
     /// since there is no direct representation for UNNEST in the AST.
     fn unnest_to_sql(&self, unnest: &Unnest) -> Result<ast::Expr> {
-        let args = self.function_args_to_sql(std::slice::from_ref(&unnest.expr))?;
+        let array = self.unnest_array_to_sql(&unnest.expr)?;
+        let args = vec![ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(array))];
 
         Ok(ast::Expr::Function(Function {
             name: ObjectName::from(vec![Ident {

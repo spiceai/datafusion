@@ -740,6 +740,12 @@ select 5 = any(make_array(1, NULL)), 5 = any(make_array(5, NULL)), 5 = any(make_
 ----
 NULL true NULL NULL false false
 
+# Nothing equals an element of an empty array, also NULL. A NULL array gives NULL.
+query BBB
+select NULL = any(make_array()::INT[]), NULL = any(NULL::INT[]), 5 = any(NULL::INT[]);
+----
+false NULL NULL
+
 query I
 select x from (values (1), (2), (NULL)) t(x) where not (x = any(make_array(NULL, 2)));
 ----
@@ -837,11 +843,61 @@ deallocate eq_any_typed;
 statement ok
 deallocate eq_any_both;
 
-# An array column is not covered: this should be NULL.
-query B
-select 3 = any(a) from (values (make_array(1, NULL))) t(a);
+# The array is a column, and the element a constant or a column.
+query IBBB
+select k, 3 = any(a), x = any(a), array_has(a, 3) as has from (values (1, make_array(1, NULL), 1), (2, make_array(3, NULL), NULL),
+  (3, make_array(2), 3), (4, NULL, 1), (5, make_array(), NULL), (6, make_array(NULL::INT), 9)) t(k, a, x) order by k;
 ----
-false
+1 NULL true false
+2 true NULL true
+3 false false false
+4 NULL NULL NULL
+5 false false false
+6 NULL NULL false
+
+# Each type of list, as a constant and for each row.
+query BBBBB
+select 3 = any(arrow_cast(make_array(1, NULL), 'ListView(Int64)')), 3 = any(arrow_cast(make_array(1, NULL), 'LargeListView(Int64)')),
+  3 = any(arrow_cast(make_array(1, NULL), 'LargeList(Int64)')), 3 = any(arrow_cast(make_array(1, NULL), 'FixedSizeList(2, Int64)')),
+  3 = any(arrow_cast(make_array(1, 2), 'ListView(Int64)'));
+----
+NULL NULL NULL NULL false
+
+query IBBBB
+select k, 3 = any(arrow_cast(make_array(k, NULL), 'ListView(Int64)')), 3 = any(arrow_cast(make_array(k, NULL), 'LargeListView(Int64)')),
+  3 = any(arrow_cast(make_array(k, NULL), 'LargeList(Int64)')), 3 = any(arrow_cast(make_array(k, NULL), 'FixedSizeList(2, Int64)'))
+from (values (1), (3)) t(k) order by k;
+----
+1 NULL NULL NULL NULL
+3 true true true true
+
+# The name of an aggregate has the text of its filter. It does not depend on the type of
+# the elements, so these two have the same column.
+query I
+select count(*) from (select count(*) filter (where 2 = any(array_repeat(k, 1))) from (values (2::INT)) t(k)) a
+natural join (select count(*) filter (where 2 = any(array_repeat(k, 1))) from (values (3::BIGINT)) t(k)) b;
+----
+0
+
+query TTT
+describe select count(*) filter (where 2 = any(array_repeat(k, 1))), sum(k) filter (where 2 = any(array_repeat(k, 1))) from (values (2)) t(k);
+----
+count(*) FILTER (WHERE array_has(array_repeat(t.k, Int64(1)), Int64(2))) Int64 NO
+sum(t.k) FILTER (WHERE array_has(array_repeat(t.k, Int64(1)), Int64(2))) Int64 YES
+
+# `= ANY` and `array_has` differ beside a NULL, so one does not group by the other.
+query error must be in GROUP BY
+select 2 = any(a), count(*) from (values (make_array(1, NULL))) t(a) group by array_has(a, 2);
+
+query error must match initial ORDER BY
+select distinct on (2 = any(a)) a from (values (make_array(1, NULL))) t(a) order by array_has(a, 2);
+
+# `<> ALL` over nested elements beside a NULL. DuckDB gives the same rows.
+query BBBBB
+select make_array(2) <> all(make_array(make_array(1), NULL)), make_array(1) <> all(make_array(make_array(1), NULL)), make_array(2) <> all(make_array(make_array(1), make_array(3))),
+  named_struct('x', 2) <> all(make_array(named_struct('x', 1), NULL)), named_struct('x', 1) <> all(make_array(named_struct('x', 1), NULL));
+----
+NULL false true NULL false
 
 # The same comparison in GROUP BY, HAVING, ORDER BY and DISTINCT ON.
 query BI
@@ -879,6 +935,19 @@ select named_struct('a', 1) = any(make_array(named_struct('a', 1), NULL)), named
   map(make_array('b'), make_array(1)) = any(make_array(map(make_array('a'), make_array(1)), NULL));
 ----
 true NULL true NULL false NULL
+
+# The plan has one function over the array.
+query TT
+explain select 2 = any(range(0, k)) as hit from (values (1), (3)) t(k);
+----
+logical_plan
+01)Projection: array_has(range(Int64(0), t.k), Int64(2)) AS hit
+02)--SubqueryAlias: t
+03)----Projection: column1 AS k
+04)------Values: (Int64(1)), (Int64(3))
+physical_plan
+01)ProjectionExec: expr=[array_has(range(0, column1@0), 2) as hit]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Without a NULL the plan and the column name are those of `array_has`.
 query TT

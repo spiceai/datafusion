@@ -569,6 +569,7 @@ mod test {
     use arrow::datatypes::{Field, TimeUnit::Nanosecond};
     use datafusion_expr::{Cast, Expr, col, lit};
     use datafusion_functions::core::get_field;
+    use datafusion_functions_nested::array_eq_any::array_eq_any_udf;
     use datafusion_functions_nested::array_has::{
         array_has_all_udf, array_has_any_udf, array_has_udf,
     };
@@ -986,6 +987,16 @@ mod test {
         ]);
 
         test_array_predicate_pushdown("array_has_udf", expr, 1, 2, true);
+    }
+
+    #[test]
+    fn array_eq_any_udf_pushdown_filters_rows() {
+        let expr = array_eq_any_udf().call(vec![
+            col("letters"),
+            Expr::Literal(ScalarValue::Utf8(Some("c".to_string())), None),
+        ]);
+
+        test_array_predicate_pushdown("array_eq_any_udf", expr, 1, 2, true);
     }
 
     #[test]

@@ -250,7 +250,7 @@ fn array_has_inner_for_array(haystack: &ArrayRef, needle: &ArrayRef) -> Result<A
 }
 
 #[derive(Copy, Clone)]
-enum ArrayWrapper<'a> {
+pub(crate) enum ArrayWrapper<'a> {
     FixedSizeList(&'a arrow::array::FixedSizeListArray),
     List(&'a arrow::array::GenericListArray<i32>),
     LargeList(&'a arrow::array::GenericListArray<i64>),
@@ -294,7 +294,7 @@ impl<'a> ArrayWrapper<'a> {
         }
     }
 
-    fn values(&self) -> &ArrayRef {
+    pub(crate) fn values(&self) -> &ArrayRef {
         match self {
             ArrayWrapper::FixedSizeList(arr) => arr.values(),
             ArrayWrapper::List(arr) => arr.values(),
@@ -310,7 +310,7 @@ impl<'a> ArrayWrapper<'a> {
         }
     }
 
-    fn offsets(&self) -> Box<dyn Iterator<Item = usize> + 'a> {
+    pub(crate) fn offsets(&self) -> Box<dyn Iterator<Item = usize> + 'a> {
         match self {
             ArrayWrapper::FixedSizeList(arr) => {
                 let value_length = arr.value_length() as usize;
@@ -325,7 +325,7 @@ impl<'a> ArrayWrapper<'a> {
         }
     }
 
-    fn nulls(&self) -> Option<&NullBuffer> {
+    pub(crate) fn nulls(&self) -> Option<&NullBuffer> {
         match self {
             ArrayWrapper::FixedSizeList(arr) => arr.nulls(),
             ArrayWrapper::List(arr) => arr.nulls(),
