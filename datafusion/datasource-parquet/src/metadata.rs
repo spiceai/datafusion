@@ -50,7 +50,7 @@ use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::async_reader::ObjectVersionType;
 use parquet::arrow::{parquet_column, parquet_to_arrow_schema};
-use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
+use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
     FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
     ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
@@ -105,6 +105,63 @@ pub(crate) fn version_from_head_if_same_generation(
 /// merged result to be `Inexact` rather than `Absent`, as the estimate
 /// would be too unreliable otherwise.
 const PARTIAL_NDV_THRESHOLD: f64 = 0.75;
+
+fn requires_unsigned_byte_array_order(column: &ColumnDescriptor) -> bool {
+    matches!(
+        column.physical_type(),
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+    ) && column.sort_order() != SortOrder::SIGNED
+}
+
+/// Whether a column's min/max bounds lack a comparison order matching Arrow's.
+///
+/// The deprecated Parquet `min`/`max` fields use signed comparison, unlike
+/// Arrow's string and binary comparisons. Even the modern bounds cannot be
+/// interpreted without the corresponding footer `column_orders` entry.
+/// Signed logical types, such as decimals, retain their existing behavior.
+/// Columns with undefined sort orders, such as `INT96`, never have usable
+/// min/max bounds regardless of their physical type. The `INT96` check is
+/// defensive because parquet-rs does not currently expose those bounds.
+pub(crate) fn has_untrusted_min_max_order(
+    parquet_schema: &SchemaDescriptor,
+    column_orders: Option<&[ColumnOrder]>,
+    parquet_column_index: usize,
+) -> bool {
+    let column = parquet_schema.column(parquet_column_index);
+    if column.sort_order() == SortOrder::UNDEFINED {
+        return true;
+    }
+    requires_unsigned_byte_array_order(&column)
+        && (column.sort_order() != SortOrder::UNSIGNED
+            || column_orders
+                .and_then(|orders| orders.get(parquet_column_index))
+                .copied()
+                != Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)))
+}
+
+/// Whether any row group provides bounds in the deprecated signed order for a
+/// column with an unsigned order, or the logical order of a byte array is
+/// undefined. Unsigned integers have the same problem as byte arrays: the
+/// deprecated bounds compare 4294967295 as -1.
+pub(crate) fn has_untrusted_unsigned_stats<'a>(
+    parquet_schema: &SchemaDescriptor,
+    parquet_column_index: Option<usize>,
+    row_groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
+) -> bool {
+    parquet_column_index.is_some_and(|index| {
+        let column = parquet_schema.column(index);
+        let is_unsigned = column.sort_order() == SortOrder::UNSIGNED;
+        (is_unsigned || requires_unsigned_byte_array_order(&column))
+            && (!is_unsigned
+                || row_groups.into_iter().any(|group| {
+                    group.column(index).statistics().is_some_and(|stats| {
+                        stats.is_min_max_deprecated()
+                            && (stats.min_bytes_opt().is_some()
+                                || stats.max_bytes_opt().is_some())
+                    })
+                }))
+    })
+}
 
 /// Handles fetching Parquet file schema, metadata and statistics
 /// from object store.
@@ -597,6 +654,23 @@ impl<'a> DFParquetMetadata<'a> {
                                 .with_missing_null_counts_as_zero(
                                     missing_null_counts_as_zero,
                                 );
+                            let parquet_index = stats_converter.parquet_column_index();
+                            if parquet_index.is_some_and(|index| {
+                                has_untrusted_min_max_order(
+                                    file_metadata.schema_descr(),
+                                    file_metadata.column_orders().map(Vec::as_slice),
+                                    index,
+                                )
+                            }) || has_untrusted_unsigned_stats(
+                                file_metadata.schema_descr(),
+                                parquet_index,
+                                row_groups_metadata,
+                            ) {
+                                // The remaining row groups cannot establish bounds
+                                // for the whole file. Keep unrelated statistics.
+                                min_accs[idx] = None;
+                                max_accs[idx] = None;
+                            }
                             let mut accumulators = StatisticsAccumulators {
                                 min_accs: &mut min_accs,
                                 max_accs: &mut max_accs,
@@ -912,60 +986,6 @@ fn cast_keeps_values_apart(from: &DataType, to: &DataType) -> bool {
         DataType::Float64 => from.primitive_width() <= Some(4),
         _ => true,
     }
-}
-
-fn requires_unsigned_byte_array_order(column: &ColumnDescriptor) -> bool {
-    matches!(
-        column.physical_type(),
-        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
-    ) && column.sort_order() != SortOrder::SIGNED
-}
-
-/// Whether a column's min/max bounds lack a comparison order matching Arrow's.
-///
-/// The deprecated Parquet `min`/`max` fields use signed comparison, unlike
-/// Arrow's string and binary comparisons. Even the modern bounds cannot be
-/// interpreted without the corresponding footer `column_orders` entry.
-/// Signed logical types, such as decimals, retain their existing behavior.
-/// Columns with undefined sort orders, such as `INT96`, never have usable
-/// min/max bounds regardless of their physical type. The `INT96` check is
-/// defensive because parquet-rs does not currently expose those bounds.
-fn has_untrusted_min_max_order(
-    parquet_schema: &SchemaDescriptor,
-    column_orders: Option<&[ColumnOrder]>,
-    parquet_column_index: usize,
-) -> bool {
-    let column = parquet_schema.column(parquet_column_index);
-    if column.sort_order() == SortOrder::UNDEFINED {
-        return true;
-    }
-    requires_unsigned_byte_array_order(&column)
-        && (column.sort_order() != SortOrder::UNSIGNED
-            || column_orders
-                .and_then(|orders| orders.get(parquet_column_index))
-                .copied()
-                != Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)))
-}
-
-/// Whether any row group provides byte-array bounds in the deprecated signed
-/// order, or the column's logical order is undefined.
-fn has_untrusted_byte_array_stats<'a>(
-    parquet_schema: &SchemaDescriptor,
-    parquet_column_index: Option<usize>,
-    row_groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
-) -> bool {
-    parquet_column_index.is_some_and(|index| {
-        let column = parquet_schema.column(index);
-        requires_unsigned_byte_array_order(&column)
-            && (column.sort_order() != SortOrder::UNSIGNED
-                || row_groups.into_iter().any(|group| {
-                    group.column(index).statistics().is_some_and(|stats| {
-                        stats.is_min_max_deprecated()
-                            && (stats.min_bytes_opt().is_some()
-                                || stats.max_bytes_opt().is_some())
-                    })
-                }))
-    })
 }
 
 /// Whether a row group statistics entry without a `null_count` means zero.
@@ -1518,19 +1538,24 @@ fn row_group_min_max(
     if parquet_column(parquet_schema, arrow_schema, name)?.0 != column_index {
         return None;
     }
+    let column = parquet_schema.column(column_index);
+    if matches!(
+        column.physical_type(),
+        PhysicalType::FLOAT | PhysicalType::DOUBLE
+    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+    {
+        return None;
+    }
     // Bounds written in another order than Arrow's, such as the deprecated
     // signed byte order, do not bound the rows
     if has_untrusted_min_max_order(parquet_schema, column_orders, column_index)
-        || has_untrusted_byte_array_stats(parquet_schema, Some(column_index), row_groups)
+        || has_untrusted_unsigned_stats(parquet_schema, Some(column_index), row_groups)
     {
         return None;
     }
     let converter = StatisticsConverter::try_new(name, arrow_schema, parquet_schema)
         .ok()?
         .with_missing_null_counts_as_zero(false);
-    if converter.arrow_field().data_type().is_floating() {
-        return None;
-    }
     let mins = converter.row_group_mins(row_groups).ok()?;
     let maxes = converter.row_group_maxes(row_groups).ok()?;
     let null_counts = converter.row_group_null_counts(row_groups).ok()?;
