@@ -5201,7 +5201,7 @@ query error ANY or ALL over a correlated aggregate with a filter above its HAVIN
 select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(cast(m as varchar) as int) > 10) from set_cmp_agg_outer o order by o.k;
 
 query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
-select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(m as decimal(38, 0)) * cast(m as decimal(38, 0)) > 0) from set_cmp_agg_outer o order by o.k;
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from (values (1, cast(2 as decimal(38, 0)))) i(k, v) where i.k = o.k having count(*) > 0) z where m * m > m) from (values (1), (2)) o(k) order by o.k;
 
 query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
 select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where sqrt(x) < 2) from set_cmp_agg_outer o order by o.k;
@@ -5288,6 +5288,138 @@ query B
 select random() < all (select max(v) from set_cmp_agg_inner);
 ----
 true
+
+# One value, whatever the data is, is one comparison.
+query BB
+select random() < any (select 1), random() + 1 <= all (select 1);
+----
+true false
+
+query BB
+select random() < any (select v from (values (1)) t(v)), random() + 1 <= all (select v from (values (1)) t(v));
+----
+true false
+
+query BB
+select random() < any (select max(v) from (values (1)) t(v) limit 1), random() + 1 <= all (select max(v) from (values (1)) t(v) limit 1);
+----
+true false
+
+query BB
+select random() < any (select max(v) from set_cmp_agg_inner order by 1 limit 5 offset 0), random() + 1 <= all (select max(v) from set_cmp_agg_inner order by 1 limit 5 offset 0);
+----
+true true
+
+query BB
+select random() < any (select distinct v from (values (1)) t(v) order by v), random() + 1 <= all (select distinct v from (values (1)) t(v) order by v);
+----
+true false
+
+query BB
+select random() < any (select sum(v) over () from (values (1)) t(v)), random() + 1 <= all (select sum(v) over () from (values (1)) t(v));
+----
+true false
+
+query I
+select o.k from set_cmp_agg_outer o where random() + o.k > any (select 2) order by o.k;
+----
+2
+3
+
+query BBBB
+select 1 = any (select cast(null as int)) as a, 1 <> all (select cast(null as int)) as b, 1 = any (select 1) as c, 1 <> all (select 1) as d;
+----
+NULL NULL true false
+
+# These return no row or can return several.
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select 1 limit 0);
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select 1 offset 1);
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select max(v) from set_cmp_agg_inner limit 0);
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select 1 where false);
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select v from (values (1), (2)) t(v));
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select max(v) from set_cmp_agg_inner group by k);
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select v from set_cmp_agg_inner limit 1);
+
+query error ANY or ALL with a volatile function on the left side
+select random() < any (select 1 union all select 2);
+
+# A list of one aggregate value is a comparison with it.
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where m in (x)) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where m not in (x)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x in (m - 8)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x in (x)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where not (m in (x)) and x in (1, 2)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select count(*) as x from set_cmp_agg_inner i where i.k = o.k having count(*) in (max(v))) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select count(*) as x from set_cmp_agg_inner i where i.k = o.k having count(*) not in (max(v))) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, true = any (select count(*) in (max(v)) from set_cmp_agg_inner i where i.k = o.k having count(*) >= 0 and o.k > 0) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 false
+3 NULL
+
+# An uncorrelated scalar subquery runs before the query, whether or not a row
+# needs its value. So its error is the same with and without the rewrite.
+query error Divide by zero
+select o.k from set_cmp_agg_outer o where o.k > 5 and o.k < (select 1 / (v - 1) from (values (1)) t(v));
+
+query error Divide by zero
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x > 5 and x < (select 1 / (v - 1) from (values (1)) t(v))) from set_cmp_agg_outer o order by o.k;
 
 # An empty grouping set has a row over no rows too, so a filter that reads no
 # column stays above the aggregate.
