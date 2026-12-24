@@ -760,3 +760,128 @@ async fn decorrelated_mark_join_sets_value_keys_only_when_null_aware() -> Result
     );
     Ok(())
 }
+
+/// A remote source can send batches whose schema differs from the declared one in
+/// nullability, metadata and column names. The build side of a nested loop join
+/// reads them with the declared schema.
+#[tokio::test]
+async fn nested_loop_join_reads_batches_with_the_declared_schema() -> Result<()> {
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::SendableRecordBatchStream;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::PartitionStream;
+    use std::collections::HashMap;
+
+    #[derive(Debug)]
+    struct Remote {
+        declared: SchemaRef,
+        batches: Vec<RecordBatch>,
+    }
+
+    impl PartitionStream for Remote {
+        fn schema(&self) -> &SchemaRef {
+            &self.declared
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.declared),
+                futures::stream::iter(self.batches.clone().into_iter().map(Ok)),
+            ))
+        }
+    }
+
+    let register = |ctx: &SessionContext, name, declared: Schema, sent: Schema, ids| {
+        let declared = Arc::new(declared);
+        let ids: Vec<Vec<Option<i64>>> = ids;
+        let batches = ids
+            .into_iter()
+            .map(|ids| {
+                let names = StringArray::from_iter(
+                    ids.iter().map(|id| Some(format!("s{}", id.unwrap_or(-1)))),
+                );
+                let ids = Int64Array::from(ids);
+                RecordBatch::try_new(
+                    Arc::new(sent.clone()),
+                    vec![Arc::new(ids) as ArrayRef, Arc::new(names)],
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let remote = Arc::new(Remote {
+            declared: Arc::clone(&declared),
+            batches,
+        });
+        let table = StreamingTable::try_new(declared, vec![remote])?;
+        ctx.register_table(name, Arc::new(table))
+    };
+    let schema = |nullable| {
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, nullable),
+            Field::new("s", DataType::Utf8, nullable),
+        ])
+    };
+    let note = || HashMap::from([("note".to_string(), "remote".to_string())]);
+    let sent = Schema::new(vec![
+        Field::new("ID", DataType::Int64, false).with_metadata(note()),
+        Field::new("s", DataType::Utf8, false),
+    ])
+    .with_metadata(note());
+
+    let ctx = SessionContext::new();
+    let ids = vec![vec![Some(1), Some(2)], vec![], vec![Some(3)]];
+    register(&ctx, "ev", schema(true), sent, ids)?;
+
+    for (sql, expected) in [
+        (
+            "SELECT count(*) FROM ev WHERE EXISTS (SELECT 1 FROM ev WHERE id > 2)",
+            "3",
+        ),
+        (
+            "SELECT count(*) FROM ev WHERE EXISTS (SELECT 1 FROM ev WHERE id > 100)",
+            "0",
+        ),
+        (
+            "SELECT count(*) FROM ev WHERE id > ALL (SELECT id FROM ev WHERE id < 3)",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM ev WHERE id < ANY (SELECT id FROM ev)",
+            "2",
+        ),
+        (
+            "SELECT string_agg(a.s || b.s, ',' ORDER BY a.id, b.id) \
+             FROM ev a JOIN ev b ON a.id < b.id",
+            "s1s2,s1s3,s2s3",
+        ),
+        (
+            "SELECT count(*) - count(b.id) FROM ev a LEFT JOIN ev b ON a.id < b.id",
+            "1",
+        ),
+        (
+            "SELECT count(*) - count(a.id) FROM ev a RIGHT JOIN ev b ON a.id < b.id",
+            "1",
+        ),
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        assert_contains!(&text, "NestedLoopJoinExec");
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+        let value = array_value_to_string(batch.column(0), 0)?;
+        assert_eq!((batch.num_rows(), value.as_str()), (1, expected), "{sql}");
+    }
+
+    // A NULL in a column that is declared without one is still an error.
+    let ids = vec![vec![Some(1), None]];
+    register(&ctx, "broken", schema(false), schema(true), ids)?;
+    let error = ctx
+        .sql("SELECT count(*) FROM broken a JOIN broken b ON a.id < b.id")
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "declared as non-nullable");
+    Ok(())
+}
