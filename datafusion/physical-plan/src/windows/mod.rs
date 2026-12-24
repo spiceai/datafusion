@@ -297,7 +297,12 @@ impl StandardWindowFunctionExpr for WindowUDFExpr {
     }
 
     fn limit_effect(&self) -> LimitEffect {
-        match self.fun.inner().limit_effect(self.args.as_slice()) {
+        let effect = if self.is_reversed {
+            self.fun.inner().reversed_limit_effect(&self.args)
+        } else {
+            self.fun.inner().limit_effect(&self.args)
+        };
+        match effect {
             // The function's offset counts non-null values, so it cannot bound
             // the number of input rows needed when NULLs are skipped.
             LimitEffect::Relative(_) | LimitEffect::Absolute(_) if self.ignore_nulls => {

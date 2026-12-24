@@ -429,6 +429,13 @@ pub trait WindowUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     fn limit_effect(&self, _args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
         LimitEffect::Unknown
     }
+
+    /// Like [`Self::limit_effect`], for the function that
+    /// [`Self::reverse_expr`] returned: one that looks back looks ahead when it
+    /// is evaluated in reverse order.
+    fn reversed_limit_effect(&self, _args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+        LimitEffect::Unknown
+    }
 }
 
 impl dyn WindowUDFImpl {
@@ -568,6 +575,10 @@ impl WindowUDFImpl for AliasedWindowUDFImpl {
 
     fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
         self.inner.limit_effect(args)
+    }
+
+    fn reversed_limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+        self.inner.reversed_limit_effect(args)
     }
 }
 

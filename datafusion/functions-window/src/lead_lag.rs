@@ -311,25 +311,40 @@ impl WindowUDFImpl for WindowShift {
     }
 
     fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
-        let amount = match args {
-            [_, expr, ..] => {
-                let Some(lit) = expr.downcast_ref::<expressions::Literal>() else {
-                    return LimitEffect::Unknown;
-                };
-                let ScalarValue::Int64(Some(amount)) = lit.value() else {
-                    return LimitEffect::Unknown; // we should only get int64 from the parser
-                };
-                *amount
-            }
-            [_] => 1,                         // default value
-            _ => return LimitEffect::Unknown, // invalid arguments
-        };
-        let shift_offset = self.kind.shift_offset(Some(amount));
-        if shift_offset < 0 {
-            LimitEffect::Relative(offset_magnitude(shift_offset))
-        } else {
-            LimitEffect::None
+        shift_limit_effect(args, |amount| self.kind.shift_offset(Some(amount)))
+    }
+
+    fn reversed_limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+        shift_limit_effect(args, |amount| {
+            self.kind.shift_offset(Some(amount)).wrapping_neg()
+        })
+    }
+}
+
+/// The limit effect of a shift by the offset in `args`, which `shift_offset`
+/// turns into the offset of the [`WindowShiftEvaluator`].
+fn shift_limit_effect(
+    args: &[Arc<dyn PhysicalExpr>],
+    shift_offset: impl Fn(i64) -> i64,
+) -> LimitEffect {
+    let amount = match args {
+        [_, expr, ..] => {
+            let Some(lit) = expr.downcast_ref::<expressions::Literal>() else {
+                return LimitEffect::Unknown;
+            };
+            let ScalarValue::Int64(Some(amount)) = lit.value() else {
+                return LimitEffect::Unknown; // we should only get int64 from the parser
+            };
+            *amount
         }
+        [_] => 1,                         // default value
+        _ => return LimitEffect::Unknown, // invalid arguments
+    };
+    let shift_offset = shift_offset(amount);
+    if shift_offset < 0 {
+        LimitEffect::Relative(offset_magnitude(shift_offset))
+    } else {
+        LimitEffect::None
     }
 }
 
