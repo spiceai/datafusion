@@ -747,3 +747,47 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
         );
     assert!(pages.should_scan(0));
 }
+
+/// The deprecated bounds compare as signed: 4294967295 is -1.
+#[test]
+fn unsigned_integer_bounds_are_used_unless_deprecated() {
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::UInt32, true)]));
+    let physical = logical2physical(&col("s").eq(lit(1_u32)), &schema);
+    let predicate = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(&schema))
+        .try_build(physical)
+        .unwrap();
+    for (min, max, deprecated) in [(-1, 1, true), (2, -1, false)] {
+        let parquet_type = ParquetType::primitive_type_builder("s", PhysicalType::INT32)
+            .with_logical_type(Some(LogicalType::integer(32, false)))
+            .build()
+            .unwrap();
+        let statistics =
+            ParquetStatistics::int32(Some(min), Some(max), None, Some(0), deprecated);
+        let metadata = single_column_metadata(
+            parquet_type,
+            statistics,
+            Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)),
+        );
+        let statistics =
+            DFParquetMetadata::statistics_from_parquet_metadata(&metadata, &schema)
+                .unwrap();
+        let column = &statistics.column_statistics[0];
+        let bound = |value| match deprecated {
+            true => Precision::Absent,
+            false => Precision::Exact(ScalarValue::UInt32(Some(value))),
+        };
+        assert_eq!(column.min_value, bound(2));
+        assert_eq!(column.max_value, bound(u32::MAX));
+        assert_eq!(column.null_count, Precision::Exact(0));
+
+        let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
+        row_groups.prune_by_statistics_with_metadata(
+            &schema,
+            &metadata,
+            &predicate,
+            &metrics(),
+        );
+        assert_eq!(row_groups.build().should_scan(0), deprecated);
+    }
+}
