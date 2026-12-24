@@ -123,9 +123,9 @@ fn file_with_missing_null_count(descending: bool, has_null: bool) -> NamedTempFi
 /// that writer, but stays unknown once `created_by` is overridden.
 #[tokio::test]
 async fn missing_null_count_is_zero_for_legacy_writers() {
-    for (file, expected_topk_pruned, expected_fully_matched) in [
-        ("parquet_rs_53_0_0.parquet", 1, 2),
-        ("custom_created_by.parquet", 0, 0),
+    for (file, expected_topk_pruned) in [
+        ("parquet_rs_53_0_0.parquet", 1),
+        ("custom_created_by.parquet", 0),
     ] {
         let mut config = SessionConfig::new()
             .with_target_partitions(1)
@@ -172,8 +172,8 @@ async fn missing_null_count_is_zero_for_legacy_writers() {
             .as_usize();
         assert_eq!(pruned, expected_topk_pruned, "{file}\n{metrics}");
 
-        // `v >= 0` holds for every non-null value, so the groups proven
-        // null-free are exactly the fully matched ones.
+        // `v >= 0` holds for every non-null value, but a group without a null
+        // count is never taken as fully matched, whoever wrote the file.
         let plan = ctx
             .sql("SELECT v FROM t WHERE v >= 0")
             .await
@@ -192,7 +192,7 @@ async fn missing_null_count_is_zero_for_legacy_writers() {
             } => pruning_metrics.fully_matched(),
             other => panic!("unexpected metric {other:?}"),
         };
-        assert_eq!(fully_matched, expected_fully_matched, "{file}\n{metrics}");
+        assert_eq!(fully_matched, 0, "{file}\n{metrics}");
     }
 }
 

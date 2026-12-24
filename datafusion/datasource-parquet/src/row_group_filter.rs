@@ -429,7 +429,9 @@ impl RowGroupAccessPlanFilter {
                 .map(|&i| &groups[i])
                 .collect::<Vec<_>>(),
             arrow_schema,
-            missing_null_counts_as_zero: pruning_stats.missing_null_counts_as_zero,
+            // A group that is marked as fully matched is not filtered again, so a
+            // missing null count proves nothing here, whoever wrote the file.
+            missing_null_counts_as_zero: false,
         };
 
         let Ok(inverted_values) = inverted_predicate.prune(&inverted_pruning_stats)

@@ -153,7 +153,7 @@ pub fn cast_adds_utc_offset(from_type: &DataType, to_type: &DataType) -> bool {
 /// or a name of UTC. A zone such as `Europe/London` has an offset in summer.
 fn is_zero_offset(tz: &str) -> bool {
     match tz.strip_prefix(['+', '-']) {
-        Some(offset) => offset.bytes().all(|b| matches!(b, b'0' | b':')),
+        Some(offset) => matches!(offset, "00:00" | "0:00" | "0000" | "00"),
         None => matches!(tz, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT"),
     }
 }
