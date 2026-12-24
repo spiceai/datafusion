@@ -623,13 +623,27 @@ impl AsLogicalPlan for LogicalPlanNode {
                         }) => {
                             #[cfg(feature = "vortex")]
                             {
-                                use datafusion_datasource::file_format::FileFormatFactory;
+                                use vortex::VortexSessionDefault;
                                 let mut opts = vortex_datafusion::VortexTableOptions::default();
                                 if let Some(options) = options {
-                                    opts.footer_initial_read_size_bytes = options.footer_initial_read_size_bytes as usize;
+                                    if let Some(bytes) = options.footer_initial_read_size_bytes {
+                                        opts.footer_initial_read_size_bytes = bytes as usize;
+                                    }
+                                    if let Some(scan_v2) = options.scan_v2 {
+                                        opts.scan_v2 = scan_v2;
+                                    }
+                                    if let Some(pushdown) = options.projection_pushdown {
+                                        opts.projection_pushdown = pushdown;
+                                    }
+                                    if let Some(pushdown) = options.predicate_pushdown {
+                                        opts.predicate_pushdown = pushdown;
+                                    }
+                                    opts.scan_concurrency = options.scan_concurrency.map(|n| n as usize);
                                 }
-                                let factory = vortex_datafusion::VortexFormatFactory::new().with_options(opts);
-                                FileFormatFactory::default(&factory)
+                                Arc::new(vortex_datafusion::VortexFormat::new_with_options(
+                                    vortex::session::VortexSession::default(),
+                                    opts,
+                                ))
                             }
                             #[cfg(not(feature = "vortex"))]
                             return not_impl_err!(
@@ -1502,9 +1516,19 @@ impl AsLogicalPlan for LogicalPlanNode {
                                         // keep proto wire-compat by zeroing them.
                                         footer_cache_size_mb: 0,
                                         segment_cache_size_mb: 0,
-                                        footer_initial_read_size_bytes: options
-                                            .footer_initial_read_size_bytes
-                                            as u64,
+                                        footer_initial_read_size_bytes: Some(
+                                            options.footer_initial_read_size_bytes as u64,
+                                        ),
+                                        scan_v2: Some(options.scan_v2),
+                                        projection_pushdown: Some(
+                                            options.projection_pushdown,
+                                        ),
+                                        predicate_pushdown: Some(
+                                            options.predicate_pushdown,
+                                        ),
+                                        scan_concurrency: options
+                                            .scan_concurrency
+                                            .map(|n| n as u64),
                                     }),
                                 }));
                         };

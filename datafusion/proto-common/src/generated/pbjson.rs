@@ -10732,7 +10732,19 @@ impl serde::Serialize for VortexOptions {
         if self.segment_cache_size_mb != 0 {
             len += 1;
         }
-        if self.footer_initial_read_size_bytes != 0 {
+        if self.footer_initial_read_size_bytes.is_some() {
+            len += 1;
+        }
+        if self.scan_v2.is_some() {
+            len += 1;
+        }
+        if self.projection_pushdown.is_some() {
+            len += 1;
+        }
+        if self.predicate_pushdown.is_some() {
+            len += 1;
+        }
+        if self.scan_concurrency.is_some() {
             len += 1;
         }
         let mut struct_ser = serializer.serialize_struct("datafusion_common.VortexOptions", len)?;
@@ -10746,10 +10758,24 @@ impl serde::Serialize for VortexOptions {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("segmentCacheSizeMb", ToString::to_string(&self.segment_cache_size_mb).as_str())?;
         }
-        if self.footer_initial_read_size_bytes != 0 {
+        if let Some(v) = self.footer_initial_read_size_bytes.as_ref() {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
-            struct_ser.serialize_field("footerInitialReadSizeBytes", ToString::to_string(&self.footer_initial_read_size_bytes).as_str())?;
+            struct_ser.serialize_field("footerInitialReadSizeBytes", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.scan_v2.as_ref() {
+            struct_ser.serialize_field("scanV2", v)?;
+        }
+        if let Some(v) = self.projection_pushdown.as_ref() {
+            struct_ser.serialize_field("projectionPushdown", v)?;
+        }
+        if let Some(v) = self.predicate_pushdown.as_ref() {
+            struct_ser.serialize_field("predicatePushdown", v)?;
+        }
+        if let Some(v) = self.scan_concurrency.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("scanConcurrency", ToString::to_string(&v).as_str())?;
         }
         struct_ser.end()
     }
@@ -10767,6 +10793,14 @@ impl<'de> serde::Deserialize<'de> for VortexOptions {
             "segmentCacheSizeMb",
             "footer_initial_read_size_bytes",
             "footerInitialReadSizeBytes",
+            "scan_v2",
+            "scanV2",
+            "projection_pushdown",
+            "projectionPushdown",
+            "predicate_pushdown",
+            "predicatePushdown",
+            "scan_concurrency",
+            "scanConcurrency",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -10774,6 +10808,10 @@ impl<'de> serde::Deserialize<'de> for VortexOptions {
             FooterCacheSizeMb,
             SegmentCacheSizeMb,
             FooterInitialReadSizeBytes,
+            ScanV2,
+            ProjectionPushdown,
+            PredicatePushdown,
+            ScanConcurrency,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -10798,6 +10836,10 @@ impl<'de> serde::Deserialize<'de> for VortexOptions {
                             "footerCacheSizeMb" | "footer_cache_size_mb" => Ok(GeneratedField::FooterCacheSizeMb),
                             "segmentCacheSizeMb" | "segment_cache_size_mb" => Ok(GeneratedField::SegmentCacheSizeMb),
                             "footerInitialReadSizeBytes" | "footer_initial_read_size_bytes" => Ok(GeneratedField::FooterInitialReadSizeBytes),
+                            "scanV2" | "scan_v2" => Ok(GeneratedField::ScanV2),
+                            "projectionPushdown" | "projection_pushdown" => Ok(GeneratedField::ProjectionPushdown),
+                            "predicatePushdown" | "predicate_pushdown" => Ok(GeneratedField::PredicatePushdown),
+                            "scanConcurrency" | "scan_concurrency" => Ok(GeneratedField::ScanConcurrency),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -10820,6 +10862,10 @@ impl<'de> serde::Deserialize<'de> for VortexOptions {
                 let mut footer_cache_size_mb__ = None;
                 let mut segment_cache_size_mb__ = None;
                 let mut footer_initial_read_size_bytes__ = None;
+                let mut scan_v2__ = None;
+                let mut projection_pushdown__ = None;
+                let mut predicate_pushdown__ = None;
+                let mut scan_concurrency__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::FooterCacheSizeMb => {
@@ -10843,7 +10889,33 @@ impl<'de> serde::Deserialize<'de> for VortexOptions {
                                 return Err(serde::de::Error::duplicate_field("footerInitialReadSizeBytes"));
                             }
                             footer_initial_read_size_bytes__ = 
-                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::ScanV2 => {
+                            if scan_v2__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scanV2"));
+                            }
+                            scan_v2__ = map_.next_value()?;
+                        }
+                        GeneratedField::ProjectionPushdown => {
+                            if projection_pushdown__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projectionPushdown"));
+                            }
+                            projection_pushdown__ = map_.next_value()?;
+                        }
+                        GeneratedField::PredicatePushdown => {
+                            if predicate_pushdown__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("predicatePushdown"));
+                            }
+                            predicate_pushdown__ = map_.next_value()?;
+                        }
+                        GeneratedField::ScanConcurrency => {
+                            if scan_concurrency__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scanConcurrency"));
+                            }
+                            scan_concurrency__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
                     }
@@ -10851,7 +10923,11 @@ impl<'de> serde::Deserialize<'de> for VortexOptions {
                 Ok(VortexOptions {
                     footer_cache_size_mb: footer_cache_size_mb__.unwrap_or_default(),
                     segment_cache_size_mb: segment_cache_size_mb__.unwrap_or_default(),
-                    footer_initial_read_size_bytes: footer_initial_read_size_bytes__.unwrap_or_default(),
+                    footer_initial_read_size_bytes: footer_initial_read_size_bytes__,
+                    scan_v2: scan_v2__,
+                    projection_pushdown: projection_pushdown__,
+                    predicate_pushdown: predicate_pushdown__,
+                    scan_concurrency: scan_concurrency__,
                 })
             }
         }

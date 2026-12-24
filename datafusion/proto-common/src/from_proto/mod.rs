@@ -1413,8 +1413,12 @@ impl TryFrom<&protobuf::VortexOptions> for VortexOptions {
         Ok(VortexOptions {
             footer_cache_size_mb: proto_opts.footer_cache_size_mb as usize,
             segment_cache_size_mb: proto_opts.segment_cache_size_mb as usize,
-            footer_initial_read_size_bytes: proto_opts.footer_initial_read_size_bytes
-                as usize,
+            footer_initial_read_size_bytes: proto_opts
+                .footer_initial_read_size_bytes
+                .map_or(
+                    VortexOptions::default().footer_initial_read_size_bytes,
+                    |bytes| bytes as usize,
+                ),
         })
     }
 }

@@ -1102,7 +1102,10 @@ impl TryFrom<&VortexOptions> for protobuf::VortexOptions {
         Ok(protobuf::VortexOptions {
             footer_cache_size_mb: opts.footer_cache_size_mb as u64,
             segment_cache_size_mb: opts.segment_cache_size_mb as u64,
-            footer_initial_read_size_bytes: opts.footer_initial_read_size_bytes as u64,
+            footer_initial_read_size_bytes: Some(
+                opts.footer_initial_read_size_bytes as u64,
+            ),
+            ..Default::default()
         })
     }
 }
