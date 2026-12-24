@@ -115,7 +115,9 @@ fn rewrite_set_comparison(
         Expr::SetComparison(_) | Expr::InSubquery(_)
             if is_volatile_with_subqueries(&expr)? =>
         {
-            not_impl_err!("ANY, ALL or IN over a subquery with a volatile function")
+            not_impl_err!(
+                "ANY, ALL or IN over a subquery with a volatile function. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+            )
         }
         Expr::SetComparison(set_comparison) => {
             let rewritten = build_set_comparison_subquery(

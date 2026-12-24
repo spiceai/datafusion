@@ -1118,6 +1118,24 @@ SELECT count(DISTINCT x) FROM (SELECT x FROM r UNION ALL SELECT x FROM r)
 ----
 2
 
+# ANY, ALL and IN refuse a volatile function, but not the stored rows of one. Both
+# comparisons read the same rows, so they agree.
+query I
+WITH m AS MATERIALIZED (SELECT random() AS x)
+SELECT count(*) FROM t WHERE (0.5 < ANY (SELECT x FROM m)) = (0.5 < ANY (SELECT x FROM m))
+----
+4
+
+query I
+WITH s AS MATERIALIZED (SELECT k FROM t ORDER BY random() LIMIT 2)
+SELECT count(*) FROM t WHERE k IN (SELECT k FROM s)
+----
+2
+
+query error ANY, ALL or IN over a subquery with a volatile function
+WITH s AS NOT MATERIALIZED (SELECT k FROM t ORDER BY random() LIMIT 2)
+SELECT count(*) FROM t WHERE k IN (SELECT k FROM s)
+
 statement ok
 DROP TABLE t;
 
