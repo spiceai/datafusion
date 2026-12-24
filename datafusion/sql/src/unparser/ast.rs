@@ -1244,10 +1244,39 @@ pub(super) fn nest_in_probe(expr: ast::Expr) -> ast::Expr {
         | ast::Expr::CompoundIdentifier(_)
         | ast::Expr::Value(_)
         | ast::Expr::Function(_)
+        | ast::Expr::Subquery(_)
         | ast::Expr::Cast { .. }
         | ast::Expr::Case { .. }
         | ast::Expr::Nested(_) => expr,
         expr => ast::Expr::Nested(Box::new(expr)),
+    }
+}
+
+/// `expr` as an operand of an operator that binds tighter than `AND`. A predicate
+/// would take the rest of the operation into it, or give its last operand to it.
+pub(super) fn nest_operand(expr: ast::Expr) -> ast::Expr {
+    match expr {
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Not,
+            ..
+        }
+        | ast::Expr::IsNull(_)
+        | ast::Expr::IsNotNull(_)
+        | ast::Expr::IsTrue(_)
+        | ast::Expr::IsNotTrue(_)
+        | ast::Expr::IsFalse(_)
+        | ast::Expr::IsNotFalse(_)
+        | ast::Expr::IsUnknown(_)
+        | ast::Expr::IsNotUnknown(_)
+        | ast::Expr::InList { .. }
+        | ast::Expr::InSubquery { .. }
+        | ast::Expr::AnyOp { .. }
+        | ast::Expr::AllOp { .. }
+        | ast::Expr::Between { .. }
+        | ast::Expr::Like { .. }
+        | ast::Expr::ILike { .. }
+        | ast::Expr::SimilarTo { .. } => ast::Expr::Nested(Box::new(expr)),
+        expr => expr,
     }
 }
 

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::vec;
 
 use super::Unparser;
+use super::ast::{nest_in_probe, nest_operand};
 use super::dialect::{DistinctFromStyle, FloatLiteralStyle, IntervalStyle};
 use arrow::array::{
     ArrayRef, Date32Array, Date64Array, PrimitiveArray,
@@ -224,7 +225,7 @@ impl Unparser<'_> {
                     .map(|e| self.expr_to_sql_inner(e))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(ast::Expr::InList {
-                    expr: Box::new(self.expr_to_sql_inner(expr)?),
+                    expr: Box::new(nest_in_probe(self.expr_to_sql_inner(expr)?)),
                     list: list_expr,
                     negated: *negated,
                 })
@@ -266,8 +267,8 @@ impl Unparser<'_> {
                 op: Operator::IsDistinctFrom,
                 right,
             }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
+                let l = nest_operand(self.expr_to_sql_inner(left.as_ref())?);
+                let r = nest_operand(self.expr_to_sql_inner(right.as_ref())?);
                 self.distinct_from_to_sql(l, r, true)
             }
             Expr::BinaryExpr(BinaryExpr {
@@ -275,13 +276,17 @@ impl Unparser<'_> {
                 op: Operator::IsNotDistinctFrom,
                 right,
             }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
+                let l = nest_operand(self.expr_to_sql_inner(left.as_ref())?);
+                let r = nest_operand(self.expr_to_sql_inner(right.as_ref())?);
                 self.distinct_from_to_sql(l, r, false)
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
+                let mut l = self.expr_to_sql_inner(left.as_ref())?;
+                let mut r = self.expr_to_sql_inner(right.as_ref())?;
+                if !matches!(op, Operator::And | Operator::Or) {
+                    l = nest_operand(l);
+                    r = nest_operand(r);
+                }
 
                 if matches!(op, Operator::Divide)
                     && self
@@ -597,7 +602,8 @@ impl Unparser<'_> {
                 Ok(ast::Expr::Subquery(sub_query))
             }
             Expr::InSubquery(insubq) => {
-                let inexpr = Box::new(self.expr_to_sql_inner(insubq.expr.as_ref())?);
+                let inexpr =
+                    Box::new(nest_in_probe(self.expr_to_sql_inner(&insubq.expr)?));
                 let sub_statement =
                     self.plan_to_sql_nested(insubq.subquery.subquery.as_ref())?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
@@ -612,7 +618,8 @@ impl Unparser<'_> {
                 })
             }
             Expr::SetComparison(set_cmp) => {
-                let left = Box::new(self.expr_to_sql_inner(set_cmp.expr.as_ref())?);
+                let left =
+                    Box::new(nest_in_probe(self.expr_to_sql_inner(&set_cmp.expr)?));
                 let sub_statement =
                     self.plan_to_sql_nested(set_cmp.subquery.subquery.as_ref())?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
@@ -1444,11 +1451,8 @@ impl Unparser<'_> {
         match expr {
             ast::Expr::Nested(_) | ast::Expr::Identifier(_) | ast::Expr::Value(_) => 100,
             ast::Expr::BinaryOp { op, .. } => self.sql_op_precedence(op),
-            // Closest precedence we currently have to Between is PGLikeMatch
-            // (https://www.postgresql.org/docs/7.2/sql-precedence.html)
-            ast::Expr::Between { .. } => {
-                self.sql_op_precedence(&BinaryOperator::PGLikeMatch)
-            }
+            // Engines differ on whether BETWEEN binds tighter than a comparison.
+            ast::Expr::Between { .. } => self.sql_op_precedence(&BinaryOperator::And),
             _ => 0,
         }
     }

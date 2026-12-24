@@ -1295,6 +1295,94 @@ async fn unparsed_is_not_distinct_from_join_matches_nulls() -> Result<()> {
     Ok(())
 }
 
+/// `IN` and `= ANY` bind tighter than `OR`, `NOT` and `IS NULL` on their left.
+#[tokio::test]
+async fn unparsed_in_and_any_keep_the_parentheses_of_the_left_side() -> Result<()> {
+    let ctx = SessionContext::new();
+    for (table, values) in [
+        ("o", "(1, 10), (2, 20), (3, NULL)"),
+        ("i", "(1, 11), (2, 5)"),
+    ] {
+        ctx.sql(&format!(
+            "CREATE TABLE {table} (k INT, v INT) AS VALUES {values}"
+        ))
+        .await?
+        .collect()
+        .await?;
+    }
+    let mut failures = vec![];
+    for (query, expected) in [
+        (
+            "SELECT o.k FROM o WHERE (o.k = 1 OR o.v = 20) NOT IN (SELECT i.v > 10 FROM i WHERE i.k = 1)",
+            &["2"][..0],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.k = 1 OR o.k = 2) NOT IN (SELECT i.v > 10 FROM i WHERE i.k = 1)",
+            &["3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (NOT (o.k = 1)) IN (SELECT i.v > 10 FROM i)",
+            &["1", "2", "3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.v IS NULL) IN (SELECT i.v > 10 FROM i WHERE i.k = 2)",
+            &["1", "2"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (NOT (o.k = 1)) = ANY (SELECT i.v > 10 FROM i)",
+            &["1", "2", "3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (NOT (o.k = 1)) IN (o.k = 7, o.k < 8)",
+            &["1", "2", "3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.v IS NULL) NOT IN (o.k = 7, o.k = 8)",
+            &["3"],
+        ),
+        ("SELECT o.k FROM o WHERE (NOT (o.k = 1)) < (o.v = 20)", &[]),
+        (
+            "SELECT o.k FROM o WHERE (NOT (o.k = 1)) IS DISTINCT FROM (o.v = 20)",
+            &["3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.k = 7) = (o.v IS NULL)",
+            &["1", "2"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.k = 7) = (o.k IN (1, 2))",
+            &["3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.k = 7) = (o.k BETWEEN 1 AND 2)",
+            &["3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.k = 7) = (CAST(o.k AS VARCHAR) LIKE '1%')",
+            &["2", "3"],
+        ),
+        (
+            "SELECT o.k FROM o WHERE (o.k = 7) = (o.k IN (SELECT i.k FROM i))",
+            &["3"],
+        ),
+    ] {
+        assert_eq!(csv_rows(&ctx, query).await?, expected, "{query}");
+        for pretty in [false, true] {
+            let plan = ctx.sql(query).await?.into_unoptimized_plan();
+            let unparsed = Unparser::default()
+                .with_pretty(pretty)
+                .plan_to_sql(&plan)?
+                .to_string();
+            match csv_rows(&ctx, &unparsed).await {
+                Ok(actual) if actual == expected => {}
+                actual => failures.push(format!("{unparsed}: {actual:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 /// The optimizer plans a `NOT IN` over nullable values as a null-aware join.
 /// Its unparsed SQL must keep the NULL rules or be refused. The expected rows
 /// come from SQLite.
