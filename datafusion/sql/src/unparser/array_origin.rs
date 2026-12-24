@@ -48,10 +48,10 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The scope around `input`. A `LATERAL` input of a join reads the columns of its
-    /// siblings, also below an alias.
-    fn around(&'a self, input: &LogicalPlan) -> Option<&'a Scope<'a>> {
-        if matches!(self.node, LogicalPlan::Join(_)) && is_lateral(input) {
+    /// The scope around an input of this node. A `LATERAL` input of a join reads the columns
+    /// of its siblings.
+    fn around_input(&'a self) -> Option<&'a Scope<'a>> {
+        if matches!(self.node, LogicalPlan::Join(_)) {
             Some(self)
         } else {
             self.outer
@@ -123,7 +123,7 @@ impl<'u> Origins<'u> {
                 Ok(TreeNodeRecursion::Continue)
             })?;
             for input in plan.inputs() {
-                self.find_in_plan(input, scope.around(input))?;
+                self.find_in_plan(input, scope.around_input())?;
             }
             Ok(())
         })
@@ -307,12 +307,12 @@ impl<'u> Origins<'u> {
                 }
                 LogicalPlan::Distinct(Distinct::All(input)) => {
                     for index in 0..input.schema().fields().len() {
-                        self.check_output(input, index, scope.around(input))?;
+                        self.check_output(input, index, scope.around_input())?;
                     }
                 }
                 LogicalPlan::Unnest(u) => {
                     for (index, _) in &u.list_type_columns {
-                        self.check_output(&u.input, *index, scope.around(&u.input))?;
+                        self.check_output(&u.input, *index, scope.around_input())?;
                     }
                 }
                 _ => {
@@ -338,7 +338,7 @@ impl<'u> Origins<'u> {
                 }
             }
             for input in plan.inputs() {
-                self.check_rows(input, scope.around(input))?;
+                self.check_rows(input, scope.around_input())?;
             }
             Ok(())
         })
@@ -352,28 +352,34 @@ impl<'u> Origins<'u> {
         let inputs = scope.node.inputs();
         for input in &inputs {
             if let Some(index) = input.schema().maybe_index_of_column(column) {
-                return self.check_output(input, index, scope.around(input));
+                return self.check_output(input, index, scope.around_input());
             }
         }
         for input in inputs {
-            self.check_all(input, scope.around(input))?;
+            self.check_all(input, scope.around_input())?;
         }
         Ok(())
     }
 
-    /// [`Self::follow`] for a column of a query around this one, at any depth.
+    /// [`Self::follow`] for a column of a query around this one, at any depth. Not every
+    /// `LATERAL` input is marked in the plan, so each scope with this name counts.
     fn follow_outer(
         &mut self,
         column: &Column,
         nearest: Option<&Scope<'_>>,
     ) -> Result<()> {
+        let mut found = false;
         let mut scope = nearest;
         while let Some(s) = scope {
             let inputs = s.node.inputs();
             if inputs.iter().any(|i| i.schema().has_column(column)) {
-                return self.follow(column, Some(s));
+                self.follow(column, Some(s))?;
+                found = true;
             }
             scope = s.outer;
+        }
+        if found {
+            return Ok(());
         }
         self.follow(column, nearest)
     }
@@ -414,7 +420,7 @@ impl<'u> Origins<'u> {
                         self.check(&w.window_expr[window], Some(&scope))
                     }
                     Some(_) => self.check_all(plan, outer),
-                    None => self.check_output(&w.input, index, scope.around(&w.input)),
+                    None => self.check_output(&w.input, index, scope.around_input()),
                 }
             }
             LogicalPlan::Values(v) => v
@@ -433,7 +439,7 @@ impl<'u> Origins<'u> {
                 };
                 // The mark of a mark join is in neither input.
                 if index < input.schema().fields().len() {
-                    self.check_output(input, index, scope.around(input))
+                    self.check_output(input, index, scope.around_input())
                 } else {
                     self.check_all(plan, outer)
                 }
@@ -442,7 +448,7 @@ impl<'u> Origins<'u> {
                 .check_output(
                     &u.input,
                     u.dependency_indices[index],
-                    scope.around(&u.input),
+                    scope.around_input(),
                 ),
             LogicalPlan::Subquery(s) => self.check_output(&s.subquery, index, outer),
             // These have the columns of their inputs.
@@ -456,7 +462,7 @@ impl<'u> Origins<'u> {
             | LogicalPlan::RecursiveQuery(_) => plan
                 .inputs()
                 .into_iter()
-                .try_for_each(|i| self.check_output(i, index, scope.around(i))),
+                .try_for_each(|i| self.check_output(i, index, scope.around_input())),
             LogicalPlan::TableScan(_) | LogicalPlan::EmptyRelation(_) => Ok(()),
             _ => self.check_all(plan, outer),
         })
@@ -474,19 +480,10 @@ impl<'u> Origins<'u> {
                 Ok(TreeNodeRecursion::Continue)
             })?;
             for input in plan.inputs() {
-                self.check_all(input, scope.around(input))?;
+                self.check_all(input, scope.around_input())?;
             }
             Ok(())
         })
-    }
-}
-
-fn is_lateral(input: &LogicalPlan) -> bool {
-    match input {
-        LogicalPlan::Subquery(_) => true,
-        LogicalPlan::SubqueryAlias(alias) => is_lateral(&alias.input),
-        LogicalPlan::Projection(projection) => is_lateral(&projection.input),
-        _ => false,
     }
 }
 
