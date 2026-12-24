@@ -282,6 +282,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         &combined_schema,
                         planner_context,
                     )?;
+                    // A copy of the alias is another evaluation, see
+                    // [`references_volatile_alias`].
+                    if !matches!(group_by_expr, Expr::Column(_))
+                        && references_volatile_alias(&group_by_expr, &alias_map)?
+                    {
+                        return not_impl_err!(
+                            "GROUP BY an expression that reads the alias of a volatile function. Compute the value in a subquery and group by it"
+                        );
+                    }
                     let group_by_expr =
                         resolve_aliases_to_exprs(group_by_expr, &alias_map)?;
                     let group_by_expr =

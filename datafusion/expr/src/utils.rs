@@ -12,6 +12,7 @@ use crate::expr::{
     Alias, Exists, InSubquery, SetComparison, Sort, WildcardOptions, WindowFunctionParams,
 };
 use crate::expr_rewriter::strip_outer_reference;
+use crate::table_function::TableFunctionApply;
 use crate::{
     BinaryExpr, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, and,
 };
@@ -1550,26 +1551,90 @@ pub fn only_or_err<T>(slice: &[T]) -> Result<&T> {
     }
 }
 
-/// Whether `expr`, or a subquery at any depth in it, calls a volatile function.
-/// [`Expr::is_volatile`] does not look into subqueries.
-pub fn is_volatile_with_subqueries(expr: &Expr) -> Result<bool> {
-    let mut volatile = expr.is_volatile();
-    expr.apply(|expr| {
-        if let Expr::ScalarSubquery(subquery)
-        | Expr::Exists(Exists { subquery, .. })
-        | Expr::InSubquery(InSubquery { subquery, .. })
-        | Expr::SetComparison(SetComparison { subquery, .. }) = expr
-        {
-            subquery.subquery.apply_with_subqueries(|node| {
-                node.apply_expressions(|expr| {
-                    volatile |= expr.is_volatile();
-                    Ok(TreeNodeRecursion::Continue)
-                })
-            })?;
+/// Whether computing `expr` over the plans `inputs` calls a volatile function.
+///
+/// [`Expr::is_volatile`] sees only the calls in `expr` itself. This also finds one
+/// - in a subquery at any depth, in any node of its plan;
+/// - in a table function ([`TableSource::is_volatile`]);
+/// - in an aggregate, a window or a grouping expression that `inputs` compute for
+///   `expr`, which reads the result as a column.
+///
+/// A column of a projection, and so of a derived table, is a value computed before
+/// `expr`: how it was computed does not count. Neither does what a user-defined logical
+/// node does beyond the expressions it lists.
+///
+/// [`TableSource::is_volatile`]: crate::TableSource::is_volatile
+pub fn is_volatile_over(expr: &Expr, inputs: &[&LogicalPlan]) -> Result<bool> {
+    expr.exists(|expr| {
+        let subquery = match expr {
+            Expr::Column(column) => return is_volatile_column(column, inputs),
+            Expr::ScalarSubquery(subquery)
+            | Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::SetComparison(SetComparison { subquery, .. }) => subquery,
+            expr => return Ok(expr.is_volatile_node()),
+        };
+        for outer in &subquery.outer_ref_columns {
+            if let Expr::OuterReferenceColumn(_, column) = outer
+                && is_volatile_column(column, inputs)?
+            {
+                return Ok(true);
+            }
         }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(volatile)
+        is_volatile_plan(&subquery.subquery)
+    })
+}
+
+/// Whether a node of `plan`, or of a subquery at any depth in it, is volatile.
+fn is_volatile_plan(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| {
+        let mut volatile = match node {
+            LogicalPlan::TableScan(scan) => scan.source.is_volatile(),
+            _ => TableFunctionApply::from_plan(node)
+                .is_some_and(|apply| apply.function.is_volatile),
+        };
+        node.apply_expressions(|expr| {
+            // The nodes that compute the columns of `expr` are visited on their own.
+            volatile = volatile || is_volatile_over(expr, &[])?;
+            Ok(if volatile {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })?;
+        Ok(volatile)
+    })
+}
+
+/// Whether an aggregate, a window or a grouping of `inputs` computes `column` with a
+/// volatile function.
+fn is_volatile_column(column: &Column, inputs: &[&LogicalPlan]) -> Result<bool> {
+    for input in inputs {
+        let Some(index) = input.schema().maybe_index_of_column(column) else {
+            continue;
+        };
+        return match input {
+            LogicalPlan::Aggregate(aggregate) => is_volatile_over(
+                aggregate.output_expressions()?[index],
+                &[&aggregate.input],
+            ),
+            LogicalPlan::Window(window) => {
+                match index.checked_sub(window.input.schema().fields().len()) {
+                    Some(index) => {
+                        is_volatile_over(&window.window_expr[index], &[&window.input])
+                    }
+                    None => is_volatile_column(column, &[&window.input]),
+                }
+            }
+            LogicalPlan::Filter(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::Repartition(_)
+            | LogicalPlan::Distinct(_) => is_volatile_column(column, &input.inputs()),
+            _ => Ok(false),
+        };
+    }
+    Ok(false)
 }
 
 /// merge inputs schema into a single schema.

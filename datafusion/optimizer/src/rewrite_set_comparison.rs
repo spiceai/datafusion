@@ -11,7 +11,9 @@ use crate::{OptimizerConfig, OptimizerRule};
 use arrow::datatypes::DataType;
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::nested_struct::is_injective_cast;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, ExprSchema, Result, ScalarValue, not_impl_err,
     plan_err,
@@ -29,7 +31,7 @@ use datafusion_expr::{
 };
 use std::sync::Arc;
 
-use datafusion_expr::utils::{conjunction, is_volatile_with_subqueries, merge_schema};
+use datafusion_expr::utils::{conjunction, is_volatile_over, merge_schema};
 
 /// Rewrite `SetComparison` expressions to scalar subqueries that return the
 /// correct boolean value (including SQL NULL semantics). After this rule
@@ -49,6 +51,7 @@ impl RewriteSetComparison {
         plan: LogicalPlan,
         alias_generator: &Arc<AliasGenerator>,
     ) -> Result<Transformed<LogicalPlan>> {
+        refuse_volatile_comparisons(&plan)?;
         let mut schema = merge_schema(&plan.inputs());
         if let Some(merge_schema) = merge_into_schema(&plan)? {
             schema = merge_schema;
@@ -103,6 +106,25 @@ enum CorrelatedScalarSubquery {
     NotAllowed,
 }
 
+/// The plans of a comparison with a subquery can evaluate either side more than once, or
+/// share one evaluation between two comparisons or two parts of one.
+fn refuse_volatile_comparisons(plan: &LogicalPlan) -> Result<()> {
+    let inputs = plan.inputs();
+    plan.apply_expressions(|expr| {
+        expr.apply(|expr| {
+            if matches!(expr, Expr::SetComparison(_) | Expr::InSubquery(_))
+                && is_volatile_over(expr, &inputs)?
+            {
+                return not_impl_err!(
+                    "ANY, ALL or IN over a subquery with a volatile function or table function. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    Ok(())
+}
+
 fn rewrite_set_comparison(
     expr: Expr,
     outer_schema: &DFSchema,
@@ -110,15 +132,6 @@ fn rewrite_set_comparison(
     correlated_scalar: CorrelatedScalarSubquery,
 ) -> Result<Transformed<Expr>> {
     match expr {
-        // The plans of a comparison with a subquery can evaluate either side more than
-        // once, or share one evaluation between two comparisons.
-        Expr::SetComparison(_) | Expr::InSubquery(_)
-            if is_volatile_with_subqueries(&expr)? =>
-        {
-            not_impl_err!(
-                "ANY, ALL or IN over a subquery with a volatile function. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
-            )
-        }
         Expr::SetComparison(set_comparison) => {
             let rewritten = build_set_comparison_subquery(
                 set_comparison,

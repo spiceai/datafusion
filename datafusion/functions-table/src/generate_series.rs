@@ -16,7 +16,7 @@ use datafusion_catalog::TableProvider;
 use datafusion_catalog::{Session, TableFunctionArgs};
 use datafusion_common::{Result, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion_execution::{TaskContext, async_try_stream};
-use datafusion_expr::{Expr, ExprSchemable, TableType};
+use datafusion_expr::{Expr, ExprSchemable, TableType, Volatility};
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::ExecutionPlan;
@@ -1202,6 +1202,10 @@ impl TableFunctionEvaluator for BoundSeries {
 pub struct GenerateSeriesFunc {}
 
 impl TableFunctionImpl for GenerateSeriesFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     fn bind_with_input(
         &self,
         args: TableFunctionArgs,
@@ -1227,6 +1231,10 @@ impl TableFunctionImpl for GenerateSeriesFunc {
 pub struct RangeFunc {}
 
 impl TableFunctionImpl for RangeFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     fn bind_with_input(
         &self,
         args: TableFunctionArgs,

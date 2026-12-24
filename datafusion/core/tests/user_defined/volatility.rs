@@ -7,12 +7,16 @@ use std::sync::{
     atomic::{AtomicI64, Ordering},
 };
 
-use datafusion::arrow::array::{ArrayRef, AsArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Int64Type, Schema, SchemaRef,
+};
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::catalog::streaming::StreamingTable;
+use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::test_util::batches_to_string;
 use datafusion::common::{Result, ScalarValue, assert_batches_eq};
-use datafusion::execution::registry::FunctionRegistry;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::expr::{HigherOrderFunction, WindowFunction};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
@@ -21,9 +25,12 @@ use datafusion::logical_expr::{
     Signature, ValueOrLambda, Volatility, col, create_udaf, create_udf, create_udwf, lit,
     scalar_subquery,
 };
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::SessionContext;
 use datafusion_functions_aggregate::average::AvgAccumulator;
 use datafusion_functions_aggregate::expr_fn::bool_and;
+use futures::stream;
 
 static NEXT_VALUE: AtomicI64 = AtomicI64::new(0);
 
@@ -208,6 +215,40 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         }
     }
 
+    /// One row with the next value at each execution. Has no `volatility`.
+    #[derive(Debug)]
+    struct Ticks;
+
+    impl TableFunctionImpl for Ticks {
+        fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+            let stream = Arc::new(TicksStream(Arc::clone(&schema)));
+            Ok(Arc::new(StreamingTable::try_new(schema, vec![stream])?))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TicksStream(SchemaRef);
+
+    impl PartitionStream for TicksStream {
+        fn schema(&self) -> &SchemaRef {
+            &self.0
+        }
+        fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let value = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&self.0),
+                vec![Arc::new(Int64Array::from(vec![value]))],
+            )
+            .expect("one column of the schema");
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.0),
+                stream::iter([Ok(batch)]),
+            ))
+        }
+    }
+
     let ctx = SessionContext::new();
     for nullable in [false, true] {
         ctx.register_udf(ScalarUDF::from(Tick {
@@ -216,10 +257,16 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         }));
     }
 
+    ctx.register_udtf("ticks", Arc::new(Ticks));
+
     // Any plan of these can call `tick` more than once, or share one call between two
     // comparisons. So no result is known to be the one SQL asks for.
-    const SUBQUERY: &str = "ANY, ALL or IN over a subquery with a volatile function";
+    const SUBQUERY: &str =
+        "ANY, ALL or IN over a subquery with a volatile function or table function";
+    const GROUP_BY: &str =
+        "GROUP BY an expression that reads the alias of a volatile function";
     const ARRAY: &str = "ANY or ALL over an array with a volatile function";
+    let mut mismatches = Vec::new();
     for (query, expected) in [
         // On the left side, on the right side, and on both.
         ("SELECT tick() = ANY (SELECT 1) AS r", Err(SUBQUERY)),
@@ -277,13 +324,53 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x NOT IN (SELECT tick())", Err(SUBQUERY)),
         // The extra parentheses change nothing.
         ("SELECT tick() IN ((SELECT 1)) AS r", Err(SUBQUERY)),
-        // These forms over an array write one side more than once.
+        // Also when an aggregate, a window or a grouping computes the left side.
+        ("SELECT max(tick()) = ANY (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT max(tick()) OVER () IN (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT sum(max(tick())) OVER () IN (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT (max((SELECT tick())) = min((SELECT tick()))) = ANY (SELECT true) AS r", Err(SUBQUERY)),
+        (
+            "SELECT (max((SELECT tick())) OVER () = min((SELECT tick())) OVER ()) IN (SELECT true) AS r",
+            Err(SUBQUERY),
+        ),
+        ("SELECT count(*) AS r FROM (VALUES (1)) t(v) HAVING max(tick()) IN (SELECT 1)", Err(SUBQUERY)),
+        ("SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY tick()", Err(SUBQUERY)),
+        (
+            "SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY GROUPING SETS ((tick()), (tick(), v))",
+            Err(SUBQUERY),
+        ),
+        // In a table function: one that does not declare its volatility, and in its arguments.
+        ("SELECT 1 = ANY (SELECT max(v) FROM ticks() LIMIT 1) AS r", Err(SUBQUERY)),
+        ("SELECT 1 IN (SELECT v FROM ticks()) AS r", Err(SUBQUERY)),
+        ("SELECT max(v) IN (SELECT 1) AS r FROM ticks()", Ok(("true", 1))),
+        (
+            "SELECT 1 IN (SELECT r.value FROM (VALUES (1)) t(v), LATERAL range(v, v + tick()) r) AS r",
+            Err(SUBQUERY),
+        ),
+        ("SELECT 1 IN (SELECT value FROM range(3)) AS r", Ok(("true", 0))),
+        ("SELECT 2 = ANY (SELECT max(value) FROM range(3) LIMIT 1) AS r", Ok(("true", 0))),
+        (
+            "SELECT 1 IN (SELECT r.value FROM (VALUES (1)) t(v), LATERAL range(v, v + 1) r) AS r",
+            Ok(("true", 0)),
+        ),
+        // Over an array, whatever the operator.
+        ("SELECT tick() = ANY (ARRAY[1]) AS r", Err(ARRAY)),
+        ("SELECT (SELECT tick()) = ANY (ARRAY[(SELECT tick())]) AS r", Err(ARRAY)),
+        ("SELECT 1 = ANY (ARRAY[max(tick())]) AS r", Err(ARRAY)),
         ("SELECT tick() = ALL (ARRAY[1]) AS r", Err(ARRAY)),
+        // A grouping expression gets a copy of the alias it reads.
+        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r, r <> ANY (ARRAY[1, 2])", Err(GROUP_BY)),
+        ("SELECT (SELECT tick()) AS r FROM (VALUES (1)) t(v) GROUP BY r, r + 1", Err(GROUP_BY)),
+        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r", Ok(("1", 1))),
+        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r HAVING r <> ANY (ARRAY[2, 3])", Ok(("1", 1))),
+        (
+            "SELECT r FROM (SELECT tick() AS r FROM (VALUES (1)) t(v)) GROUP BY r, r <> ANY (ARRAY[1, 2])",
+            Ok(("1", 1)),
+        ),
         ("SELECT tick() <> ANY (ARRAY[1]) AS r", Err(ARRAY)),
         ("SELECT 1 < ANY (ARRAY[tick()]) AS r", Err(ARRAY)),
         ("SELECT (SELECT tick()) <> ALL (ARRAY[1]) AS r", Err(ARRAY)),
         // Accepted: one call for each `tick`.
-        ("SELECT tick() = ANY (ARRAY[1]) AS r", Ok(("true", 1))),
         ("SELECT tick() IN (1) AS r", Ok(("true", 1))),
         ("SELECT (SELECT tick()) IN (1) AS r", Ok(("true", 1))),
         // The left side is a column here, and the subquery that computes it runs once.
@@ -300,39 +387,52 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
             Ok(frame) => frame.collect().await,
             Err(error) => Err(error),
         };
-        match (result, expected) {
-            (Ok(batches), Ok((value, count))) => {
+        let actual = match &result {
+            Ok(batches) => {
                 let rows: Vec<_> = batches.iter().filter(|b| b.num_rows() > 0).collect();
                 assert_eq!(rows.len(), 1, "{query}");
-                let actual = array_value_to_string(rows[0].column(0), 0)?;
-                assert_eq!(actual, value, "{query}");
-                assert_eq!(CALLS.load(Ordering::SeqCst), count, "{query}");
+                let value = array_value_to_string(rows[0].column(0), 0)?;
+                format!("{value}, {} calls", CALLS.load(Ordering::SeqCst))
             }
-            (Err(error), Err(reason)) => {
-                assert!(error.to_string().contains(reason), "{query}: {error}");
-            }
-            (actual, _) => panic!("{query}: {actual:?}"),
+            Err(error) => error.to_string(),
+        };
+        let matches = match expected {
+            Ok((value, calls)) => actual == format!("{value}, {calls} calls"),
+            Err(reason) => result.is_err() && actual.contains(reason),
+        };
+        if !matches {
+            mismatches.push(format!("{query}\n  expected {expected:?}\n  got {actual}"));
         }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 
-    // A list of one scalar subquery is one comparison. As an `IN (subquery)`, which the
-    // simplifier makes of other such lists, it would be refused.
-    let one = Arc::new(ctx.sql("SELECT 1").await?.into_unoptimized_plan());
+    // `x IN (list of one scalar subquery)`, which only the expression API can build, is
+    // a semi join, so each comparison has its own call. An aggregate cannot hold a join.
     let tick = Arc::new(ctx.sql("SELECT tick()").await?.into_unoptimized_plan());
-    let call = ctx.state().udf("tick")?.call(vec![]);
-    for (needle, item) in [(call, one), (lit(1_i64), tick)] {
-        CALLS.store(0, Ordering::SeqCst);
-        let in_list = needle.in_list(vec![scalar_subquery(item)], false);
-        let batches = ctx
-            .read_empty()?
-            .aggregate(vec![], vec![bool_and(in_list).alias("r")])?
-            .collect()
-            .await?;
-        assert_batches_eq!(
-            ["+------+", "| r    |", "+------+", "| true |", "+------+"],
-            &batches
-        );
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
-    }
+    let in_list = || lit(1_i64).in_list(vec![scalar_subquery(Arc::clone(&tick))], false);
+    CALLS.store(0, Ordering::SeqCst);
+    let batches = ctx
+        .read_empty()?
+        .select(vec![in_list().alias("a"), in_list().alias("b")])?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        [
+            "+------+-------+",
+            "| a    | b     |",
+            "+------+-------+",
+            "| true | false |",
+            "+------+-------+"
+        ],
+        &batches
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    let error = ctx
+        .read_empty()?
+        .aggregate(vec![], vec![bool_and(in_list()).alias("r")])?
+        .collect()
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains(SUBQUERY), "{error}");
     Ok(())
 }

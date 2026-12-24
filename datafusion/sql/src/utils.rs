@@ -20,7 +20,7 @@ use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::{
     Alias, GroupingSet, Unnest, WindowFunction, WindowFunctionParams,
 };
-use datafusion_expr::utils::{expr_as_column_expr, find_column_exprs};
+use datafusion_expr::utils::{expr_as_column_expr, find_column_exprs, is_volatile_over};
 use datafusion_expr::{
     ColumnUnnestList, Expr, ExprSchemable, LogicalPlan, SortExpr, col, expr_vec_fmt,
 };
@@ -270,13 +270,12 @@ pub(crate) fn references_volatile_alias(
     expr: &Expr,
     aliases: &HashMap<String, Expr>,
 ) -> Result<bool> {
-    expr.exists(|nested_expr| {
-        Ok(matches!(
-            nested_expr,
-            Expr::Column(c)
-                if c.relation.is_none()
-                    && aliases.get(&c.name).is_some_and(Expr::is_volatile)
-        ))
+    expr.exists(|nested_expr| match nested_expr {
+        Expr::Column(c) if c.relation.is_none() => match aliases.get(&c.name) {
+            Some(aliased) => is_volatile_over(aliased, &[]),
+            None => Ok(false),
+        },
+        _ => Ok(false),
     })
 }
 

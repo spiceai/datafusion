@@ -2164,7 +2164,8 @@ impl ContextProvider for SessionContextProvider<'_> {
             datafusion_catalog::TableFunctionArgs::new(args, self.state),
             input,
         )?;
-        Ok(binding.map(|binding| binding.into_logical()))
+        let volatility = function.function().volatility();
+        Ok(binding.map(|binding| binding.into_logical(volatility)))
     }
 
     fn get_table_function_source(
@@ -2204,10 +2205,16 @@ impl ContextProvider for SessionContextProvider<'_> {
                 }
             })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let is_volatile = tbl_func.function().volatility()
+            == datafusion_expr::Volatility::Volatile
+            || args.iter().any(Expr::is_volatile);
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 
-        Ok(provider_as_source(provider))
+        Ok(Arc::new(
+            crate::datasource::DefaultTableSource::new(provider)
+                .with_volatile(is_volatile),
+        ))
     }
 
     /// Create a new CTE work table for a recursive CTE logical plan

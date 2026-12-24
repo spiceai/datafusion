@@ -23,12 +23,22 @@ use datafusion_expr::{Expr, TableProviderFilterPushDown, TableSource, TableType}
 pub struct DefaultTableSource {
     /// table provider
     pub table_provider: Arc<dyn TableProvider>,
+    is_volatile: bool,
 }
 
 impl DefaultTableSource {
     /// Create a new DefaultTableSource to wrap a TableProvider
     pub fn new(table_provider: Arc<dyn TableProvider>) -> Self {
-        Self { table_provider }
+        Self {
+            table_provider,
+            is_volatile: false,
+        }
+    }
+
+    /// Sets [`TableSource::is_volatile`], for the table of a table function.
+    pub fn with_volatile(mut self, is_volatile: bool) -> Self {
+        self.is_volatile = is_volatile;
+        self
     }
 }
 
@@ -46,6 +56,10 @@ impl TableSource for DefaultTableSource {
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType {
         self.table_provider.table_type()
+    }
+
+    fn is_volatile(&self) -> bool {
+        self.is_volatile
     }
 
     /// Tests whether the table provider can make use of any or all filter expressions
