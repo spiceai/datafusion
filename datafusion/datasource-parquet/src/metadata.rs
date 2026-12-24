@@ -28,7 +28,7 @@ use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
-    exec_err, internal_datafusion_err,
+    internal_datafusion_err,
 };
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
@@ -759,9 +759,12 @@ fn summarize_column_statistics(
 ) -> Result<()> {
     let parquet_index = stats_converter.parquet_column_index();
     let arrow_field = logical_file_schema.field(logical_schema_index);
-    let file_type = stats_converter.arrow_field().data_type();
-    if cast_adds_utc_offset(file_type, arrow_field.data_type()) {
-        return exec_err!("bounds of {file_type} are not in the time zone of the table");
+    if cast_adds_utc_offset(
+        min_max_aggregate_data_type(stats_converter.arrow_field().data_type()),
+        min_max_aggregate_data_type(arrow_field.data_type()),
+    ) {
+        accumulators.max_accs[logical_schema_index] = None;
+        accumulators.min_accs[logical_schema_index] = None;
     }
 
     if let Some(max_acc) = &mut accumulators.max_accs[logical_schema_index] {
