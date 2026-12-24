@@ -37,7 +37,7 @@ use datafusion_physical_expr::{PhysicalExpr, PhysicalExprSimplifier};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::ColumnOrder;
-use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use parquet::file::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
 use parquet::schema::types::SchemaDescriptor;
 
 /// Reduces the [`ParquetAccessPlan`] based on row group level metadata.
@@ -280,7 +280,6 @@ impl RowGroupAccessPlanFilter {
             parquet_schema,
             groups,
             None,
-            false,
             predicate,
             metrics,
         );
@@ -308,8 +307,7 @@ impl RowGroupAccessPlanFilter {
             arrow_schema,
             file_metadata.schema_descr(),
             metadata.row_groups(),
-            file_metadata.column_orders().map(Vec::as_slice),
-            missing_null_counts_are_zero(file_metadata),
+            Some(file_metadata),
             predicate,
             metrics,
         );
@@ -320,8 +318,7 @@ impl RowGroupAccessPlanFilter {
         arrow_schema: &Schema,
         parquet_schema: &SchemaDescriptor,
         groups: &[RowGroupMetaData],
-        column_orders: Option<&[ColumnOrder]>,
-        missing_null_counts_as_zero: bool,
+        file_metadata: Option<&FileMetaData>,
         predicate: &PruningPredicate,
         metrics: &ParquetFileMetrics,
     ) {
@@ -338,10 +335,13 @@ impl RowGroupAccessPlanFilter {
 
         let pruning_stats = RowGroupPruningStatistics {
             parquet_schema,
-            column_orders,
+            column_orders: file_metadata
+                .and_then(|metadata| metadata.column_orders())
+                .map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema,
-            missing_null_counts_as_zero,
+            missing_null_counts_as_zero: file_metadata
+                .is_some_and(missing_null_counts_are_zero),
         };
 
         // try to prune the row groups in a single call
