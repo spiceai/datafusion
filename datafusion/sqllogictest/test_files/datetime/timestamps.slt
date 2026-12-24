@@ -4301,6 +4301,10 @@ SELECT column1 FROM t_utc WHERE column1 < '2024-02-01T00:00:00' AT TIME ZONE 'Am
 query P
 SELECT column1 FROM t_europe WHERE column1 = '2024-01-31T16:00:01' AT TIME ZONE 'America/Los_Angeles';
 ----
+
+query P
+SELECT column1 FROM t_europe WHERE column1 = '2024-01-31T15:00:01' AT TIME ZONE 'America/Los_Angeles';
+----
 2024-02-01T00:00:01+01:00
 
 query P
@@ -5614,3 +5618,64 @@ physical_plan
 
 statement ok
 DROP TABLE ts_coarse;
+
+# A comparison with a timestamp cast to a time zone counts the UTC offset. The
+# clocks in Berlin go from 02:00 to 03:00 on 2025-03-30
+statement ok
+CREATE TABLE ts_local(id INT, b TIMESTAMP) AS VALUES
+  (1, '2025-03-29T12:00:00'), (2, '2025-03-30T01:30:00'), (3, '2025-03-30T03:30:00'), (4, '2025-03-30T12:00:00');
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' > '2025-03-30T01:00:00Z' ORDER BY id;
+----
+3
+4
+
+query I
+SELECT id FROM ts_local WHERE '2025-03-30T01:30:00Z' > b AT TIME ZONE 'Europe/Berlin' ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' = '2025-03-30T01:30:00Z' ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' BETWEEN '2025-03-30T00:30:00Z' AND '2025-03-30T01:30:00Z' ORDER BY id;
+----
+2
+3
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE 'Europe/Berlin' IN ('2025-03-30T00:30:00Z', '2025-03-30T10:00:00Z') ORDER BY id;
+----
+2
+4
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE '-05:00' < '2025-03-30T08:00:00Z' ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM ts_local WHERE b AT TIME ZONE '-05:00' = '2025-03-30T17:00:00Z' ORDER BY id;
+----
+4
+
+# UTC has no offset, so the filter compares the column itself
+query TT
+EXPLAIN SELECT id FROM ts_local WHERE b AT TIME ZONE 'UTC' > '2025-03-30T01:30:00Z';
+----
+logical_plan
+01)Projection: ts_local.id
+02)--Filter: ts_local.b > TimestampNanosecond(1743298200000000000, None)
+03)----TableScan: ts_local projection=[id, b]
+physical_plan
+01)FilterExec: b@1 > 1743298200000000000, projection=[id@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE ts_local;

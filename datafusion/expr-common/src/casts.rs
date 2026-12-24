@@ -116,6 +116,11 @@ fn is_date_type(data_type: &DataType) -> bool {
 /// `Date64` carrying sub-day milliseconds would lose them. This is not a licence to
 /// drop them - [`try_cast_numeric_literal`] returns `None` for a `Date64` value not
 /// divisible by 86_400_000, so an inexact `Date64` -> `Date32` fold never happens.
+///
+/// A timestamp with a time zone -> a timestamp without one is lossy when the cast of
+/// the column adds a UTC offset, see [`cast_adds_utc_offset`]. The literal cannot get
+/// the offset back: a local time can occur twice or never when a zone changes its
+/// offset.
 fn is_lossy_temporal_cast(from_type: &DataType, to_type: &DataType) -> bool {
     if from_type == to_type {
         return false;
@@ -123,8 +128,34 @@ fn is_lossy_temporal_cast(from_type: &DataType, to_type: &DataType) -> bool {
     if is_date_type(from_type) && is_date_type(to_type) {
         return false;
     }
+    if cast_adds_utc_offset(to_type, from_type) {
+        return true;
+    }
     (is_date_type(from_type) && to_type.is_temporal())
         || (is_date_type(to_type) && from_type.is_temporal())
+}
+
+/// Returns true when a cast from `from_type` to `to_type` changes the stored value of
+/// a timestamp by the UTC offset of a time zone.
+///
+/// A timestamp without a time zone is local time in the zone it is cast to. Every
+/// other cast between timestamps keeps the instant, and the comparison of two
+/// [`ScalarValue`]s ignores the time zone.
+pub fn cast_adds_utc_offset(from_type: &DataType, to_type: &DataType) -> bool {
+    matches!(
+        (from_type, to_type),
+        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(tz)))
+            if !is_zero_offset(tz)
+    )
+}
+
+/// Returns true for a time zone that is always at UTC: a fixed offset of only zeros,
+/// or a name of UTC. A zone such as `Europe/London` has an offset in summer.
+fn is_zero_offset(tz: &str) -> bool {
+    match tz.strip_prefix(['+', '-']) {
+        Some(offset) => offset.bytes().all(|b| matches!(b, b'0' | b':')),
+        None => matches!(tz, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT"),
+    }
 }
 
 /// Returns true when casting a timestamp from `from_type` to `to_type` loses
@@ -1126,6 +1157,26 @@ mod tests {
         let ts = DataType::Timestamp(TimeUnit::Millisecond, None);
         assert!(is_lossy_temporal_cast(&DataType::Date32, &ts));
         assert!(is_lossy_temporal_cast(&ts, &DataType::Date32));
+    }
+
+    #[test]
+    fn test_cast_adds_utc_offset() {
+        let ts = |tz: Option<&str>| {
+            DataType::Timestamp(TimeUnit::Millisecond, tz.map(Into::into))
+        };
+        for tz in ["+02:00", "-0500", "+00:30", "Europe/London", "Etc/GMT-2"] {
+            assert!(cast_adds_utc_offset(&ts(None), &ts(Some(tz))), "{tz}");
+            assert!(!cast_adds_utc_offset(&ts(Some(tz)), &ts(None)), "{tz}");
+            assert!(
+                !cast_adds_utc_offset(&ts(Some("UTC")), &ts(Some(tz))),
+                "{tz}"
+            );
+        }
+        for tz in [
+            "UTC", "Etc/UTC", "GMT", "+00:00", "-00:00", "+0000", "+00", "+0:00",
+        ] {
+            assert!(!cast_adds_utc_offset(&ts(None), &ts(Some(tz))), "{tz}");
+        }
     }
 
     #[test]

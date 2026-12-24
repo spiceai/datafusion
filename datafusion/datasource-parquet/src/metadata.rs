@@ -33,6 +33,7 @@ use datafusion_common::{
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
 };
+use datafusion_expr_common::casts::cast_adds_utc_offset;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -767,6 +768,7 @@ fn summarize_column_statistics(
 ) -> Result<()> {
     let parquet_index = stats_converter.parquet_column_index();
     let arrow_field = logical_file_schema.field(logical_schema_index);
+    // The accumulators ignore time zones, so they would take the value without the offset.
     if cast_adds_utc_offset(
         min_max_aggregate_data_type(stats_converter.arrow_field().data_type()),
         min_max_aggregate_data_type(arrow_field.data_type()),
@@ -838,18 +840,6 @@ pub(crate) fn missing_null_counts_are_zero(file_metadata: &FileMetaData) -> bool
         "datafusion" => (major, minor) < (42, 1),
         _ => false,
     }
-}
-
-/// Whether a cast from `from` to `to` changes the stored value of a timestamp by
-/// the UTC offset of a time zone: a timestamp without a zone is local time in the
-/// zone it is cast to. The accumulators ignore time zones, so they would take the
-/// unchanged value.
-fn cast_adds_utc_offset(from: &DataType, to: &DataType) -> bool {
-    matches!(
-        (from, to),
-        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(tz)))
-            if !matches!(tz.as_ref(), "UTC" | "+00:00")
-    )
 }
 
 /// Feed a column's per-row-group min or max `values` into `acc` and decide
