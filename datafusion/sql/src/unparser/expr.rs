@@ -296,9 +296,7 @@ impl Unparser<'_> {
                     return Ok(concatenated);
                 }
 
-                if let Some(rewritten) =
-                    self.dialect
-                        .binary_operator_to_sql(l.clone(), *op, r.clone())
+                if let Some(rewritten) = self.dialect.binary_operator_to_sql(&l, *op, &r)
                 {
                     return Ok(rewritten);
                 }

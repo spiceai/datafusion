@@ -434,13 +434,14 @@ pub trait Dialect: Send + Sync {
     /// How the dialect spells `lhs op rhs` when it does not have DataFusion's `op`, or
     /// reads the symbol as another operation.
     ///
-    /// `lhs` and `rhs` are the already-unparsed operands. Returning `None` (the
-    /// default) keeps the operator.
+    /// `lhs` and `rhs` are the already-unparsed operands. They are borrowed because
+    /// this is called for every operator, and copying a deep operand at each level can
+    /// overflow the stack. Returning `None` (the default) keeps the operator.
     fn binary_operator_to_sql(
         &self,
-        _lhs: ast::Expr,
+        _lhs: &ast::Expr,
         _op: Operator,
-        _rhs: ast::Expr,
+        _rhs: &ast::Expr,
     ) -> Option<ast::Expr> {
         None
     }
@@ -1065,9 +1066,9 @@ impl Dialect for DuckDBDialect {
     /// no `~*` or `!~*`.
     fn binary_operator_to_sql(
         &self,
-        lhs: ast::Expr,
+        lhs: &ast::Expr,
         op: Operator,
-        rhs: ast::Expr,
+        rhs: &ast::Expr,
     ) -> Option<ast::Expr> {
         let matches = |options: Option<&str>| {
             let options = options
@@ -1084,7 +1085,9 @@ impl Dialect for DuckDBDialect {
             }))
         };
         match op {
-            Operator::BitwiseXor => Some(function_call("xor", [lhs, rhs])),
+            Operator::BitwiseXor => {
+                Some(function_call("xor", [lhs.clone(), rhs.clone()]))
+            }
             Operator::RegexMatch => Some(matches(None)),
             Operator::RegexIMatch => Some(matches(Some("i"))),
             Operator::RegexNotMatch => Some(not(matches(None))),
