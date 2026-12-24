@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
+use crate::metadata::missing_null_counts_are_zero;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::datatypes::Schema;
 use datafusion_common::pruning::PruningStatistics;
@@ -31,7 +32,7 @@ use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprSimplifier};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::schema::types::SchemaDescriptor;
 
 /// Reduces the [`ParquetAccessPlan`] based on row group level metadata.
@@ -255,6 +256,10 @@ impl RowGroupAccessPlanFilter {
     /// Note: This method currently ignores ColumnOrder
     /// <https://github.com/apache/datafusion/issues/8335>
     ///
+    /// A missing null count is unknown here. Use
+    /// [`Self::prune_by_statistics_with_metadata`] when the full metadata is
+    /// available.
+    ///
     /// # Panics
     /// if `groups.len() != self.len()`
     pub fn prune_by_statistics(
@@ -262,6 +267,48 @@ impl RowGroupAccessPlanFilter {
         arrow_schema: &Schema,
         parquet_schema: &SchemaDescriptor,
         groups: &[RowGroupMetaData],
+        predicate: &PruningPredicate,
+        metrics: &ParquetFileMetrics,
+    ) {
+        self.prune_by_statistics_inner(
+            arrow_schema,
+            parquet_schema,
+            groups,
+            false,
+            predicate,
+            metrics,
+        );
+    }
+
+    /// Prune row groups like [`Self::prune_by_statistics`]. A missing null count
+    /// is zero when the writer of the file leaves out zero counts.
+    ///
+    /// # Panics
+    /// if `metadata.num_row_groups() != self.len()`
+    pub fn prune_by_statistics_with_metadata(
+        &mut self,
+        arrow_schema: &Schema,
+        metadata: &ParquetMetaData,
+        predicate: &PruningPredicate,
+        metrics: &ParquetFileMetrics,
+    ) {
+        let file_metadata = metadata.file_metadata();
+        self.prune_by_statistics_inner(
+            arrow_schema,
+            file_metadata.schema_descr(),
+            metadata.row_groups(),
+            missing_null_counts_are_zero(file_metadata),
+            predicate,
+            metrics,
+        );
+    }
+
+    fn prune_by_statistics_inner(
+        &mut self,
+        arrow_schema: &Schema,
+        parquet_schema: &SchemaDescriptor,
+        groups: &[RowGroupMetaData],
+        missing_null_counts_as_zero: bool,
         predicate: &PruningPredicate,
         metrics: &ParquetFileMetrics,
     ) {
@@ -280,6 +327,7 @@ impl RowGroupAccessPlanFilter {
             parquet_schema,
             row_group_metadatas,
             arrow_schema,
+            missing_null_counts_as_zero,
         };
 
         // try to prune the row groups in a single call
@@ -299,8 +347,7 @@ impl RowGroupAccessPlanFilter {
                 // Check if any of the matched row groups are fully contained by the predicate
                 self.identify_fully_matched_row_groups(
                     &fully_contained_candidates_original_idx,
-                    arrow_schema,
-                    parquet_schema,
+                    &pruning_stats,
                     groups,
                     predicate,
                     metrics,
@@ -325,8 +372,7 @@ impl RowGroupAccessPlanFilter {
     fn identify_fully_matched_row_groups(
         &mut self,
         candidate_row_group_indices: &[usize],
-        arrow_schema: &Schema,
-        parquet_schema: &SchemaDescriptor,
+        pruning_stats: &RowGroupPruningStatistics<'_>,
         groups: &[RowGroupMetaData],
         predicate: &PruningPredicate,
         metrics: &ParquetFileMetrics,
@@ -335,6 +381,7 @@ impl RowGroupAccessPlanFilter {
             return;
         }
 
+        let arrow_schema = pruning_stats.arrow_schema;
         let mut inverted_expr: Arc<dyn PhysicalExpr> =
             Arc::new(NotExpr::new(Arc::clone(predicate.orig_expr())));
 
@@ -376,12 +423,13 @@ impl RowGroupAccessPlanFilter {
         };
 
         let inverted_pruning_stats = RowGroupPruningStatistics {
-            parquet_schema,
+            parquet_schema: pruning_stats.parquet_schema,
             row_group_metadatas: candidate_row_group_indices
                 .iter()
                 .map(|&i| &groups[i])
                 .collect::<Vec<_>>(),
             arrow_schema,
+            missing_null_counts_as_zero: pruning_stats.missing_null_counts_as_zero,
         };
 
         let Ok(inverted_values) = inverted_predicate.prune(&inverted_pruning_stats)
@@ -455,6 +503,7 @@ pub(crate) struct RowGroupPruningStatistics<'a> {
     pub(crate) parquet_schema: &'a SchemaDescriptor,
     pub(crate) row_group_metadatas: Vec<&'a RowGroupMetaData>,
     pub(crate) arrow_schema: &'a Schema,
+    pub(crate) missing_null_counts_as_zero: bool,
 }
 
 impl<'a> RowGroupPruningStatistics<'a> {
@@ -472,9 +521,9 @@ impl<'a> RowGroupPruningStatistics<'a> {
             self.arrow_schema,
             self.parquet_schema,
         )?
-        // Missing counts cannot rule out nulls, either when pruning groups or
-        // when proving that every row matches the predicate.
-        .with_missing_null_counts_as_zero(false))
+        // Unless the writer omits zero counts, a missing count cannot rule out nulls:
+        // when pruning groups or when proving that every row matches the predicate.
+        .with_missing_null_counts_as_zero(self.missing_null_counts_as_zero))
     }
 }
 

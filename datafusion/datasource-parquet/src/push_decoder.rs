@@ -61,6 +61,7 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use crate::access_plan::PreparedAccessPlan;
 use crate::decoder_projection::DecoderProjection;
+use crate::metadata::missing_null_counts_are_zero;
 use crate::row_group_filter::RowGroupPruningStatistics;
 
 /// Shared options applied to the [`ParquetPushDecoderBuilder`] for a file
@@ -213,6 +214,9 @@ impl RowGroupPruner {
             parquet_schema: self.parquet_metadata.file_metadata().schema_descr(),
             row_group_metadatas,
             arrow_schema: self.arrow_schema.as_ref(),
+            missing_null_counts_as_zero: missing_null_counts_are_zero(
+                self.parquet_metadata.file_metadata(),
+            ),
         };
 
         match pp.prune(&stats) {
