@@ -900,10 +900,10 @@ fn summarize_column_statistics(
 ) -> Result<()> {
     let parquet_index = stats_converter.parquet_column_index();
     let arrow_field = logical_file_schema.field(logical_schema_index);
-    if cast_adds_utc_offset(
-        min_max_aggregate_data_type(stats_converter.arrow_field().data_type()),
-        min_max_aggregate_data_type(arrow_field.data_type()),
-    ) {
+    let file_type =
+        min_max_aggregate_data_type(stats_converter.arrow_field().data_type());
+    let table_type = min_max_aggregate_data_type(arrow_field.data_type());
+    if cast_adds_utc_offset(file_type, table_type) {
         accumulators.max_accs[logical_schema_index] = None;
         accumulators.min_accs[logical_schema_index] = None;
     }
@@ -933,8 +933,17 @@ fn summarize_column_statistics(
     accumulators.null_counts_array[logical_schema_index] =
         summarize_null_counts(stats_converter, row_groups_metadata)?;
 
-    accumulators.distinct_counts_array[logical_schema_index] =
-        summarize_distinct_counts(stats_converter, row_groups_metadata)?;
+    // A cast to another type, such as a coarser unit, can make values equal.
+    let keeps_values_distinct = match (file_type, table_type) {
+        (DataType::Timestamp(file_unit, _), DataType::Timestamp(table_unit, _)) => {
+            file_unit == table_unit
+        }
+        _ => file_type == table_type,
+    };
+    if keeps_values_distinct {
+        accumulators.distinct_counts_array[logical_schema_index] =
+            summarize_distinct_counts(stats_converter, row_groups_metadata)?;
+    }
 
     accumulators.column_byte_sizes[logical_schema_index] = compute_arrow_column_size(
         arrow_field.data_type(),
@@ -1524,7 +1533,9 @@ mod tests {
     mod statistics_tests {
         use super::*;
         use arrow::datatypes::Field;
-        use parquet::basic::Type as PhysicalType;
+        use parquet::basic::{
+            LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
+        };
         use parquet::file::metadata::ColumnChunkMetaData;
         use parquet::file::reader::{FileReader, SerializedFileReader};
         use parquet::file::statistics::Statistics as ParquetStatistics;
@@ -1758,6 +1769,52 @@ mod tests {
                 result.column_statistics[0].distinct_count,
                 Precision::Inexact(42)
             );
+        }
+
+        #[test]
+        fn test_distinct_count_of_another_type() {
+            // Two microseconds of the same millisecond
+            let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
+                .with_logical_type(Some(LogicalType::timestamp(
+                    false,
+                    ParquetTimeUnit::MICROS,
+                )))
+                .build()
+                .unwrap();
+            let schema = SchemaType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(column)])
+                .build()
+                .unwrap();
+            let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+            let distinct_count = |unit, zone: Option<&str>, min, max| {
+                let stats = ParquetStatistics::int64(min, max, Some(2), Some(0), false);
+                let row_group =
+                    create_row_group_with_stats(&schema_descr, vec![Some(stats)], 2);
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), vec![row_group]);
+                let table_type = DataType::Timestamp(unit, zone.map(Into::into));
+                let table = Schema::new(vec![Field::new("b", table_type, true)]);
+                DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(table),
+                )
+                .unwrap()
+                .column_statistics[0]
+                    .distinct_count
+            };
+
+            for zone in [None, Some("UTC"), Some("+02:00")] {
+                for (min, max) in [(Some(1), Some(2)), (None, None)] {
+                    assert_eq!(
+                        distinct_count(TimeUnit::Microsecond, zone, min, max),
+                        Precision::Exact(2)
+                    );
+                    assert_eq!(
+                        distinct_count(TimeUnit::Millisecond, zone, min, max),
+                        Precision::Absent
+                    );
+                }
+            }
         }
 
         #[test]
