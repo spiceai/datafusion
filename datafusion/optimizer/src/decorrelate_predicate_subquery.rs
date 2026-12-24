@@ -765,8 +765,14 @@ fn join_filters_are_correlation_keys(
     join_filters: &[Expr],
     subquery_cols: &BTreeSet<Column>,
 ) -> bool {
-    let is_subquery_column =
-        |expr: &Expr| matches!(expr, Expr::Column(c) if subquery_cols.contains(c));
+    // The rewrite pulls up only casts that keep different keys different.
+    let is_subquery_column = |expr: &Expr| {
+        let key = match expr {
+            Expr::Cast(cast) => cast.expr.as_ref(),
+            expr => expr,
+        };
+        matches!(key, Expr::Column(c) if subquery_cols.contains(c))
+    };
     let reads_subquery = |expr: &Expr| {
         expr.column_refs()
             .iter()

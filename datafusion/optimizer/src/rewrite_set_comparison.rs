@@ -8,17 +8,23 @@
 
 use crate::utils::{NamePreserver, merge_into_schema};
 use crate::{OptimizerConfig, OptimizerRule};
+use arrow::datatypes::DataType;
 use datafusion_common::alias::AliasGenerator;
+use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, ExprSchema, Result, ScalarValue, not_impl_err, plan_err,
+    Column, DFSchema, DFSchemaRef, ExprSchema, Result, ScalarValue, not_impl_err,
+    plan_err,
 };
-use datafusion_expr::expr::{self, Exists, SetComparison, SetQuantifier};
+use datafusion_expr::expr::{
+    self, Exists, InSubquery, ScalarFunction, SetComparison, SetQuantifier,
+};
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::logical_plan::{Filter, Projection, Subquery, SubqueryAlias};
-use datafusion_expr::{Expr, LogicalPlan, Operator, lit};
+use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion_expr::{Cast, Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use std::sync::Arc;
 
 use datafusion_expr::utils::{conjunction, merge_schema};
@@ -220,7 +226,9 @@ fn build_set_comparison_subquery(
         }
         // One HAVING would evaluate the outer filter for rows the inner one drops.
         if let Some((_, later)) = over_aggregate.filters.split_first()
-            && later.iter().any(may_fail)
+            && later
+                .iter()
+                .any(|filter| may_fail(filter, over_aggregate.aggregate.schema()))
         {
             return not_impl_err!(
                 "ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail"
@@ -254,7 +262,11 @@ fn build_set_comparison_subquery(
         }));
     }
 
-    // The EXISTS below evaluate the subquery once each. With values that can be
+    // The EXISTS below evaluate the left side for each value of the subquery.
+    if is_volatile_with_subqueries(&expr)? {
+        return not_impl_err!("ANY or ALL with a volatile function on the left side");
+    }
+    // They evaluate the subquery once each. With values that can be
     // NULL, different evaluations can add up to a result no single one has.
     if subquery_schema.field(0).is_nullable() && is_volatile_plan(&subquery.subquery)? {
         return not_impl_err!(
@@ -474,29 +486,105 @@ fn reads_input(plan: &LogicalPlan, index: usize) -> bool {
     }
 }
 
-fn may_fail(expr: &Expr) -> bool {
-    expr.exists(|e| {
-        Ok(match e {
-            Expr::Cast(_) | Expr::ScalarFunction(_) => true,
-            Expr::BinaryExpr(binary) => {
-                matches!(binary.op, Operator::Divide | Operator::Modulo)
+/// Whether evaluating `expr` for a row can be an error. Only what is known not to
+/// fail is not. A function counts as what it simplifies to, as `coalesce` to `CASE`.
+fn may_fail(expr: &Expr, schema: &DFSchemaRef) -> bool {
+    let info = SimplifyContext::builder()
+        .with_schema(Arc::clone(schema))
+        .build();
+    let expanded = expr.clone().transform_up(|expr| match expr {
+        Expr::ScalarFunction(ScalarFunction { func, args }) => {
+            Ok(match func.simplify(args, &info)? {
+                ExprSimplifyResult::Simplified(expr) => Transformed::yes(expr),
+                ExprSimplifyResult::Original(args) => {
+                    Transformed::no(Expr::ScalarFunction(ScalarFunction { func, args }))
+                }
+            })
+        }
+        expr => Ok(Transformed::no(expr)),
+    });
+    let Ok(expr) = expanded.data() else {
+        return true;
+    };
+    let cannot_fail = |expr: &Expr| match expr {
+        Expr::Column(_)
+        | Expr::OuterReferenceColumn(..)
+        | Expr::Literal(..)
+        | Expr::Alias(_)
+        | Expr::Not(_)
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::Between(_)
+        | Expr::InList(_)
+        | Expr::Case(_)
+        | Expr::TryCast(_) => true,
+        // A bad pattern of its own fails for every row.
+        Expr::Like(like) => {
+            !like.pattern.any_column_refs() && !like.pattern.contains_outer()
+        }
+        // An uncorrelated subquery runs once, whatever the rows are.
+        Expr::ScalarSubquery(subquery) => subquery.outer_ref_columns.is_empty(),
+        Expr::BinaryExpr(binary) => match binary.op {
+            // Overflow wraps for integers and is an error for decimals.
+            Operator::Plus | Operator::Minus | Operator::Multiply => {
+                [&binary.left, &binary.right].into_iter().all(|side| {
+                    side.get_type(schema)
+                        .is_ok_and(|t| t.is_integer() || t.is_floating())
+                })
             }
+            Operator::And
+            | Operator::Or
+            | Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+            | Operator::StringConcat => true,
             _ => false,
-        })
-    })
-    .unwrap_or(true)
+        },
+        Expr::Cast(Cast { expr, field }) => expr
+            .get_type(schema)
+            .is_ok_and(|from| cast_cannot_fail(&from, field.data_type())),
+        _ => false,
+    };
+    expr.exists(|expr| Ok(!cannot_fail(expr))).unwrap_or(true)
+}
+
+fn cast_cannot_fail(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    from == to
+        || is_injective_cast(from, to)
+        || match to {
+            Float32 => from.is_integer(),
+            Float64 => from.is_integer() || *from == Float32,
+            Utf8 | LargeUtf8 | Utf8View => from.is_integer() || *from == Boolean,
+            _ => false,
+        }
 }
 
 /// Whether the SELECT list or the HAVING above the aggregate holds an
-/// expression that can fail: a division, a modulo, a cast or a function call.
+/// expression that can fail.
 fn may_fail_above_aggregate(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Projection(projection) => {
-            projection.expr.iter().any(may_fail)
+            projection
+                .expr
+                .iter()
+                .any(|expr| may_fail(expr, projection.input.schema()))
                 || may_fail_above_aggregate(&projection.input)
         }
         LogicalPlan::Filter(filter) => {
-            may_fail(&filter.predicate) || may_fail_above_aggregate(&filter.input)
+            may_fail(&filter.predicate, filter.input.schema())
+                || may_fail_above_aggregate(&filter.input)
         }
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => {
             may_fail_above_aggregate(input)
@@ -513,6 +601,22 @@ fn is_volatile_plan(plan: &LogicalPlan) -> Result<bool> {
             volatile |= expr.is_volatile();
             Ok(TreeNodeRecursion::Continue)
         })
+    })?;
+    Ok(volatile)
+}
+
+/// Whether `expr` or a subquery in it calls a volatile function.
+fn is_volatile_with_subqueries(expr: &Expr) -> Result<bool> {
+    let mut volatile = expr.is_volatile();
+    expr.apply(|expr| {
+        if let Expr::ScalarSubquery(subquery)
+        | Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::SetComparison(SetComparison { subquery, .. }) = expr
+        {
+            volatile |= is_volatile_plan(&subquery.subquery)?;
+        }
+        Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(volatile)
 }

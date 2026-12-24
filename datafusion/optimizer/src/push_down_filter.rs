@@ -1127,14 +1127,23 @@ impl OptimizerRule for PushDownFilter {
                     replace_map.insert(Column::new(relation, name), unalias(expr));
                 }
 
+                // Without GROUP BY, or with an empty grouping set, the aggregate has a
+                // row over no input too, so a filter below cannot stand for one above.
+                let may_emit_over_no_input = agg.group_expr.is_empty()
+                    || agg
+                        .group_expr
+                        .iter()
+                        .any(|expr| matches!(expr, Expr::GroupingSet(_)));
+
                 let predicates = split_conjunction_owned(filter.predicate);
                 let mut keep_predicates = vec![];
                 let mut push_predicates = vec![];
                 for expr in predicates {
                     let cols = expr.column_refs();
-                    // Without GROUP BY the aggregate has a row over no input too, so
-                    // a filter below it cannot stand for one above.
-                    if !agg.group_expr.is_empty()
+                    // A volatile predicate below the aggregate would drop rows of a
+                    // group instead of the group.
+                    if !may_emit_over_no_input
+                        && !expr.is_volatile()
                         && cols.iter().all(|c| group_expr_columns.contains(c))
                     {
                         push_predicates.push(replace_cols_by_column(expr, &replace_map)?);

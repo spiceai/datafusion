@@ -258,6 +258,14 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             LogicalPlan::Join(ref join) if !correlated_inputs_are_preserved(join) => {
                 Ok(self.stop_pull_up(plan))
             }
+            // The join would have to output the key that the aggregate is grouped
+            // by, and keep the aggregate's values over no rows.
+            LogicalPlan::Join(ref join)
+                if holds_correlated_scalar_aggregate(&join.left)
+                    || holds_correlated_scalar_aggregate(&join.right) =>
+            {
+                Ok(self.stop_pull_up(plan))
+            }
             // An ASOF join keeps each left row once, so a filter on the left
             // side can move above it. A filter on the right side selects the
             // rows the join can match, so it must stay below the join.
@@ -1095,6 +1103,28 @@ fn correlated_inputs_are_preserved(join: &Join) -> bool {
         && (right_preserved || !holds_outer_reference(&join.right))
 }
 
+/// Whether an aggregate without GROUP BY in `plan` is over a correlated input.
+/// Like [`holds_outer_reference`], this does not descend into a
+/// [`LogicalPlan::Subquery`].
+fn holds_correlated_scalar_aggregate(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    plan.apply(|node| {
+        Ok(match node {
+            LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
+            LogicalPlan::Aggregate(aggregate)
+                if aggregate.group_expr.is_empty()
+                    && holds_outer_reference(&aggregate.input) =>
+            {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })
+    .expect("apply closure is infallible");
+    found
+}
+
 /// Whether `plan` or any of its inputs holds an outer reference of the scope
 /// being decorrelated. Like [`PullUpCorrelatedExpr`], this does not descend into
 /// a [`LogicalPlan::Subquery`], whose outer references belong to a nested
@@ -1234,6 +1264,7 @@ fn keeps_values_distinct(from: &DataType, to: &DataType) -> bool {
         | (Int32 | UInt32, Float64)
         | (Float32, Float64)
         | (Date32, Date64 | Timestamp(..)) => true,
+        (from, Utf8 | LargeUtf8 | Utf8View) => from.is_integer(),
         // An overflow is an error or NULL, never another value.
         (from, Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64) => {
             from.is_integer()
