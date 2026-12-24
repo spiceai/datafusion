@@ -185,13 +185,15 @@ mod tests {
 
     /// `element = array[1] OR element = array[2] OR ..`, starting from false.
     fn expected(list: &List, element: Option<i32>) -> Option<bool> {
-        list.as_ref()?.iter().fold(Some(false), |found, item| {
-            match (found, item.zip(element).map(|(a, b)| a == b)) {
+        let mut found = Some(false);
+        for item in list.as_ref()? {
+            found = match (found, item.zip(element).map(|(a, b)| a == b)) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
                 _ => None,
-            }
-        })
+            };
+        }
+        found
     }
 
     /// All lists of up to three of NULL, 1 and 2, for each element, with each side a
