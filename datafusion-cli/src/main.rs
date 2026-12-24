@@ -876,7 +876,7 @@ mod tests {
 
         let differ = "SELECT a.expires_in FROM list_files_cache() a CROSS JOIN list_files_cache() b
                       WHERE a.expires_in <> b.expires_in";
-        let start = std::time::Instant::now();
+        let start = datafusion::common::instant::Instant::now();
         while ctx.sql(differ).await?.count().await? == 0 {
             assert!(start.elapsed() < Duration::from_secs(60));
         }

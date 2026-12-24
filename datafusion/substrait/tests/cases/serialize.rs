@@ -14,8 +14,10 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::arrow::util::pretty;
+    use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
     use datafusion::common::ScalarValue;
     use datafusion::datasource::MemTable;
+    use datafusion::datasource::empty::EmptyTable;
     use datafusion::error::Result;
     use datafusion::logical_expr::{
         ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -645,6 +647,20 @@ mod tests {
         }
     }
 
+    /// A table function that keeps the default volatility.
+    #[derive(Debug)]
+    struct UndeclaredTableFunction;
+
+    impl TableFunctionImpl for UndeclaredTableFunction {
+        fn call_with_args(
+            &self,
+            _args: TableFunctionArgs,
+        ) -> Result<Arc<dyn TableProvider>> {
+            let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+            Ok(Arc::new(EmptyTable::new(Arc::new(schema))))
+        }
+    }
+
     /// `CaseExpr` evaluates a base expression once and compares every WHEN
     /// against that one value, so a volatile base cannot be emitted as
     /// `<base> = <value>` conditions: each condition would evaluate it again.
@@ -684,6 +700,18 @@ mod tests {
         let plan = ctx.sql(subquery_sql).await?.into_optimized_plan()?;
         let err = to_substrait_plan(&plan, &ctx.state())
             .expect_err("a volatile scalar subquery base must be rejected")
+            .to_string();
+        assert!(
+            err.contains("volatile CASE base expression"),
+            "unexpected error: {err}"
+        );
+
+        // The same holds for a table function that does not declare a volatility.
+        ctx.register_udtf("undeclared", Arc::new(UndeclaredTableFunction));
+        let function_sql = "SELECT CASE (SELECT max(v) FROM undeclared()) WHEN 2 THEN 20 ELSE 99 END FROM data WHERE a = 1";
+        let plan = ctx.sql(function_sql).await?.into_optimized_plan()?;
+        let err = to_substrait_plan(&plan, &ctx.state())
+            .expect_err("a volatile table function in the base must be rejected")
             .to_string();
         assert!(
             err.contains("volatile CASE base expression"),
