@@ -12,8 +12,8 @@ use crate::query::to_order_by_exprs_with_select;
 use crate::utils::{
     CheckColumnsMustReferenceAggregatePurpose, CheckColumnsSatisfyExprsPurpose,
     DedupedProjection, check_columns_satisfy_exprs, extract_aliases, rebase_expr,
-    references_volatile_alias, resolve_aliases_to_exprs, resolve_columns,
-    resolve_positions_to_exprs, rewrite_recursive_unnest_bottom_up,
+    references_volatile_alias, refuse_volatile_subquery_alias, resolve_aliases_to_exprs,
+    resolve_columns, resolve_positions_to_exprs, rewrite_recursive_unnest_bottom_up,
     rewrite_recursive_unnests_bottom_up, substitute_top_level_alias,
     substitute_top_level_aliases_in_sorts,
 };
@@ -205,17 +205,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             .having
             .map::<Result<Option<Expr>>, _>(|having_expr| {
                 self.warn_on_null_equality_predicate(&having_expr);
-                self.refuse_volatile_alias_comparison(
-                    &having_expr,
-                    &alias_map,
-                    "HAVING",
-                )?;
                 let window_span = self.window_function_span(&having_expr, &alias_map);
                 let having_expr = self.sql_expr_to_logical_expr(
                     having_expr,
                     &combined_schema,
                     planner_context,
                 )?;
+                refuse_volatile_subquery_alias(&having_expr, &alias_map, "HAVING")?;
                 // HAVING is evaluated before window functions are computed, so
                 // they may not appear there (checked on a fully dereferenced
                 // copy so that an alias of a window function is rejected too)
@@ -280,7 +276,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     for f in base_plan.schema().fields() {
                         alias_map.remove(f.name());
                     }
-                    self.refuse_volatile_alias_comparison(&e, &alias_map, "GROUP BY")?;
                     let window_span = self.window_function_span(&e, &alias_map);
 
                     let group_by_expr = self.sql_expr_to_logical_expr(
@@ -290,12 +285,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     )?;
                     // A copy of the alias is another evaluation, see
                     // [`references_volatile_alias`].
-                    if !matches!(group_by_expr, Expr::Column(_))
-                        && references_volatile_alias(&group_by_expr, &alias_map)?
-                    {
-                        return not_impl_err!(
-                            "GROUP BY an expression that reads the alias of a volatile function. Compute the value in a subquery and group by it"
-                        );
+                    if !matches!(group_by_expr, Expr::Column(_)) {
+                        if references_volatile_alias(&group_by_expr, &alias_map)? {
+                            return not_impl_err!(
+                                "GROUP BY an expression that reads the alias of a volatile function. Compute the value in a subquery and group by it"
+                            );
+                        }
+                        refuse_volatile_subquery_alias(
+                            &group_by_expr,
+                            &alias_map,
+                            "GROUP BY an expression",
+                        )?;
                     }
                     let group_by_expr =
                         resolve_aliases_to_exprs(group_by_expr, &alias_map)?;
@@ -339,16 +339,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let qualify_expr_opt = select
             .qualify
             .map::<Result<Option<Expr>>, _>(|qualify_expr| {
-                self.refuse_volatile_alias_comparison(
-                    &qualify_expr,
-                    &alias_map,
-                    "QUALIFY",
-                )?;
                 let qualify_expr = self.sql_expr_to_logical_expr(
                     qualify_expr,
                     &combined_schema,
                     planner_context,
                 )?;
+                refuse_volatile_subquery_alias(&qualify_expr, &alias_map, "QUALIFY")?;
                 let mut deferred_conjuncts = vec![];
                 let mut normal_conjuncts = vec![];
                 for conjunct in split_conjunction_owned(qualify_expr) {

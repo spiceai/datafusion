@@ -1778,16 +1778,16 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 Transformed::yes(lit_bool_null())
             }
 
-            // Equal scalar subqueries on the two sides would share one evaluation.
+            // The next arm makes this an `IN (subquery)`, which `RewriteSetComparison`
+            // refuses for a volatile function, but it may have run already.
             Expr::InList(InList { expr, list, .. })
                 if list.len() == 1
                     && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
-                    && expr.contains_scalar_subquery()
-                    && is_volatile_over(&expr, &[])?
-                    && is_volatile_over(&list[0], &[])? =>
+                    && (is_volatile_over(&expr, &[])?
+                        || is_volatile_over(&list[0], &[])?) =>
             {
                 return not_impl_err!(
-                    "IN with a volatile subquery on both sides. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+                    "IN over a list of one subquery with a volatile function on either side. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
                 );
             }
 
@@ -1797,12 +1797,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 mut list,
                 negated,
             }) if list.len() == 1
-                && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
-                // A volatile one stays a list, where it is one value: NULL over no rows,
-                // and an error over several. `IN (subquery)` would lose both, and
-                // `RewriteSetComparison` would refuse it.
-                && !is_volatile_over(&expr, &[])?
-                && !is_volatile_over(&list[0], &[])? =>
+                && matches!(list.first(), Some(Expr::ScalarSubquery { .. })) =>
             {
                 let Expr::ScalarSubquery(subquery) = list.remove(0) else {
                     unreachable!()

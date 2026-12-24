@@ -22,9 +22,7 @@ use datafusion_expr::expr::{
     self, Exists, InList, ScalarFunction, SetComparison, SetQuantifier,
 };
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
-use datafusion_expr::logical_plan::{
-    FetchType, Filter, Projection, SkipType, Subquery, SubqueryAlias,
-};
+use datafusion_expr::logical_plan::{Filter, Projection, Subquery, SubqueryAlias};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
     Cast, Expr, ExprSchemable, LogicalPlan, Operator, binary_expr, lit,
@@ -171,9 +169,7 @@ fn build_set_comparison_subquery(
     // loses once decorrelation turns the subquery into a join.
     let scalar_allowed = subquery.outer_ref_columns.is_empty()
         || matches!(correlated_scalar, CorrelatedScalarSubquery::Allowed);
-    if scalar_allowed && returns_exactly_one_row(&subquery.subquery)
-        || subquery.outer_ref_columns.is_empty() && is_one_row_plan(&subquery.subquery)?
-    {
+    if scalar_allowed && returns_exactly_one_row(&subquery.subquery) {
         let scalar = Subquery {
             subquery: Arc::new(
                 LogicalPlanBuilder::from(subquery.subquery.as_ref().clone())
@@ -350,30 +346,6 @@ fn returns_exactly_one_row(plan: &LogicalPlan) -> bool {
         LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
         _ => false,
     }
-}
-
-/// Whether `plan` returns exactly one row, whatever the data is. Only for a
-/// plan that runs on its own: decorrelation can lose the row of a correlated one.
-fn is_one_row_plan(plan: &LogicalPlan) -> Result<bool> {
-    Ok(match plan {
-        LogicalPlan::EmptyRelation(empty) => empty.produce_one_row,
-        LogicalPlan::Values(values) => values.values.len() == 1,
-        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
-        LogicalPlan::Projection(projection) => is_one_row_plan(&projection.input)?,
-        LogicalPlan::SubqueryAlias(alias) => is_one_row_plan(&alias.input)?,
-        LogicalPlan::Window(window) => is_one_row_plan(&window.input)?,
-        LogicalPlan::Distinct(distinct) => is_one_row_plan(distinct.input())?,
-        LogicalPlan::Sort(sort) => sort.fetch != Some(0) && is_one_row_plan(&sort.input)?,
-        LogicalPlan::Limit(limit) => {
-            matches!(limit.get_skip_type()?, SkipType::Literal(0))
-                && match limit.get_fetch_type()? {
-                    FetchType::Literal(fetch) => fetch != Some(0),
-                    FetchType::UnsupportedExpr => false,
-                }
-                && is_one_row_plan(&limit.input)?
-        }
-        _ => false,
-    })
 }
 
 /// The HAVING of a subquery whose root is a filter over a plan that returns

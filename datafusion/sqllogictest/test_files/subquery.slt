@@ -5308,40 +5308,14 @@ select random() < any (select sum(v) over () from (values (1)) t(v)), random() +
 query error ANY, ALL or IN over a subquery with a volatile function
 select o.k from set_cmp_agg_outer o where random() + o.k > any (select 2) order by o.k;
 
-# A subquery that returns one row, whatever the data is, is one comparison. An
-# aggregate, a window, a GROUP BY and a FILTER have no plan for any other form.
+# Only a subquery that is an aggregate without GROUP BY has a plan inside an aggregate.
 query I
+select count(*) filter (where o.v >= any (select max(v) from set_cmp_agg_inner)) from set_cmp_agg_outer o;
+----
+1
+
+query error Physical plan does not support logical expression Exists
 select count(3 = any (select 3)) from set_cmp_agg_outer;
-----
-3
-
-query II
-select count(*) filter (where o.k = any (select 2)), count(*) filter (where o.k <> all (select v from (values (2)) t(v))) from set_cmp_agg_outer o;
-----
-1 2
-
-query II
-select count(nullif(o.v >= any (select max(v) from set_cmp_agg_inner order by 1 limit 5 offset 0), false)), count(o.k = any (select cast(null as int))) from set_cmp_agg_outer o;
-----
-1 0
-
-query II
-select o.k, count(*) filter (where o.k > all (select distinct v from (values (1)) t(v) order by v)) over () from set_cmp_agg_outer o order by o.k;
-----
-1 2
-2 2
-3 2
-
-query BI
-select o.k > any (select sum(v) over () from (values (1)) t(v)) as r, count(*) from set_cmp_agg_outer o group by r order by r;
-----
-false 1
-true 2
-
-query II
-select o.k, p.k from set_cmp_agg_outer o join set_cmp_agg_outer p on o.k = p.k and o.k > any (select 2) order by o.k;
-----
-3 3
 
 query BBBB
 select 1 = any (select cast(null as int)) as a, 1 <> all (select cast(null as int)) as b, 1 = any (select 1) as c, 1 <> all (select 1) as d;

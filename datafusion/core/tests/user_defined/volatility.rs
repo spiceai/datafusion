@@ -287,8 +287,8 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         "ANY, ALL or IN over a subquery with a volatile function or table function";
     const GROUP_BY: &str =
         "GROUP BY an expression that reads the alias of a volatile function";
-    const ALIAS: &str = "ANY, ALL or IN with the alias of a volatile function";
-    const LIST: &str = "IN with a volatile subquery on both sides";
+    const ALIAS: &str = "that reads the alias of a subquery with a volatile function";
+    const LIST: &str = "IN over a list of one subquery with a volatile function";
     const ARRAY: &str = "ANY or ALL over an array with a volatile function";
     let mut mismatches = Vec::new();
     for (query, expected) in [
@@ -374,6 +374,12 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ("SELECT 1 IN (SELECT v FROM one(tick())) AS r", Err(SUBQUERY)),
         ("SELECT 1 IN (SELECT v FROM one((SELECT tick()))) AS r", Err(SUBQUERY)),
         ("SELECT 1 IN (SELECT v FROM one((SELECT 5))) AS r", Ok(("true", 0))),
+        // Simplification makes the condition true without a call.
+        (
+            "SELECT 1 IN (SELECT value FROM range(
+                 CASE WHEN coalesce((SELECT tick()), 0) = coalesce((SELECT tick()), 0) THEN 2 ELSE 1 END)) AS r",
+            Err(SUBQUERY),
+        ),
         ("SELECT 1 IN (SELECT value FROM range(3)) AS r", Ok(("true", 0))),
         ("SELECT 2 = ANY (SELECT max(value) FROM range(3) LIMIT 1) AS r", Ok(("true", 0))),
         (
@@ -387,12 +393,51 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ("SELECT tick() = ALL (ARRAY[1]) AS r", Err(ARRAY)),
         // A grouping expression gets a copy of the alias it reads.
         ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r, r + 1", Err(GROUP_BY)),
-        // Copies of an uncorrelated scalar subquery share its one value.
-        ("SELECT (SELECT tick()) AS r FROM (VALUES (1)) t(v) GROUP BY r, r + 1", Ok(("1", 1))),
+        ("SELECT (SELECT tick()) AS r FROM (VALUES (1)) t(v) GROUP BY r, r + 1", Err(ALIAS)),
+        ("SELECT (SELECT tick()) AS r FROM (VALUES (1)) t(v) GROUP BY r", Ok(("1", 1))),
         ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r", Ok(("1", 1))),
-        // An alias in a comparison stands for its expression.
-        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r, r <> ANY (ARRAY[1, 2])", Err(ALIAS)),
-        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r HAVING r <> ANY (ARRAY[2, 3])", Err(ALIAS)),
+        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r, r <> ANY (ARRAY[1, 2])", Err(GROUP_BY)),
+        // HAVING and QUALIFY read the alias of a volatile function as a computed column.
+        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY r HAVING r <> ANY (ARRAY[2, 3])", Ok(("1", 1))),
+        ("SELECT tick() AS r FROM (VALUES (1)) t(v) GROUP BY v HAVING r IN (SELECT 1)", Ok(("1", 1))),
+        // They would get a copy of a subquery, and a correlated one runs again.
+        (
+            "SELECT (SELECT max(tick()) FROM (VALUES (1)) s(l) WHERE l = k) AS b FROM (VALUES (1)) t(k)
+             GROUP BY k HAVING b = 1",
+            Err(ALIAS),
+        ),
+        (
+            "SELECT (SELECT max(tick()) FROM (VALUES (1)) s(l) WHERE l = k) AS b, count(*) OVER () AS n
+             FROM (VALUES (1)) t(k) QUALIFY b = 1 AND n = 1",
+            Err(ALIAS),
+        ),
+        (
+            "SELECT EXISTS (SELECT 1 WHERE tick() = 1) AS b FROM (VALUES (1)) t(k) GROUP BY k HAVING b",
+            Err(ALIAS),
+        ),
+        (
+            "SELECT (SELECT max(l) FROM (VALUES (1)) s(l) WHERE l = k) AS b FROM (VALUES (1)) t(k)
+             GROUP BY k HAVING b = 1",
+            Ok(("1", 0)),
+        ),
+        // Through a struct field.
+        (
+            "SELECT named_struct('a', (SELECT tick())) AS x, named_struct('a', (SELECT tick())) AS y
+             FROM (VALUES (1)) t(k) GROUP BY (x.a = y.a) = ANY (ARRAY[true])",
+            Err(ALIAS),
+        ),
+        (
+            "SELECT named_struct('a', (SELECT tick())) AS x, named_struct('a', (SELECT tick())) AS y
+             FROM (VALUES (1)) t(k) GROUP BY k HAVING (x.a = y.a) = ANY (ARRAY[true])",
+            Err(ALIAS),
+        ),
+        (
+            "SELECT named_struct('a', (SELECT tick())) AS x, count(*) OVER () AS n
+             FROM (VALUES (1)) t(k) QUALIFY n = 1 AND x.a = 1",
+            Err(ALIAS),
+        ),
+        // Not the column of a table with the alias's name.
+        ("SELECT (SELECT tick()) AS k, t.k AS j FROM (VALUES (1)) t(k) GROUP BY t.k HAVING t.k = 1", Ok(("1", 1))),
         (
             "SELECT (SELECT tick()) AS r, (SELECT tick()) AS s FROM (VALUES (1)) t(v) GROUP BY v
              HAVING (r = s) IN (SELECT true)",
@@ -420,40 +465,33 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ),
         (
             "SELECT v AS r, tick() AS s FROM (VALUES (1)) t(v) GROUP BY v
-             HAVING r IN (SELECT 1) AND 1 = ANY (SELECT s FROM (VALUES (1)) u(s)) AND s < 9",
+             HAVING r IN (SELECT s FROM (VALUES (1)) u(s)) AND s < 9",
             Ok(("1", 1)),
         ),
-        // HAVING comes before the windows, also with the alias of a scalar subquery.
+        // HAVING comes before the windows, so it cannot read this as a computed column.
         (
             "SELECT count(*) OVER () AS r, (SELECT tick() > 9) AS b FROM (VALUES (1), (2)) t(k)
              GROUP BY k HAVING k = 1 OR b",
-            Ok(("1", 1)),
+            Err(ALIAS),
         ),
-        (
-            "SELECT k AS r, (SELECT tick() > 9) AS b, row_number() OVER (ORDER BY k) AS n
-             FROM (VALUES (1), (2)) t(k) GROUP BY k HAVING k = 2 OR b QUALIFY n = 1",
-            Ok(("2", 1)),
-        ),
-        // A scalar subquery in a list is one value: NULL over no rows, an error over two.
+        ("SELECT k, row_number() OVER () AS n, (SELECT tick() > 0) AS b FROM (VALUES (1)) t(k) QUALIFY b", Err(ALIAS)),
+        // A list of one scalar subquery becomes `IN (subquery)`.
         (
             "SELECT count(*) AS r FROM (VALUES (1)) t(v) WHERE 5 NOT IN (+(SELECT tick() WHERE false))",
-            Ok(("0", 0)),
-        ),
-        (
-            "SELECT count(*) AS r FROM (VALUES (1)) t(v)
-             WHERE 5 NOT IN (CASE WHEN true THEN (SELECT tick() WHERE false) ELSE 3 END)",
-            Ok(("0", 0)),
-        ),
-        (
-            "SELECT 5 IN (+(SELECT tick() FROM (VALUES (1), (2)) t(v))) AS r",
-            Err("Scalar subquery returned more than one row"),
-        ),
-        ("SELECT 1 IN (+(SELECT tick())) AS r", Ok(("true", 1))),
-        ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Err(LIST)),
-        (
-            "SELECT (SELECT tick()) IN (CASE WHEN true THEN (SELECT tick()) ELSE 3 END) AS r",
             Err(LIST),
         ),
+        (
+            "SELECT 5 IN (CASE WHEN true THEN (SELECT tick()) ELSE 3 END) AS r",
+            Err(LIST),
+        ),
+        ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Err(LIST)),
+        ("SELECT (SELECT 10) + tick() IN (+(SELECT 1)) AS r", Err(LIST)),
+        ("SELECT (SELECT tick()) + CAST(1 IN (+(SELECT tick())) AS BIGINT) AS r", Err(LIST)),
+        (
+            "SELECT CASE WHEN 1 IN (+(SELECT tick())) THEN (SELECT tick()) ELSE 0 END AS r",
+            Err(LIST),
+        ),
+        ("SELECT (SELECT 10) IN (+(SELECT 10)) AS r", Ok(("true", 0))),
         (
             "SELECT r FROM (SELECT tick() AS r FROM (VALUES (1)) t(v)) GROUP BY r, r <> ANY (ARRAY[1, 2])",
             Ok(("1", 1)),
@@ -471,7 +509,7 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ),
         ("SELECT count(*) AS r FROM (SELECT tick() AS x) t WHERE x IN (SELECT 1)", Ok(("1", 1))),
         // `tick` is beside the comparison, not in it.
-        ("SELECT tick() = 1 AND 1 = ANY (SELECT 1) AS r", Ok(("true", 1))),
+        ("SELECT tick() = 1 AND 1 = ANY (SELECT max(v) FROM (VALUES (1)) t(v)) AS r", Ok(("true", 1))),
     ] {
         CALLS.store(0, Ordering::SeqCst);
         let result = match ctx.sql(query).await {
@@ -497,19 +535,43 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 
-    // The expression API builds the same list, also where no join is possible.
+    // A lambda parameter is not the alias of the same name.
+    for clause in [
+        "HAVING array_any_match([1, 2], x -> x = 1) IN (SELECT true)",
+        "QUALIFY count(*) OVER () = 1 AND array_any_match([1, 2], x -> x = 1)",
+    ] {
+        ctx.sql("SET datafusion.sql_parser.dialect = 'duckdb'")
+            .await?
+            .collect()
+            .await?;
+        CALLS.store(0, Ordering::SeqCst);
+        let batches = ctx
+            .sql(&format!("SELECT (SELECT tick()) AS x, count(*) AS n FROM (VALUES (1)) t(k) {clause}"))
+            .await?
+            .collect()
+            .await?;
+        assert_batches_eq!(
+            [
+                "+---+---+",
+                "| x | n |",
+                "+---+---+",
+                "| 1 | 1 |",
+                "+---+---+"
+            ],
+            &batches
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    // The expression API builds the same list.
     let tick = Arc::new(ctx.sql("SELECT tick()").await?.into_unoptimized_plan());
     let in_list = lit(1_i64).in_list(vec![scalar_subquery(tick)], false);
-    CALLS.store(0, Ordering::SeqCst);
-    let batches = ctx
+    let error = ctx
         .read_empty()?
         .aggregate(vec![], vec![bool_and(in_list).alias("r")])?
         .collect()
-        .await?;
-    assert_batches_eq!(
-        ["+------+", "| r    |", "+------+", "| true |", "+------+"],
-        &batches
-    );
-    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains(LIST), "{error}");
     Ok(())
 }

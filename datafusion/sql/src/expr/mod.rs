@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -177,62 +176,6 @@ impl<S: ContextProvider> Visitor for WindowFunctionSpanVisitor<'_, '_, S> {
     }
 }
 
-/// Finds an `ANY`, `ALL` or `IN (subquery)` that reads an alias of a volatile expression.
-struct VolatileAliasComparisonVisitor<'a, 'b, S: ContextProvider> {
-    sql_to_rel: &'a SqlToRel<'b, S>,
-    /// The aliases of the volatile `SELECT` expressions.
-    aliases: &'a HashSet<&'a str>,
-    /// Aliases are not visible inside a subquery.
-    subquery_depth: usize,
-    /// Comparisons around the expression that is visited.
-    comparison_depth: usize,
-}
-
-fn is_set_comparison(expr: &SQLExpr) -> bool {
-    matches!(
-        expr,
-        SQLExpr::InSubquery { .. } | SQLExpr::AnyOp { .. } | SQLExpr::AllOp { .. }
-    )
-}
-
-impl<S: ContextProvider> Visitor for VolatileAliasComparisonVisitor<'_, '_, S> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
-        self.subquery_depth += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
-        self.subquery_depth -= 1;
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<Self::Break> {
-        if self.subquery_depth > 0 {
-            return ControlFlow::Continue(());
-        }
-        if is_set_comparison(expr) {
-            self.comparison_depth += 1;
-        } else if self.comparison_depth > 0
-            && let SQLExpr::Identifier(ident) = expr
-        {
-            let name = self.sql_to_rel.ident_normalizer.normalize(ident.clone());
-            if self.aliases.contains(name.as_str()) {
-                return ControlFlow::Break(());
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<Self::Break> {
-        if self.subquery_depth == 0 && is_set_comparison(expr) {
-            self.comparison_depth -= 1;
-        }
-        ControlFlow::Continue(())
-    }
-}
-
 /// Help for a window function in `WHERE` or `HAVING`: `QUALIFY` is the clause
 /// that filters on window function results.
 pub(crate) const QUALIFY_HELP: &str = "Move the condition that uses this window function to a QUALIFY clause, which is evaluated after window functions are computed";
@@ -258,38 +201,6 @@ pub(crate) fn reject_window_functions(
 }
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
-    /// Refuses a comparison of `clause` that reads an alias of a volatile `SELECT`
-    /// expression, as the comparison with that expression in it is refused. The check is
-    /// here because the plan has a column or another copy in place of the alias.
-    pub(crate) fn refuse_volatile_alias_comparison(
-        &self,
-        expr: &SQLExpr,
-        aliases: &HashMap<String, Expr>,
-        clause: &str,
-    ) -> Result<()> {
-        let mut volatile = HashSet::new();
-        for (name, aliased) in aliases {
-            if is_volatile_over(aliased, &[])? {
-                volatile.insert(name.as_str());
-            }
-        }
-        if volatile.is_empty() {
-            return Ok(());
-        }
-        let mut visitor = VolatileAliasComparisonVisitor {
-            sql_to_rel: self,
-            aliases: &volatile,
-            subquery_depth: 0,
-            comparison_depth: 0,
-        };
-        if expr.visit(&mut visitor).is_break() {
-            return not_impl_err!(
-                "ANY, ALL or IN with the alias of a volatile function in {clause}. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
-            );
-        }
-        Ok(())
-    }
-
     pub(crate) fn warn_on_null_equality_predicate(&self, predicate: &SQLExpr) {
         let mut visitor = NullEqualityPredicateVisitor::new(self);
         let _ = predicate.visit(&mut visitor);
