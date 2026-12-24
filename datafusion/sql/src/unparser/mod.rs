@@ -7,6 +7,7 @@
 pub mod ast;
 mod expr;
 mod plan;
+mod precedence;
 mod rewrite;
 mod utils;
 

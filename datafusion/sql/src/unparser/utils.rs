@@ -2496,11 +2496,7 @@ fn decimal_scale(data_type: &DataType) -> Option<i8> {
 
 /// `lhs op rhs`.
 fn binary(lhs: ast::Expr, op: ast::BinaryOperator, rhs: ast::Expr) -> ast::Expr {
-    ast::Expr::BinaryOp {
-        left: Box::new(lhs),
-        op,
-        right: Box::new(rhs),
-    }
+    super::precedence::binary(lhs, op, rhs)
 }
 
 /// `(expr)`, so composed arithmetic keeps the grouping it was built with.
@@ -2688,7 +2684,7 @@ pub(crate) fn bigquery_array_element_to_sql(
     let index = unparser.expr_to_sql(index)?;
 
     Ok(Some(ast::Expr::CompoundFieldAccess {
-        root: Box::new(array),
+        root: Box::new(super::precedence::postfix_operand(array)),
         access_chain: vec![ast::AccessExpr::Subscript(ast::Subscript::Index {
             index: bigquery_call("SAFE_ORDINAL", vec![index]),
         })],

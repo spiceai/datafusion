@@ -5,6 +5,7 @@
 use core::fmt;
 use std::ops::ControlFlow;
 
+use super::precedence;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::Expr;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -781,11 +782,11 @@ impl SelectBuilder {
         // |     TableScan: customer, full_filters=[customer.c_mktsegment = Utf8("BUILDING")]
         match (&self.selection, value) {
             (Some(existing_selection), Some(new_selection)) => {
-                self.selection = Some(ast::Expr::BinaryOp {
-                    left: Box::new(nest_or(existing_selection.clone())),
-                    op: ast::BinaryOperator::And,
-                    right: Box::new(nest_or(new_selection)),
-                });
+                self.selection = Some(precedence::binary(
+                    existing_selection.clone(),
+                    ast::BinaryOperator::And,
+                    new_selection,
+                ));
             }
             (None, Some(new_selection)) => {
                 self.selection = Some(new_selection);
@@ -1237,69 +1238,11 @@ fn split_selection_conjuncts(selection: ast::Expr) -> Vec<ast::Expr> {
     }
 }
 
-/// `expr` as the left side of `IN`, which binds tighter than most operators.
-pub(super) fn nest_in_probe(expr: ast::Expr) -> ast::Expr {
-    match expr {
-        ast::Expr::Identifier(_)
-        | ast::Expr::CompoundIdentifier(_)
-        | ast::Expr::Value(_)
-        | ast::Expr::Function(_)
-        | ast::Expr::Subquery(_)
-        | ast::Expr::Cast { .. }
-        | ast::Expr::Case { .. }
-        | ast::Expr::Nested(_) => expr,
-        expr => ast::Expr::Nested(Box::new(expr)),
-    }
-}
-
-/// `expr` as an operand of an operator that binds tighter than `AND`. A predicate
-/// would take the rest of the operation into it, or give its last operand to it.
-pub(super) fn nest_operand(expr: ast::Expr) -> ast::Expr {
-    match expr {
-        ast::Expr::UnaryOp {
-            op: ast::UnaryOperator::Not,
-            ..
-        }
-        | ast::Expr::IsNull(_)
-        | ast::Expr::IsNotNull(_)
-        | ast::Expr::IsTrue(_)
-        | ast::Expr::IsNotTrue(_)
-        | ast::Expr::IsFalse(_)
-        | ast::Expr::IsNotFalse(_)
-        | ast::Expr::IsUnknown(_)
-        | ast::Expr::IsNotUnknown(_)
-        | ast::Expr::InList { .. }
-        | ast::Expr::InSubquery { .. }
-        | ast::Expr::AnyOp { .. }
-        | ast::Expr::AllOp { .. }
-        | ast::Expr::Between { .. }
-        | ast::Expr::Like { .. }
-        | ast::Expr::ILike { .. }
-        | ast::Expr::SimilarTo { .. } => ast::Expr::Nested(Box::new(expr)),
-        expr => expr,
-    }
-}
-
-/// `expr` as an operand of `AND`. The pretty form of an `OR` has no parentheses.
-pub(super) fn nest_or(expr: ast::Expr) -> ast::Expr {
-    match expr {
-        ast::Expr::BinaryOp {
-            op: ast::BinaryOperator::Or,
-            ..
-        } => ast::Expr::Nested(Box::new(expr)),
-        expr => expr,
-    }
-}
-
 /// The inverse of [`split_selection_conjuncts`].
 fn join_selection_conjuncts(conjuncts: Vec<ast::Expr>) -> Option<ast::Expr> {
     conjuncts
         .into_iter()
-        .reduce(|left, right| ast::Expr::BinaryOp {
-            left: Box::new(nest_or(left)),
-            op: ast::BinaryOperator::And,
-            right: Box::new(nest_or(right)),
-        })
+        .reduce(|left, right| precedence::binary(left, ast::BinaryOperator::And, right))
 }
 
 impl Default for RelationBuilder {

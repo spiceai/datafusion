@@ -7921,11 +7921,7 @@ impl Unparser<'_> {
     }
 
     fn and_op_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
-        self.binary_op_to_sql(
-            super::ast::nest_or(lhs),
-            super::ast::nest_or(rhs),
-            ast::BinaryOperator::And,
-        )
+        self.binary_op_to_sql(lhs, rhs, ast::BinaryOperator::And)
     }
 
     /// The names the enclosing scope holds for a [`SubqueryAlias`]'s outputs,
@@ -8114,7 +8110,9 @@ impl Unparser<'_> {
         }
         let (value, _) = Self::probe_and_build_keys(join, &join.on[0]);
         let predicate = ast::Expr::InSubquery {
-            expr: Box::new(super::ast::nest_in_probe(self.expr_to_sql(value)?)),
+            expr: Box::new(super::precedence::predicate_operand(
+                self.expr_to_sql(value)?,
+            )),
             subquery,
             negated,
         };
@@ -8283,11 +8281,11 @@ impl Unparser<'_> {
         for predicate in predicates {
             let predicate = self.expr_to_sql(&predicate)?;
             select.selection = Some(match select.selection.take() {
-                Some(existing) => ast::Expr::BinaryOp {
-                    left: Box::new(super::ast::nest_or(existing)),
-                    op: ast::BinaryOperator::And,
-                    right: Box::new(super::ast::nest_or(predicate)),
-                },
+                Some(existing) => super::precedence::binary(
+                    existing,
+                    ast::BinaryOperator::And,
+                    predicate,
+                ),
                 None => predicate,
             });
         }
@@ -9699,11 +9697,11 @@ impl Unparser<'_> {
 
         match constraint {
             ast::JoinConstraint::On(existing) => (
-                ast::JoinConstraint::On(ast::Expr::BinaryOp {
-                    left: Box::new(super::ast::nest_or(existing)),
-                    op: ast::BinaryOperator::And,
-                    right: Box::new(super::ast::nest_or(predicate)),
-                }),
+                ast::JoinConstraint::On(super::precedence::binary(
+                    existing,
+                    ast::BinaryOperator::And,
+                    predicate,
+                )),
                 None,
             ),
             ast::JoinConstraint::None => (ast::JoinConstraint::On(predicate), None),

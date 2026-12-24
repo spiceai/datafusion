@@ -737,7 +737,7 @@ pub(crate) fn is_utc_equivalent_fixed_offset(tz: &str) -> bool {
 /// Build the AST for `input AT TIME ZONE 'tz'`.
 pub(crate) fn at_time_zone_to_ast(input: ast::Expr, tz: &str) -> ast::Expr {
     ast::Expr::AtTimeZone {
-        timestamp: Box::new(input),
+        timestamp: Box::new(super::precedence::postfix_operand(input)),
         time_zone: Box::new(ast::Expr::value(ast::Value::SingleQuotedString(
             tz.to_string(),
         ))),
@@ -893,7 +893,9 @@ impl PostgreSqlDialect {
         Ok(Some(ast::Expr::AnyOp {
             // Recurse through the annotated entry point so the stack-growth
             // protection engages on nested arguments; see issue #23056.
-            left: Box::new(unparser.expr_to_sql_with_nesting(needle)?),
+            left: Box::new(super::precedence::predicate_operand(
+                unparser.expr_to_sql_with_nesting(needle)?,
+            )),
             compare_op: BinaryOperator::Eq,
             right: Box::new(unparser.expr_to_sql_with_nesting(haystack)?),
             is_some: false,
@@ -1213,11 +1215,11 @@ impl Dialect for MySqlDialect {
         lhs: ast::Expr,
         rhs: ast::Expr,
     ) -> Option<ast::Expr> {
-        Some(ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
-            left: Box::new(lhs),
-            op: BinaryOperator::MyIntegerDivide,
-            right: Box::new(rhs),
-        })))
+        Some(ast::Expr::Nested(Box::new(super::precedence::binary(
+            lhs,
+            BinaryOperator::MyIntegerDivide,
+            rhs,
+        ))))
     }
 
     /// MySQL and MariaDB read `||` as logical `OR` unless the session's

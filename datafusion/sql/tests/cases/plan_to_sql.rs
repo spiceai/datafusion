@@ -13743,6 +13743,45 @@ fn test_a_volatile_range_window_key_keeps_its_nulls_clause() -> Result<()> {
     Ok(())
 }
 
+/// The leading key tests the whole sort expression for NULL.
+#[test]
+fn test_range_window_leading_key_keeps_the_sort_expression_together() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+    let windowed = Expr::from(WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+        params: WindowFunctionParams {
+            args: vec![col("t.v")],
+            partition_by: vec![],
+            order_by: vec![datafusion_expr::expr::Sort::new(
+                col("t.v").gt(lit(1)),
+                true,
+                false,
+            )],
+            window_frame: WindowFrame::new(Some(false)),
+            null_treatment: None,
+            filter: None,
+            distinct: false,
+        },
+    });
+    let plan = table_scan(Some("t"), &schema, None)?
+        .window(vec![windowed])?
+        .build()?;
+    for (pretty, expected) in [
+        (
+            false,
+            "ORDER BY (`t`.`v` > 1) IS NULL ASC, (`t`.`v` > 1) ASC",
+        ),
+        (true, "ORDER BY (`t`.`v` > 1) IS NULL ASC, `t`.`v` > 1 ASC"),
+    ] {
+        let sql = Unparser::new(&BigQueryDialect {})
+            .with_pretty(pretty)
+            .plan_to_sql(&plan)?
+            .to_string();
+        assert!(sql.contains(expected), "{sql}");
+    }
+    Ok(())
+}
+
 /// A `HAVING` already on this `SELECT` was classified against the aggregate below
 /// and names an expression only the `SELECT` that computes it can name, so the
 /// scope is declined rather than stranding it.

@@ -1383,6 +1383,229 @@ async fn unparsed_in_and_any_keep_the_parentheses_of_the_left_side() -> Result<(
     Ok(())
 }
 
+/// Every operator in `operators` with each operand in turn replaced by every
+/// expression in `operands`. Each operand of the result is in parentheses.
+fn nest_each_operand(operators: &[&str], operands: &[String]) -> Vec<String> {
+    let columns = ["a", "b", "c"];
+    let mut nested = vec![];
+    for operator in operators {
+        for replaced in 0..operator.matches('?').count() {
+            for operand in operands {
+                let mut sql = (*operator).to_string();
+                for (index, column) in columns.iter().enumerate() {
+                    let text = if index == replaced {
+                        format!("({operand})")
+                    } else {
+                        (*column).to_string()
+                    };
+                    sql = sql.replacen('?', &text, 1);
+                }
+                nested.push(sql);
+            }
+        }
+    }
+    nested
+}
+
+/// Compares each expression with its unparsed form on every row of `t`, and
+/// returns the number of expressions the engine itself refuses.
+async fn assert_unparsed_expressions_agree(
+    ctx: &SessionContext,
+    expressions: &[String],
+) -> Result<usize> {
+    let mut failures = vec![];
+    let mut refused = 0;
+    for expression in expressions {
+        let query = format!("SELECT id FROM t WHERE {expression}");
+        let Ok(expected) = csv_rows(ctx, &query).await else {
+            refused += 1;
+            continue;
+        };
+        for pretty in [false, true] {
+            let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+            let unparsed = Unparser::default()
+                .with_pretty(pretty)
+                .plan_to_sql(&plan)?
+                .to_string();
+            match csv_rows(ctx, &unparsed).await {
+                Ok(actual) if actual == expected => {}
+                actual => failures.push(format!("{query}\n  {unparsed}\n  {actual:?}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} differ:\n{}",
+        failures.len(),
+        expressions.len(),
+        failures[..failures.len().min(20)].join("\n")
+    );
+    Ok(refused)
+}
+
+/// Each boolean operator as each operand of each other one, over all
+/// combinations of true, false and NULL.
+#[tokio::test]
+async fn unparsed_boolean_operators_keep_their_grouping() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql(
+        "CREATE TABLE t AS
+         SELECT row_number() OVER (ORDER BY x.v, y.v, z.v) AS id, x.v AS a, y.v AS b, z.v AS c
+         FROM (VALUES (true), (false), (NULL)) x(v)
+         CROSS JOIN (VALUES (true), (false), (NULL)) y(v)
+         CROSS JOIN (VALUES (true), (false), (NULL)) z(v)",
+    )
+    .await?
+    .collect()
+    .await?;
+    let operators = [
+        "NOT ?",
+        "? AND ?",
+        "? OR ?",
+        "? = ?",
+        "? <> ?",
+        "? < ?",
+        "? >= ?",
+        "? IS NULL",
+        "? IS NOT NULL",
+        "? IS TRUE",
+        "? IS NOT FALSE",
+        "? IS UNKNOWN",
+        "? IS DISTINCT FROM ?",
+        "? IS NOT DISTINCT FROM ?",
+        "? BETWEEN ? AND ?",
+        "? NOT BETWEEN ? AND ?",
+        "? IN (?, ?)",
+        "? NOT IN (?, ?)",
+        "? IN (SELECT true)",
+        "? NOT IN (SELECT true)",
+        "? = ANY (SELECT true)",
+        "? < ALL (SELECT true)",
+        "CASE ? WHEN ? THEN true ELSE ? END",
+        "CAST(? AS VARCHAR) LIKE 't%'",
+        "EXISTS (SELECT 1 WHERE false)",
+        "NOT EXISTS (SELECT 1)",
+        "NOT EXISTS (SELECT 1 WHERE false)",
+    ];
+    let columns = ["a", "b", "c"];
+    let single: Vec<_> = operators
+        .iter()
+        .map(|operator| {
+            columns
+                .iter()
+                .fold((*operator).to_string(), |sql, c| sql.replacen('?', c, 1))
+        })
+        .collect();
+    let pairs = nest_each_operand(&operators, &single);
+    assert_eq!(pairs.len(), 1134);
+    // The engine has no plan for `(a IN (SELECT true)) IN (SELECT true)`, nor with
+    // either one negated.
+    assert_eq!(assert_unparsed_expressions_agree(&ctx, &pairs).await?, 4);
+
+    let duckdb = DuckDBDialect::new();
+    for (expression, plain, pretty) in [
+        (
+            "(NOT a) = (b < c)",
+            r#"((NOT ("t"."a")) = ("t"."b" < "t"."c"))"#,
+            r#"(NOT ("t"."a")) = ("t"."b" < "t"."c")"#,
+        ),
+        // DuckDB reads `NOT EXISTS (..) < a` as `NOT (EXISTS (..) < a)`.
+        (
+            "(NOT EXISTS (SELECT 1)) < a",
+            r#"((NOT EXISTS (SELECT 1)) < "t"."a")"#,
+            r#"(NOT EXISTS (SELECT 1)) < "t"."a""#,
+        ),
+        (
+            "((NOT a) BETWEEN b AND c) IN (b)",
+            r#"((NOT ("t"."a")) BETWEEN "t"."b" AND "t"."c") IN ("t"."b")"#,
+            r#"((NOT ("t"."a")) BETWEEN "t"."b" AND "t"."c") IN ("t"."b")"#,
+        ),
+    ] {
+        for (is_pretty, expected) in [(false, plain), (true, pretty)] {
+            let query = format!("SELECT id FROM t WHERE {expression}");
+            let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+            let unparsed = Unparser::new(&duckdb)
+                .with_pretty(is_pretty)
+                .plan_to_sql(&plan)?;
+            assert_eq!(
+                unparsed.to_string(),
+                format!(r#"SELECT "t"."id" FROM "t" WHERE {expected}"#)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A join key can be a predicate, which becomes an operand of the join's `=`.
+#[tokio::test]
+async fn unparsed_join_keys_keep_their_grouping() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id INT, a BOOLEAN, b BOOLEAN) AS VALUES (1, true, false), (2, false, false), (3, NULL, true)")
+        .await?
+        .collect()
+        .await?;
+    for (condition, expected) in [
+        ("(NOT l.a) = r.b", vec!["1,1", "1,2", "2,3"]),
+        ("l.b = (r.a = r.b)", vec!["1,1", "2,1", "3,2"]),
+        (
+            "(l.a IS NULL) = (r.a IS NULL)",
+            vec!["1,1", "1,2", "2,1", "2,2", "3,3"],
+        ),
+    ] {
+        let query = format!(
+            "SELECT l.id, r.id AS rid FROM t l JOIN t r ON {condition} ORDER BY 1, 2"
+        );
+        let join = format!("SELECT l.id, r.id AS rid FROM t l JOIN t r ON {condition}");
+        assert_eq!(csv_rows(&ctx, &query).await?, expected, "{condition}");
+        for pretty in [false, true] {
+            let plan = ctx.sql(&join).await?.into_optimized_plan()?;
+            let unparsed = Unparser::default().with_pretty(pretty).plan_to_sql(&plan)?;
+            let rows =
+                csv_rows(&ctx, &format!("SELECT * FROM ({unparsed}) j ORDER BY 1, 2"))
+                    .await?;
+            assert_eq!(rows, expected, "{unparsed}");
+        }
+    }
+    Ok(())
+}
+
+/// Each arithmetic, bitwise and concatenation operator as each operand of each
+/// other one.
+#[tokio::test]
+async fn unparsed_arithmetic_operators_keep_their_grouping() -> Result<()> {
+    let operators = [
+        "? + ?", "? - ?", "? * ?", "? / ?", "? % ?", "? & ?", "? | ?", "-?",
+    ];
+    let single: Vec<_> = operators
+        .iter()
+        .map(|operator| operator.replacen('?', "b", 1).replacen('?', "c", 1))
+        .collect();
+    let operands = nest_each_operand(&operators, &single);
+    assert_eq!(operands.len(), 120);
+    for values in ["(1, 7, 2, 3)", "(1, -9, 5, 4)"] {
+        let ctx = SessionContext::new();
+        ctx.sql(&format!(
+            "CREATE TABLE t (id INT, a BIGINT, b BIGINT, c BIGINT) AS VALUES {values}"
+        ))
+        .await?
+        .collect()
+        .await?;
+        let mut comparisons = vec![];
+        for operand in &operands {
+            // A divisor can be zero.
+            if let Ok(rows) = csv_rows(&ctx, &format!("SELECT {operand} FROM t")).await {
+                comparisons.push(format!("({operand}) = ({})", rows[0]));
+            }
+        }
+        assert!(comparisons.len() >= 118, "{}", comparisons.len());
+        assert_eq!(
+            assert_unparsed_expressions_agree(&ctx, &comparisons).await?,
+            0
+        );
+    }
+    Ok(())
+}
+
 /// The optimizer plans a `NOT IN` over nullable values as a null-aware join.
 /// Its unparsed SQL must keep the NULL rules or be refused. The expected rows
 /// come from SQLite.
