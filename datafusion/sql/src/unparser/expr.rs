@@ -4515,7 +4515,7 @@ mod tests {
                 &default,
                 binary_op(col("a"), Operator::StringConcat, col("b") + col("c")),
                 "(a || (b + c))",
-                "a || (b + c)",
+                "(a || (b + c))",
             ),
             // DuckDB reads `a -> b = c` as `a -> (b = c)`.
             (
@@ -4529,6 +4529,32 @@ mod tests {
                 binary_op(col("a") + col("b"), Operator::IntegerDivide, lit(2)),
                 r#"(("a" + "b") // 2)"#,
                 r#"("a" + "b") // 2"#,
+            ),
+            // DuckDB reads `a OR b -> c` as `(a OR b) -> c`.
+            (
+                &duckdb,
+                col("a").or(binary_op(col("b"), Operator::Arrow, col("c"))),
+                r#"("a" OR ("b" -> "c"))"#,
+                r#""a" OR ("b" -> "c")"#,
+            ),
+            (
+                &duckdb,
+                binary_op(col("b"), Operator::LongArrow, col("c")).and(col("a")),
+                r#"(("b" ->> "c") AND "a")"#,
+                r#"("b" ->> "c") AND "a""#,
+            ),
+            // Three-valued AND and OR are associative, arithmetic is not.
+            (
+                &default,
+                col("a").and(col("b").and(col("c"))),
+                "(a AND (b AND c))",
+                "a AND b AND c",
+            ),
+            (
+                &default,
+                (col("a") + (col("b") + col("c"))) * (col("d") * col("e")),
+                "((a + (b + c)) * (d * e))",
+                "(a + (b + c)) * (d * e)",
             ),
             (
                 &mysql,

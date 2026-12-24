@@ -7,18 +7,24 @@
 //! An operand goes without them only when it binds tighter than the operator
 //! next to it on every engine. The same rule adds parentheses when an expression
 //! is built and keeps them when pretty output removes the redundant ones.
+//!
+//! Removing parentheses never makes an engine evaluate operands in another
+//! grouping, with one exception: a chain of `AND`, or one of `OR`. Those are
+//! associative over true, false and NULL. Arithmetic is not: `a + (b + c)` and
+//! `a + b + c` differ for floating-point values, and in where they overflow.
 
 use sqlparser::ast::{self, BinaryOperator, UnaryOperator};
 
 /// How tightly an expression binds, loosest first.
 ///
-/// `Predicate` holds everything between `NOT` and arithmetic, because engines
-/// order those operators differently: `||` binds tighter than `*` on SQLite, and
-/// `->` looser than `=` on DuckDB. Nothing in it is taken to bind tighter than,
-/// or to chain with, anything else in it.
+/// `Predicate` holds the comparisons and the predicates. Engines order those
+/// differently, so none of them is taken to bind tighter than, or to chain with,
+/// another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Binding {
-    /// Not known here, so it always takes parentheses.
+    /// An expression not known here, or an operator that engines place differently:
+    /// `||` binds tighter than `*` on SQLite, and `->` looser than `AND` on DuckDB.
+    /// It always takes parentheses.
     Unknown,
     Or,
     And,
@@ -104,7 +110,14 @@ impl Binding {
             | BinaryOperator::Modulo
             | BinaryOperator::DuckIntegerDivide
             | BinaryOperator::MyIntegerDivide => Self::Multiplicative,
-            _ => Self::Predicate,
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::Spaceship => Self::Predicate,
+            _ => Self::Unknown,
         }
     }
 
@@ -186,24 +199,9 @@ pub(super) fn is_redundant_nesting(
     right_op: &BinaryOperator,
 ) -> bool {
     let binding = Binding::of(expr);
-    let inner_op = match expr {
-        ast::Expr::BinaryOp { op, .. } => Some(op),
-        _ => None,
-    };
-
-    let after_left = binding >= Binding::required_beside(left_op)
-        || inner_op == Some(left_op) && is_associative(left_op);
-    // Arithmetic groups to the left, so `(a - b) - c` is `a - b - c`.
-    let before_right = binding >= Binding::required_beside(right_op)
-        || inner_op == Some(right_op) && is_associative(right_op)
-        || binding == Binding::of_operator(right_op)
-            && matches!(binding, Binding::Additive | Binding::Multiplicative);
-    after_left && before_right
-}
-
-fn is_associative(op: &BinaryOperator) -> bool {
-    matches!(
-        op,
-        BinaryOperator::Plus | BinaryOperator::Multiply | BinaryOperator::StringConcat
-    )
+    // `(a - b) - c` is how every engine reads `a - b - c`.
+    let groups_to_the_left = binding == Binding::of_operator(right_op)
+        && matches!(binding, Binding::Additive | Binding::Multiplicative);
+    binding >= Binding::required_beside(left_op)
+        && (binding >= Binding::required_beside(right_op) || groups_to_the_left)
 }

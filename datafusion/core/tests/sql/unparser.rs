@@ -1407,22 +1407,27 @@ fn nest_each_operand(operators: &[&str], operands: &[String]) -> Vec<String> {
     nested
 }
 
-/// Compares each expression with its unparsed form on every row of `t`, and
-/// returns the number of expressions the engine itself refuses.
-async fn assert_unparsed_expressions_agree(
+/// Compares each query with its unparsed form. The queries that fail must be the
+/// ones in `refused`, each with an error that has `reason` in it.
+async fn assert_unparsed_queries_agree(
     ctx: &SessionContext,
-    expressions: &[String],
-) -> Result<usize> {
+    queries: &[String],
+    refused: &[&str],
+    reason: &str,
+) -> Result<()> {
     let mut failures = vec![];
-    let mut refused = 0;
-    for expression in expressions {
-        let query = format!("SELECT id FROM t WHERE {expression}");
-        let Ok(expected) = csv_rows(ctx, &query).await else {
-            refused += 1;
-            continue;
+    let mut failed = vec![];
+    for query in queries {
+        let expected = match csv_rows(ctx, query).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                assert!(error.to_string().contains(reason), "{query}: {error}");
+                failed.push(query.as_str());
+                continue;
+            }
         };
         for pretty in [false, true] {
-            let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+            let plan = ctx.sql(query).await?.into_unoptimized_plan();
             let unparsed = Unparser::default()
                 .with_pretty(pretty)
                 .plan_to_sql(&plan)?
@@ -1437,10 +1442,11 @@ async fn assert_unparsed_expressions_agree(
         failures.is_empty(),
         "{} of {} differ:\n{}",
         failures.len(),
-        expressions.len(),
+        queries.len(),
         failures[..failures.len().min(20)].join("\n")
     );
-    Ok(refused)
+    assert_eq!(failed, refused);
+    Ok(())
 }
 
 /// Each boolean operator as each operand of each other one, over all
@@ -1498,9 +1504,22 @@ async fn unparsed_boolean_operators_keep_their_grouping() -> Result<()> {
         .collect();
     let pairs = nest_each_operand(&operators, &single);
     assert_eq!(pairs.len(), 1134);
-    // The engine has no plan for `(a IN (SELECT true)) IN (SELECT true)`, nor with
-    // either one negated.
-    assert_eq!(assert_unparsed_expressions_agree(&ctx, &pairs).await?, 4);
+    let queries: Vec<_> = pairs
+        .iter()
+        .map(|expression| format!("SELECT id FROM t WHERE {expression}"))
+        .collect();
+    assert_unparsed_queries_agree(
+        &ctx,
+        &queries,
+        &[
+            "SELECT id FROM t WHERE (a IN (SELECT true)) IN (SELECT true)",
+            "SELECT id FROM t WHERE (a NOT IN (SELECT true)) IN (SELECT true)",
+            "SELECT id FROM t WHERE (a IN (SELECT true)) NOT IN (SELECT true)",
+            "SELECT id FROM t WHERE (a NOT IN (SELECT true)) NOT IN (SELECT true)",
+        ],
+        "Physical plan does not support logical expression InSubquery",
+    )
+    .await?;
 
     let duckdb = DuckDBDialect::new();
     for (expression, plain, pretty) in [
@@ -1569,39 +1588,68 @@ async fn unparsed_join_keys_keep_their_grouping() -> Result<()> {
     Ok(())
 }
 
-/// Each arithmetic, bitwise and concatenation operator as each operand of each
-/// other one.
+/// Each arithmetic and bitwise operator as each operand of each other one. The
+/// floating-point rows cancel or overflow in one grouping and not in the other.
 #[tokio::test]
 async fn unparsed_arithmetic_operators_keep_their_grouping() -> Result<()> {
-    let operators = [
+    let integer = [
         "? + ?", "? - ?", "? * ?", "? / ?", "? % ?", "? & ?", "? | ?", "-?",
     ];
-    let single: Vec<_> = operators
-        .iter()
-        .map(|operator| operator.replacen('?', "b", 1).replacen('?', "c", 1))
-        .collect();
-    let operands = nest_each_operand(&operators, &single);
-    assert_eq!(operands.len(), 120);
-    for values in ["(1, 7, 2, 3)", "(1, -9, 5, 4)"] {
+    let float = ["? + ?", "? - ?", "? * ?", "? / ?", "-?"];
+    for (data_type, values, operators, pairs, refused) in [
+        // `b / c` is 0 here.
+        (
+            "BIGINT",
+            "(7, 2, 3)",
+            &integer[..],
+            120,
+            &[
+                "SELECT a / (b / c) AS r FROM t",
+                "SELECT a % (b / c) AS r FROM t",
+            ][..],
+        ),
+        ("BIGINT", "(-9, 5, 4)", &integer[..], 120, &[]),
+        ("DOUBLE", "(1e16, -1e16, 1e0)", &float[..], 45, &[]),
+        ("DOUBLE", "(1e200, 1e200, 1e-200)", &float[..], 45, &[]),
+    ] {
         let ctx = SessionContext::new();
         ctx.sql(&format!(
-            "CREATE TABLE t (id INT, a BIGINT, b BIGINT, c BIGINT) AS VALUES {values}"
+            "CREATE TABLE t (a {data_type}, b {data_type}, c {data_type}) AS VALUES {values}"
         ))
         .await?
         .collect()
         .await?;
-        let mut comparisons = vec![];
-        for operand in &operands {
-            // A divisor can be zero.
-            if let Ok(rows) = csv_rows(&ctx, &format!("SELECT {operand} FROM t")).await {
-                comparisons.push(format!("({operand}) = ({})", rows[0]));
-            }
-        }
-        assert!(comparisons.len() >= 118, "{}", comparisons.len());
-        assert_eq!(
-            assert_unparsed_expressions_agree(&ctx, &comparisons).await?,
-            0
-        );
+        let single: Vec<_> = operators
+            .iter()
+            .map(|operator| operator.replacen('?', "b", 1).replacen('?', "c", 1))
+            .collect();
+        let operands = nest_each_operand(operators, &single);
+        assert_eq!(operands.len(), pairs);
+        let queries: Vec<_> = operands
+            .iter()
+            .map(|operand| format!("SELECT {operand} AS r FROM t"))
+            .collect();
+        assert_unparsed_queries_agree(&ctx, &queries, refused, "Divide by zero").await?;
+    }
+    Ok(())
+}
+
+/// Regrouped floating-point arithmetic selects other rows. The expected rows
+/// come from DuckDB.
+#[tokio::test]
+async fn unparsed_filters_do_not_regroup_floating_point_arithmetic() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql(
+        "CREATE TABLE t (id INT, a DOUBLE, b DOUBLE, c DOUBLE) AS
+         VALUES (1, 1e16, -1e16, 1e0), (2, 1e200, 1e200, 1e-200)",
+    )
+    .await?
+    .collect()
+    .await?;
+    for (filter, expected) in [("a + (b + c) = 0", "1"), ("a * (b * c) = a", "2")] {
+        let query = format!("SELECT id FROM t WHERE {filter}");
+        assert_eq!(csv_rows(&ctx, &query).await?, [expected]);
+        assert_unparsed_queries_agree(&ctx, &[query], &[], "none").await?;
     }
     Ok(())
 }
