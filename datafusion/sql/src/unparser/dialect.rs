@@ -20,7 +20,10 @@ use super::{
 use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, TimeUnit};
 use chrono::DateTime;
-use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
+use datafusion_common::tree_node::TreeNode;
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, internal_err, not_impl_err,
+};
 use datafusion_expr::utils::is_volatile_over;
 use datafusion_expr::{Expr, Operator, SortExpr, lit, when};
 use datafusion_functions_nested::{
@@ -450,17 +453,39 @@ pub trait Dialect: Send + Sync {
         None
     }
 
-    /// Whether this function returns a NULL array, and NULL elements, for the same arguments
-    /// as it does here. `ANY` and `ALL` over an array are not written for a query that has
-    /// a function for which this is false.
+    /// Whether this function of an array, or that returns one, has the same result in the
+    /// engine: the same elements in the same order, with their NULLs, and NULL for the same
+    /// arguments. `x = ANY (array)` is refused when its array is made with another function.
     ///
-    /// The default has the functions that differ in DuckDB, so a dialect that wraps
-    /// another one and does not forward this method refuses more, not less.
-    fn array_function_has_same_nulls(&self, func_name: &str) -> bool {
-        !matches!(
-            func_name,
-            "array_concat" | "array_distinct" | "array_intersect" | "array_resize"
-        )
+    /// The default has the functions that are the same in DuckDB, so a dialect that wraps
+    /// another one and does not forward this method can refuse more. Add a function only
+    /// after a comparison of its results, with NULL and empty arrays, NULL elements, and
+    /// arguments out of range.
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        let is_literal =
+            |i| matches!(args.get(i), Some(Expr::Literal(v, _)) if !v.is_null());
+        match func_name {
+            "make_array" | "array_append" | "array_prepend" | "array_reverse"
+            | "array_pop_front" | "array_pop_back" | "array_element" | "array_length"
+            | "array_has" | "array_has_any" | "array_has_all" | "range"
+            | "generate_series" | "map" | "map_keys" | "map_values" | "map_extract"
+            | "named_struct" | "get_field" | "coalesce" | "nullif" | "array_agg"
+            | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => true,
+            "array_position" => args.len() == 2,
+            // A negative stride starts at another element.
+            "array_slice" => {
+                args.len() == 3
+                    || matches!(args, [_, _, _, Expr::Literal(ScalarValue::Int64(Some(1..)), _)])
+            }
+            // NULL for a NULL size here, and empty there.
+            "array_resize" => is_literal(1),
+            // NULL here, and empty there, when all arrays are NULL.
+            "array_concat" => args.iter().enumerate().any(|(i, arg)| {
+                is_literal(i)
+                    || matches!(arg, Expr::ScalarFunction(f) if f.func.name() == "make_array")
+            }),
+            _ => false,
+        }
     }
 
     /// Allows the dialect to override scalar function unparsing if the dialect has specific rules.
@@ -848,7 +873,7 @@ impl Dialect for DefaultDialect {
         if needs_quote { Some('"') } else { None }
     }
 
-    fn array_function_has_same_nulls(&self, _func_name: &str) -> bool {
+    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
         true
     }
 }
@@ -896,6 +921,16 @@ impl Dialect for PostgreSqlDialect {
         DistinctFromStyle::FullText
     }
 
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        match func_name {
+            "make_array" | "array_append" | "array_prepend" | "array_has"
+            | "string_to_array" | "cardinality" | "coalesce" | "nullif" | "array_agg"
+            | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => true,
+            "array_position" => args.len() == 2,
+            _ => false,
+        }
+    }
+
     fn scalar_function_to_sql_overrides(
         &self,
         unparser: &Unparser,
@@ -929,15 +964,17 @@ impl PostgreSqlDialect {
             return internal_err!("array_has expected 2 arguments, got {}", args.len());
         };
 
-        let positions = function_call(
-            "array_positions",
-            [
-                unparser.expr_to_sql_with_nesting(haystack)?,
-                unparser.expr_to_sql_with_nesting(needle)?,
-            ],
-        );
+        let positions = || {
+            Ok::<_, DataFusionError>(function_call(
+                "array_positions",
+                [
+                    unparser.expr_to_sql_with_nesting(haystack)?,
+                    unparser.expr_to_sql_with_nesting(needle)?,
+                ],
+            ))
+        };
         let found = ast::Expr::BinaryOp {
-            left: Box::new(function_call("cardinality", [positions])),
+            left: Box::new(function_call("cardinality", [positions()?])),
             op: BinaryOperator::Gt,
             right: Box::new(ast::Expr::value(ast::Value::Number("0".to_string(), false))),
         };
@@ -949,12 +986,22 @@ impl PostgreSqlDialect {
                 "array_has with a volatile element in PostgreSQL, which would read the element twice"
             );
         }
+        let mut condition = unparser.expr_to_sql(&needle.clone().is_not_null())?;
+        if needle.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))? {
+            // PostgreSQL takes the type of a parameter from its first use, and `IS NOT NULL`
+            // gives it none.
+            condition = ast::Expr::BinaryOp {
+                left: Box::new(ast::Expr::IsNotNull(Box::new(positions()?))),
+                op: BinaryOperator::And,
+                right: Box::new(condition),
+            };
+        }
         Ok(Some(ast::Expr::Case {
             case_token: AttachedToken::empty(),
             end_token: AttachedToken::empty(),
             operand: None,
             conditions: vec![ast::CaseWhen {
-                condition: unparser.expr_to_sql(&needle.clone().is_not_null())?,
+                condition,
                 result: found,
             }],
             else_result: None,

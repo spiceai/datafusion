@@ -4,6 +4,7 @@
 
 //! [`Unparser`] for converting `Expr` to SQL text
 
+mod array_origin;
 pub mod ast;
 mod expr;
 mod plan;

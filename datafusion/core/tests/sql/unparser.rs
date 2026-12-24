@@ -1411,7 +1411,7 @@ fn nest_each_operand(operators: &[&str], operands: &[String]) -> Vec<String> {
 }
 
 /// `= ANY` over an array that can hold a NULL.
-const EQ_ANY_QUERIES: [&str; 24] = [
+const EQ_ANY_QUERIES: [&str; 28] = [
     "SELECT x = ANY(ARRAY[x, NULL]) AS r FROM t",
     "SELECT y = ANY(ARRAY[x, NULL]) AS r FROM t",
     "SELECT id AS r FROM t WHERE NOT (y = ANY(ARRAY[x, 2]))",
@@ -1432,6 +1432,10 @@ const EQ_ANY_QUERIES: [&str; 24] = [
     "SELECT count(*) FILTER (WHERE NOT (3 = ANY(a))) AS r, max(1 = ANY(a)) AS s FROM t",
     "SELECT id, (NULL::BIGINT = ANY(a)) AS r FROM t",
     "SELECT -0.0 = ANY(ARRAY[x * 0.0, NULL]) AS r FROM t",
+    "SELECT id, 3 <> ALL(a) AS r, x <> ALL(ARRAY[y, 2]) AS s FROM t",
+    "SELECT id AS r FROM t WHERE x <> ALL(a)",
+    "SELECT ARRAY[id] <> ALL(ARRAY[ARRAY[x], CASE WHEN id < 3 THEN ARRAY[y] END]) AS r FROM t",
+    "SELECT id, 3 = ANY(array_append(a, x)) AS r, 3 <> ALL(array_prepend(y, a)) AS s FROM t",
     // DuckDB has no subquery in the condition of these joins, and plans `= ANY` as one.
     "SELECT l.id AS l, r.id AS r FROM t l LEFT JOIN t r ON l.x = ANY(r.a)",
     "SELECT l.id AS l, r.id AS r FROM t l FULL JOIN t r ON l.id = r.id AND l.x = ANY(r.a)",
@@ -1558,9 +1562,12 @@ async fn eq_any_with_a_null_runs_in_duckdb() -> Result<()> {
     let dialect = DuckDBDialect::new();
     for (query, unparsed, rows) in unparse_eq_any(&ctx, &dialect).await? {
         let rows: Vec<_> = rows.iter().map(|row| row.replace('"', "")).collect();
-        // DuckDB has false for the NULL array in `a`, and PostgreSQL has NULL. It refuses
+        // DuckDB has false for `= ANY` over the NULL array in `a`, and PostgreSQL has NULL. It refuses
         // `= ANY` in the joins.
-        if !["ANY(a)", " JOIN "].iter().any(|text| query.contains(text)) {
+        if !["ANY(a)", "ALL(a)", " JOIN "]
+            .iter()
+            .any(|text| query.contains(text))
+        {
             assert_eq!(rows, duckdb(query), "{query}");
         }
         for sql in unparsed {
@@ -1570,13 +1577,13 @@ async fn eq_any_with_a_null_runs_in_duckdb() -> Result<()> {
     Ok(())
 }
 
-/// These functions drop a NULL element or a NULL array in DuckDB. The array of a comparison
-/// can be a column that another node of the plan computes, as in the query with two of them
-/// after common subexpressions are extracted.
+/// A function can return an array with other NULLs, or in another order, in DuckDB. `= ANY`
+/// and `<> ALL` over it are refused, wherever the plan makes the array, also when the
+/// optimizer moves the function to another node or simplifies the comparison.
 #[tokio::test]
-async fn any_over_an_array_with_other_nulls_in_duckdb_is_refused() -> Result<()> {
+async fn any_over_an_array_that_duckdb_makes_differently_is_refused() -> Result<()> {
     let ctx = SessionContext::new();
-    ctx.sql("CREATE TABLE t (id BIGINT, a BIGINT[]) AS VALUES (1, [1, NULL])")
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, a BIGINT[], w VARCHAR) AS VALUES (1, 1, [1, NULL], 'ab')")
         .await?
         .collect()
         .await?;
@@ -1584,18 +1591,49 @@ async fn any_over_an_array_with_other_nulls_in_duckdb_is_refused() -> Result<()>
         "SELECT id FROM t WHERE NOT (3 = ANY(array_intersect(a, [2, NULL])))",
         "SELECT id FROM t WHERE NOT (3 = ANY(array_append(array_distinct(a), 4)))",
         "SELECT 3 = ANY(array_distinct(a)) AS r, 4 = ANY(array_distinct(a)) AS s FROM t",
-        "SELECT 3 = ANY(d) AS r FROM (SELECT array_distinct(a) AS d FROM t LIMIT 1) s",
         "SELECT 3 = ANY(a || a) AS r FROM t",
-        "SELECT 3 = ANY(array_resize(a, id)) AS r FROM t",
-        "SELECT 3 > ALL(array_distinct(a)) AS r FROM t",
+        "SELECT 3 = ANY(array_resize(a, x)) AS r FROM t",
         "SELECT 3 <> ALL(array_distinct(a)) AS r FROM t",
+        "SELECT 1 = ANY(array_pop_back(array_sort(a))) AS r FROM t",
+        "SELECT 2 = ANY(array_slice(a, 1, 0, -1)) AS r FROM t",
+        "SELECT '' = ANY(string_to_array(w, ',')) AS r FROM t",
+        "SELECT 'ab' = ANY(string_to_array(w, NULL)) AS r FROM t",
+        "SELECT 1 = ANY(flatten([a])) AS r FROM t",
+        "SELECT 1 = ANY(greatest(a, [x])) AS r FROM t",
+        // The comparison would be `2 = ..` after it is simplified.
+        "SELECT 2 = ANY([coalesce(array_length(array_distinct(a))::BIGINT, 1)]) AS r FROM t",
+        "SELECT [1] = ANY([coalesce(array_distinct(a), [1])]) AS r FROM t",
+        "SELECT 2 = ANY([coalesce((SELECT max(array_length(array_distinct(a)))::BIGINT FROM t), 1)]) AS r FROM t",
+        // Another node of the plan makes the array.
+        "SELECT 3 = ANY(d) AS r FROM (SELECT array_distinct(a) AS d FROM t LIMIT 1) s",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT a AS d FROM t UNION ALL SELECT array_distinct(a) FROM t) s",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT x, min(array_distinct(a)) AS d FROM t GROUP BY x) s",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT lag(array_distinct(a)) OVER (ORDER BY id) AS d FROM t) s",
+        "SELECT t.x = ANY(d) AS r FROM t LEFT JOIN (SELECT id, array_distinct(a) AS d FROM t) s ON s.id = t.id",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT unnest([array_distinct(a)]) AS d FROM t) s",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT DISTINCT ON (id) array_distinct(a) AS d FROM t) s",
+        "SELECT 3 = ANY(coalesce((SELECT array_distinct(a) FROM t), [1])) AS r",
         "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE t.id = ANY(array_distinct(s.a)))",
+        "SELECT d FROM (SELECT id, array_distinct(a) AS d FROM t) s WHERE EXISTS (SELECT 1 FROM t WHERE t.x = ANY(s.d))",
     ];
     let written = [
         "SELECT array_distinct(a) AS r FROM t",
-        "SELECT array_position(array_distinct(a), 1) AS r FROM t",
+        // The comparison does not read the other array.
+        "SELECT array_position(a, NULL) AS p, array_length(array_distinct([id])) AS d FROM t",
+        "SELECT 3 = ANY(a) AS r, array_distinct(a) AS d FROM t",
+        "SELECT 3 = ANY(a) AS r FROM (SELECT a, array_distinct(a) AS d FROM t) s WHERE array_length(d) > 1",
+        "SELECT array_length(array_distinct(a))::BIGINT = ANY(a) AS r FROM t",
         "SELECT 3 = ANY(array_append(a, 4)) AS r FROM t",
+        "SELECT 3 = ANY(a || [x]) AS r FROM t",
+        "SELECT 3 = ANY(array_resize(a, 3)) AS r FROM t",
+        "SELECT 3 = ANY(array_pop_back(array_slice(a, 1, 2))) AS r FROM t",
+        "SELECT 3 = ANY(a[1:2]) AS r FROM t",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT array_agg(x) AS d FROM t) s",
+        "SELECT 3 = ANY([abs(x), id, NULL]) AS r FROM t",
+        "SELECT 3 = ANY(a[1:2]) AND 'AB' = ANY([upper(w), NULL]) AS r FROM t",
     ];
+    let duckdb = DuckDBDialect::new();
+    let unparser = Unparser::new(&duckdb);
     for (query, is_refused) in refused
         .map(|q| (q, true))
         .into_iter()
@@ -1603,16 +1641,25 @@ async fn any_over_an_array_with_other_nulls_in_duckdb_is_refused() -> Result<()>
     {
         let plan = ctx.sql(query).await?.into_unoptimized_plan();
         for plan in [ctx.state().optimize(&plan)?, plan] {
-            Unparser::default().plan_to_sql(&plan)?;
-            let sql = Unparser::new(&DuckDBDialect::new()).plan_to_sql(&plan);
-            let error = sql.err().map(|e| e.strip_backtrace());
+            let error = unparser
+                .plan_to_sql(&plan)
+                .err()
+                .map(|e| e.strip_backtrace());
             assert_eq!(
-                error
-                    .as_ref()
-                    .is_some_and(|e| e.contains("with other NULLs")),
+                error.as_ref().is_some_and(
+                    |e| e.contains("= ANY or <> ALL over an array that is made with")
+                ),
                 is_refused,
-                "{query}\n{error:?}"
+                "{query}\n{plan}\n{error:?}"
             );
+            assert!(is_refused || error.is_none(), "{query}\n{error:?}");
+        }
+        // An expression on its own finds the functions below it, also in a subquery.
+        if query.contains("(SELECT array_distinct") && query.contains("coalesce(") {
+            let plan = ctx.sql(query).await?.into_unoptimized_plan();
+            for expr in plan.expressions() {
+                unparser.expr_to_sql(&expr).expect_err(query);
+            }
         }
     }
     Ok(())
@@ -1639,6 +1686,24 @@ async fn array_has_in_postgres_is_not_any() -> Result<()> {
             assert_eq!(csv_rows(&ctx, &sql).await?, rows, "{query}\n{sql}");
         }
     }
+    Ok(())
+}
+
+/// `= ANY((SELECT ..))` compares with the rows of the subquery.
+#[tokio::test]
+async fn eq_any_over_the_array_of_a_subquery_is_refused_in_postgres() -> Result<()> {
+    let ctx = SessionContext::new();
+    let query = "SELECT 2 = ANY(coalesce((SELECT [1, NULL]), [2])) AS r";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let sql = Unparser::new(&PostgreSqlDialect {}).plan_to_sql(&plan);
+    let error = sql.expect_err("a subquery").strip_backtrace();
+    assert!(error.contains("array of a scalar subquery"), "{error}");
+    let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        csv_rows(&ctx, &sql).await?,
+        csv_rows(&ctx, query).await?,
+        "{sql}"
+    );
     Ok(())
 }
 

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::vec;
 
 use super::Unparser;
+use super::array_origin;
 use super::dialect::{DistinctFromStyle, FloatLiteralStyle, IntervalStyle};
 use super::precedence::{
     binary, is_redundant_nesting, negate, operand_of, postfix_operand, predicate_operand,
@@ -35,7 +36,6 @@ use arrow::datatypes::{
     FieldRef,
 };
 use arrow::util::display::array_value_to_string;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, Result, ScalarValue, TableReference, assert_eq_or_internal_err,
     assert_or_internal_err, internal_datafusion_err, internal_err, not_impl_err,
@@ -93,17 +93,6 @@ fn null_treatment_to_sql(null_treatment: NullTreatment) -> ast::NullTreatment {
     }
 }
 
-/// Whether `expr` is `array_eq_any`, or `array_position` that looks for a NULL. `ANY` and
-/// `ALL` over an array are planned with these, and depend on the NULLs of the array.
-pub(super) fn reads_null_elements(expr: &Expr) -> bool {
-    let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
-        return false;
-    };
-    func.name() == "array_eq_any"
-        || func.name() == "array_position"
-            && matches!(args.get(1), Some(Expr::Literal(value, _)) if value.is_null())
-}
-
 impl Unparser<'_> {
     pub fn expr_to_sql(&self, expr: &Expr) -> Result<ast::Expr> {
         // Unparsing recurses once per nesting level. The function-argument and
@@ -118,6 +107,7 @@ impl Unparser<'_> {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == 0
             {
+                array_origin::check_expr(self, expr)?;
                 return self.with_own_render_state().render_expr_to_sql(expr);
             }
             self.render_expr_to_sql(expr)
@@ -226,9 +216,6 @@ impl Unparser<'_> {
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
                 let func_name = func.name();
-                if reads_null_elements(expr) {
-                    self.refuse_array_functions_with_other_nulls(args)?;
-                }
 
                 if let Some(expr) = self
                     .dialect
@@ -238,12 +225,21 @@ impl Unparser<'_> {
                 }
 
                 match args.as_slice() {
-                    // `= ANY((SELECT ..))` compares with the rows and not with an array.
-                    [array, element]
-                        if func_name == "array_eq_any"
-                            && !matches!(array, Expr::ScalarSubquery(_)) =>
-                    {
-                        self.eq_any_to_sql(array, element)
+                    [array, element] if func_name == "array_eq_any" => {
+                        // `= ANY((SELECT ..))` compares with the rows and not with an
+                        // array, and only DataFusion has a function for it.
+                        if !matches!(array, Expr::ScalarSubquery(_)) {
+                            self.eq_any_to_sql(array, element)
+                        } else if self
+                            .dialect
+                            .array_function_is_equivalent(func_name, args)
+                        {
+                            self.scalar_function_to_sql(func_name, args)
+                        } else {
+                            not_impl_err!(
+                                "= ANY or <> ALL over the array of a scalar subquery"
+                            )
+                        }
                     }
                     _ => self.scalar_function_to_sql(func_name, args),
                 }
@@ -874,28 +870,6 @@ impl Unparser<'_> {
             elem: args,
             named: self.dialect.use_array_keyword_for_array_literals(),
         }))
-    }
-
-    /// Refuses an array function in `exprs` that the engine evaluates to an array with
-    /// other NULLs than here.
-    pub(super) fn refuse_array_functions_with_other_nulls<'e>(
-        &self,
-        exprs: impl IntoIterator<Item = &'e Expr>,
-    ) -> Result<()> {
-        for expr in exprs {
-            expr.apply(|e| match e {
-                Expr::ScalarFunction(f)
-                    if !self.dialect.array_function_has_same_nulls(f.func.name()) =>
-                {
-                    not_impl_err!(
-                        "ANY or ALL over an array in a query with {}, which can return an array with other NULLs in the engine that this SQL is for",
-                        f.func.name()
-                    )
-                }
-                _ => Ok(TreeNodeRecursion::Continue),
-            })?;
-        }
-        Ok(())
     }
 
     /// Writes `element = ANY(array)`.
@@ -4579,6 +4553,12 @@ mod tests {
                 &postgres_dialect,
                 array_has(col("items"), col("a")),
                 r#"CASE WHEN "a" IS NOT NULL THEN cardinality(array_positions("items", "a")) > 0 END"#,
+            ),
+            // The first use of a parameter gives it its type.
+            (
+                &postgres_dialect,
+                array_has(col("items"), placeholder("$1")),
+                r#"CASE WHEN array_positions("items", $1) IS NOT NULL AND $1 IS NOT NULL THEN cardinality(array_positions("items", $1)) > 0 END"#,
             ),
             (&default_dialect, any.clone(), r#"1 = ANY("items")"#),
             (&postgres_dialect, any, r#"1 = ANY("items")"#),
