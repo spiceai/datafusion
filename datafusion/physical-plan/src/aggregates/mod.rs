@@ -1022,7 +1022,13 @@ impl AggregateExec {
 
         // To keep the ordering optimization simple, grouping sets are not supported.
         // See [`OrderedPartialAggregateStream`] for more details about this optimization.
-        if group_by.has_grouping_set() {
+        // The exception is a single set over an unbounded input, which can only be
+        // emitted in order. It has every key, so it does not interleave its groups.
+        let is_single_unbounded_set = input.boundedness().is_unbounded()
+            && !group_by.expr.is_empty()
+            && group_by.groups == [vec![false; group_by.expr.len()]];
+        let ignore_input_order = group_by.has_grouping_set() && !is_single_unbounded_set;
+        if ignore_input_order {
             input_order_mode = InputOrderMode::Linear;
         }
 
@@ -1030,7 +1036,7 @@ impl AggregateExec {
         let group_expr_mapping =
             ProjectionMapping::try_new(group_by.expr.clone(), &input.schema())?;
 
-        let cache = if group_by.has_grouping_set() {
+        let cache = if ignore_input_order {
             Self::compute_grouping_set_properties(&input, Arc::clone(&schema))
         } else {
             Self::compute_properties(
