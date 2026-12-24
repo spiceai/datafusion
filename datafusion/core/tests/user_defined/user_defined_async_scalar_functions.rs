@@ -10,7 +10,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use async_trait::async_trait;
 use datafusion::prelude::*;
 use datafusion_common::test_util::format_batches;
-use datafusion_common::{Result, assert_batches_eq};
+use datafusion_common::{Result, ScalarValue, assert_batches_eq, plan_err};
 use datafusion_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -384,4 +384,94 @@ impl AsyncScalarUDFImpl for TestAsyncUDFImpl {
 #[expect(clippy::unused_async)]
 async fn call_external_service(arg1: ColumnarValue) -> Result<ColumnarValue> {
     Ok(arg1)
+}
+
+/// A user-defined signature may skip an optional parameter in a call with named
+/// arguments, so an async function has to coerce its own arguments too.
+#[tokio::test]
+async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Describe {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for Describe {
+        fn name(&self) -> &str {
+            "describe_call"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+            if arg_types.len() < 2 {
+                return plan_err!("describe_call: `labels` is required");
+            }
+            // The first argument is read as text, whatever its type is.
+            let mut types = arg_types.to_vec();
+            types[0] = DataType::Utf8;
+            Ok(types)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            panic!("Call invoke_async_with_args instead")
+        }
+    }
+
+    #[async_trait]
+    impl AsyncScalarUDFImpl for Describe {
+        async fn invoke_async_with_args(
+            &self,
+            args: ScalarFunctionArgs,
+        ) -> Result<ColumnarValue> {
+            let types = args.args.iter().map(ColumnarValue::data_type);
+            let text = format!("{:?}", types.collect::<Vec<_>>());
+            Ok(ColumnarValue::Scalar(ScalarValue::from(text)))
+        }
+    }
+
+    let ctx = register_table_and_udf()?;
+    let signature = Signature::user_defined(Volatility::Volatile).with_parameter_names(
+        ["input", "labels", "instructions", "model"]
+            .map(str::to_string)
+            .to_vec(),
+    )?;
+    ctx.register_udf(
+        AsyncScalarUDF::new(Arc::new(Describe { signature })).into_scalar_udf(),
+    );
+
+    let result = ctx
+        .sql(
+            "SELECT describe_call(id, 1, model => 'm') AS skipped, \
+             describe_call(id, 1, model => 'm', instructions => 'i') AS all_named \
+             FROM test_table LIMIT 1",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        &[
+            "+---------------------+---------------------------+",
+            "| skipped             | all_named                 |",
+            "+---------------------+---------------------------+",
+            "| [Utf8, Int64, Utf8] | [Utf8, Int64, Utf8, Utf8] |",
+            "+---------------------+---------------------------+",
+        ],
+        &result
+    );
+
+    let error = ctx
+        .sql("SELECT describe_call(id) FROM test_table")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("`labels` is required"),
+        "the function's own error is reported: {error}"
+    );
+    Ok(())
 }
