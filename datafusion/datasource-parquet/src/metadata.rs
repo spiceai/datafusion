@@ -28,7 +28,7 @@ use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
-    internal_datafusion_err,
+    exec_err, internal_datafusion_err,
 };
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
@@ -758,6 +758,11 @@ fn summarize_column_statistics(
     num_rows: usize,
 ) -> Result<()> {
     let parquet_index = stats_converter.parquet_column_index();
+    let arrow_field = logical_file_schema.field(logical_schema_index);
+    let file_type = stats_converter.arrow_field().data_type();
+    if cast_adds_utc_offset(file_type, arrow_field.data_type()) {
+        return exec_err!("bounds of {file_type} are not in the time zone of the table");
+    }
 
     if let Some(max_acc) = &mut accumulators.max_accs[logical_schema_index] {
         accumulators.is_max_value_exact[logical_schema_index] = summarize_bound(
@@ -787,7 +792,6 @@ fn summarize_column_statistics(
     accumulators.distinct_counts_array[logical_schema_index] =
         summarize_distinct_counts(parquet_index, row_groups_metadata);
 
-    let arrow_field = logical_file_schema.field(logical_schema_index);
     accumulators.column_byte_sizes[logical_schema_index] = compute_arrow_column_size(
         arrow_field.data_type(),
         row_groups_metadata,
@@ -796,6 +800,19 @@ fn summarize_column_statistics(
     );
 
     Ok(())
+}
+
+/// Whether a cast between the two types changes the stored value of a timestamp
+/// by the UTC offset of a time zone. The accumulators ignore time zones, so they
+/// would take the unchanged value.
+fn cast_adds_utc_offset(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(tz)))
+        | (DataType::Timestamp(_, Some(tz)), DataType::Timestamp(_, None)) => {
+            !matches!(tz.as_ref(), "UTC" | "+00:00")
+        }
+        _ => false,
+    }
 }
 
 /// Feed a column's per-row-group min or max `values` into `acc` and decide
