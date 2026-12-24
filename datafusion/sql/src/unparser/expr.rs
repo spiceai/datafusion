@@ -296,9 +296,8 @@ impl Unparser<'_> {
                     return Ok(concatenated);
                 }
 
-                if let Some(rewritten) = self.dialect.binary_operator_to_sql(&l, *op, &r)
-                {
-                    return Ok(rewritten);
+                if let Some(build) = self.dialect.binary_operator_to_sql(*op) {
+                    return Ok(build(l, r));
                 }
 
                 // A comparison whose two sides the dialect will not coerce itself
@@ -4642,6 +4641,29 @@ mod tests {
                     .expect(
                         "deeply nested binary expression should unparse in pretty mode",
                     );
+
+                // 4. An operator the dialect writes as a function: in a chain on
+                //    either side, and once over a chain it does not rewrite.
+                let duckdb = DuckDBDialect::new();
+                let binary = datafusion_expr::binary_expr;
+                for op in [Operator::BitwiseXor, Operator::RegexNotIMatch] {
+                    let mut on_the_left = col("c");
+                    let mut on_the_right = col("c");
+                    let mut below = col("c");
+                    for _ in 0..DEPTH {
+                        on_the_left = binary(on_the_left, op, lit(1));
+                        on_the_right = binary(lit(1), op, on_the_right);
+                        below = below + lit(1);
+                    }
+                    for expr in [on_the_left, on_the_right, binary(below, op, lit(1))] {
+                        for pretty in [false, true] {
+                            Unparser::new(&duckdb)
+                                .with_pretty(pretty)
+                                .expr_to_sql(&expr)
+                                .expect("deeply nested operator should unparse");
+                        }
+                    }
+                }
             })
             .unwrap();
 

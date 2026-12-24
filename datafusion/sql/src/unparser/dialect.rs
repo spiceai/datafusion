@@ -432,17 +432,15 @@ pub trait Dialect: Send + Sync {
     }
 
     /// How the dialect spells `lhs op rhs` when it does not have DataFusion's `op`, or
-    /// reads the symbol as another operation.
+    /// reads the symbol as another operation: a function that builds it from the
+    /// already-unparsed operands. Returning `None` (the default) keeps the operator.
     ///
-    /// `lhs` and `rhs` are the already-unparsed operands. They are borrowed because
-    /// this is called for every operator, and copying a deep operand at each level can
-    /// overflow the stack. Returning `None` (the default) keeps the operator.
+    /// The builder takes the operands by value so that a deep one is never copied, which
+    /// recurses without protection and can overflow the stack.
     fn binary_operator_to_sql(
         &self,
-        _lhs: &ast::Expr,
         _op: Operator,
-        _rhs: &ast::Expr,
-    ) -> Option<ast::Expr> {
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
         None
     }
 
@@ -1064,34 +1062,35 @@ impl Dialect for DuckDBDialect {
 
     /// DuckDB reads `^` as a power, and its `~` has to match the whole string. It has
     /// no `~*` or `!~*`.
+    ///
+    /// In a pattern, DuckDB's `\w`, `\d`, `\s` and `\b` know only ASCII and DataFusion's
+    /// know Unicode, so `'é' ~ '\w'` is false there with either spelling.
     fn binary_operator_to_sql(
         &self,
-        lhs: &ast::Expr,
         op: Operator,
-        rhs: &ast::Expr,
-    ) -> Option<ast::Expr> {
-        let matches = |options: Option<&str>| {
-            let options = options
-                .map(|o| ast::Expr::value(ast::Value::SingleQuotedString(o.to_string())));
-            function_call(
-                "regexp_matches",
-                [lhs.clone(), rhs.clone()].into_iter().chain(options),
-            )
-        };
-        let not = |expr| {
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        fn matches(lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
+            function_call("regexp_matches", [lhs, rhs])
+        }
+        fn matches_ignoring_case(lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
+            let options =
+                ast::Expr::value(ast::Value::SingleQuotedString("i".to_string()));
+            function_call("regexp_matches", [lhs, rhs, options])
+        }
+        fn not(expr: ast::Expr) -> ast::Expr {
             ast::Expr::Nested(Box::new(ast::Expr::UnaryOp {
                 op: ast::UnaryOperator::Not,
                 expr: Box::new(expr),
             }))
-        };
+        }
         match op {
-            Operator::BitwiseXor => {
-                Some(function_call("xor", [lhs.clone(), rhs.clone()]))
+            Operator::BitwiseXor => Some(|lhs, rhs| function_call("xor", [lhs, rhs])),
+            Operator::RegexMatch => Some(matches),
+            Operator::RegexIMatch => Some(matches_ignoring_case),
+            Operator::RegexNotMatch => Some(|lhs, rhs| not(matches(lhs, rhs))),
+            Operator::RegexNotIMatch => {
+                Some(|lhs, rhs| not(matches_ignoring_case(lhs, rhs)))
             }
-            Operator::RegexMatch => Some(matches(None)),
-            Operator::RegexIMatch => Some(matches(Some("i"))),
-            Operator::RegexNotMatch => Some(not(matches(None))),
-            Operator::RegexNotIMatch => Some(not(matches(Some("i")))),
             _ => None,
         }
     }
