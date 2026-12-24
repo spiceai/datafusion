@@ -1002,6 +1002,11 @@ impl PostgreSqlDialect {
         let [haystack, needle] = args else {
             return internal_err!("array_has expected 2 arguments, got {}", args.len());
         };
+        if is_volatile_over(needle, &[])? {
+            return Err(array_origin::array_refusal(
+                ", or array_has with a volatile element in PostgreSQL, which would read the element twice",
+            ));
+        }
 
         let positions = || {
             Ok::<_, DataFusionError>(function_call(
@@ -1019,11 +1024,6 @@ impl PostgreSqlDialect {
         };
         if matches!(needle, Expr::Literal(value, _) if !value.is_null()) {
             return Ok(Some(ast::Expr::Nested(Box::new(found))));
-        }
-        if is_volatile_over(needle, &[])? {
-            return Err(array_origin::array_refusal(
-                ", or array_has with a volatile element in PostgreSQL, which would read the element twice",
-            ));
         }
         let mut condition = unparser.expr_to_sql(&needle.clone().is_not_null())?;
         if needle.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))? {

@@ -33,7 +33,7 @@ use datafusion::datasource::empty::EmptyTable;
 use datafusion::optimizer::{
     OptimizerRule, single_distinct_to_groupby::SingleDistinctToGroupBy,
 };
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::prelude::{ParquetReadOptions, SessionContext, cast, col, make_array};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
@@ -2007,6 +2007,130 @@ async fn a_node_without_sql_beside_an_array_comparison_is_not_a_refusal() -> Res
             );
         }
     }
+    Ok(())
+}
+
+/// A plan with a refused part has the refusal as its error, also when another part, which has
+/// no SQL at all, is written first. Without the refusal the error stays that of the other part.
+#[tokio::test]
+async fn a_refusal_is_found_beside_a_part_without_sql() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, w VARCHAR, a BIGINT[]) AS VALUES (1, 1, 'b', [1, NULL])")
+        .await?
+        .collect()
+        .await?;
+    let (duckdb, postgres) = (DuckDBDialect::new(), PostgreSqlDialect {});
+    let volatile = "CASE WHEN random() < 0.5 THEN a END";
+    // For PostgreSQL, and for DuckDB.
+    let in_postgres = [
+        "[]".to_string(),
+        "[a, []]".to_string(),
+        "[[1], []]".to_string(),
+        "x = ANY(coalesce(a, []))".to_string(),
+        "generate_series(1, x)".to_string(),
+        format!("array_length({volatile})"),
+        "array_has(a, CAST(random() AS BIGINT))".to_string(),
+        "array_eq_any((SELECT a FROM t LIMIT 1), x)".to_string(),
+        "unnest(NULL::BIGINT[])".to_string(),
+        "(SELECT max(cardinality([a, []])) FROM t)".to_string(),
+    ];
+    let refused = in_postgres
+        .into_iter()
+        .map(|item| (item, true))
+        .chain([(format!("array_eq_any({volatile}, 1)"), false)]);
+    let binary = "CAST(w AS BINARY)";
+    for (item, is_postgres) in refused {
+        let queries = [
+            format!("SELECT id, x = ANY(a) AS hit, {binary} AS b, {item} AS e FROM t"),
+            format!("SELECT id, x = ANY(a) AS hit, {item} AS e, {binary} AS b FROM t"),
+            format!("SELECT {binary} AS b, e FROM (SELECT w, {item} AS e FROM t) s"),
+            format!(
+                "SELECT w, e FROM (SELECT w, {item} AS e FROM t WHERE {binary} IS NULL) s"
+            ),
+            format!(
+                "SELECT {binary} AS b FROM t WHERE EXISTS (SELECT {item} AS e FROM t s LIMIT 1)"
+            ),
+            format!(
+                "SELECT w FROM (SELECT {binary} AS w, 1 AS e FROM t UNION ALL SELECT NULL, 1 FROM (SELECT {item} AS e FROM t) s WHERE e IS NOT NULL) s"
+            ),
+        ];
+        for (i, query) in queries.iter().enumerate() {
+            let plan = ctx.sql(query).await?.into_unoptimized_plan();
+            // The optimizer makes the cast of a NULL a literal, and removes what is not read.
+            let is_null = item.starts_with("unnest");
+            let mut plans = if i < 3 {
+                vec![ctx.state().optimize(&plan)?]
+            } else if is_null {
+                continue;
+            } else {
+                vec![]
+            };
+            if !is_null {
+                plans.push(plan);
+            }
+            let dialects = [&duckdb as &dyn Dialect, &postgres];
+            for (dialect, plan) in dialects.into_iter().cartesian_product(&plans) {
+                if is_postgres != dialect.use_array_keyword_for_array_literals() {
+                    continue;
+                }
+                let error = Unparser::new(dialect).plan_to_sql(plan).expect_err(query);
+                let error = error.strip_backtrace();
+                assert!(
+                    error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON),
+                    "{query}\n{error}"
+                );
+            }
+        }
+    }
+    // The element is written before the array of the same call.
+    let query =
+        format!("SELECT array_has([{binary}], CAST(random() AS BINARY)) AS h FROM t");
+    let query = query.replace("random()", "CAST(random() AS VARCHAR)");
+    let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+    let error = Unparser::new(&postgres)
+        .plan_to_sql(&plan)
+        .expect_err(&query);
+    assert!(
+        error
+            .strip_backtrace()
+            .contains(REFUSAL_OF_AN_ARRAY_COMPARISON)
+    );
+
+    for item in ["x = ANY(a)", "[1, 2]", "array_length(a)", "array_has(a, x)"] {
+        let query = format!("SELECT {binary} AS b, {item} AS e FROM t");
+        let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+        for dialect in [&duckdb as &dyn Dialect, &postgres, &DefaultDialect {}] {
+            let error = Unparser::new(dialect).plan_to_sql(&plan).expect_err(&query);
+            let error = error.strip_backtrace();
+            assert!(!error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON), "{error}");
+            assert!(error.contains("conversion: Binary"), "{error}");
+        }
+    }
+
+    // An expression without a plan.
+    let binary = cast(col("w"), DataType::Binary);
+    let empty = make_array(vec![]);
+    for items in [
+        vec![binary.clone(), empty.clone()],
+        vec![empty, binary.clone()],
+    ] {
+        let error = Unparser::new(&postgres)
+            .expr_to_sql(&make_array(items))
+            .expect_err("no SQL");
+        assert!(
+            error
+                .strip_backtrace()
+                .contains(REFUSAL_OF_AN_ARRAY_COMPARISON)
+        );
+    }
+    let error = Unparser::new(&postgres)
+        .expr_to_sql(&make_array(vec![binary]))
+        .expect_err("no SQL");
+    assert!(
+        !error
+            .strip_backtrace()
+            .contains(REFUSAL_OF_AN_ARRAY_COMPARISON)
+    );
     Ok(())
 }
 

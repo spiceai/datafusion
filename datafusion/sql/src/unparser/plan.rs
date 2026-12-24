@@ -564,10 +564,16 @@ impl Unparser<'_> {
             let found = array_origin::check_plan(self, plan)?;
             let mut unparser = self.with_own_render_state();
             unparser.is_replanned = found.has_comparison && self.dialect.is_datafusion();
-            let _ = unparser
-                .statement_names
-                .set(unparser.statement_names_of(plan)?);
-            let sql = unparser.render_statement(plan)?;
+            let sql = unparser.statement_names_of(plan).and_then(|names| {
+                let _ = unparser.statement_names.set(names);
+                unparser.render_statement(plan)
+            });
+            let sql = match sql {
+                Err(e) if found.can_be_refused => {
+                    return Err(array_origin::refusal_beside(self, plan, e));
+                }
+                sql => sql?,
+            };
             if unparser.is_replanned && !found.is_correlated {
                 replan::check(plan, &sql)?;
             }

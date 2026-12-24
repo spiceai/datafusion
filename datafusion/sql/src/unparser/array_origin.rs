@@ -21,7 +21,7 @@ use std::fmt::Display;
 
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, DataFusionError, Result};
+use datafusion_common::{Column, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion_expr::expr::{
     AggregateFunction, Between, BinaryExpr, Cast, Exists, HigherOrderFunction,
     InSubquery, ScalarFunction, SetComparison, Sort, TryCast,
@@ -46,6 +46,145 @@ const REFUSAL: &str = "= ANY or <> ALL over an array";
 /// about each node of a plan goes on to the node above, which can have SQL.
 pub(super) fn array_refusal(rest: impl Display) -> DataFusionError {
     DataFusionError::NotImplemented(format!("{REFUSAL}{rest}"))
+}
+
+fn is_refusal(error: &DataFusionError) -> bool {
+    matches!(error.find_root(), DataFusionError::NotImplemented(text) if text.starts_with(REFUSAL))
+}
+
+/// The error for a `plan` that has no SQL because of `error`: the refusal of another part of
+/// it, if there is one. A caller that evaluates refused plans in DataFusion then does so for
+/// this one, whichever part was written first.
+pub(super) fn refusal_beside(
+    unparser: &Unparser,
+    plan: &LogicalPlan,
+    error: DataFusionError,
+) -> DataFusionError {
+    if is_refusal(&error) {
+        return error;
+    }
+    crate::stack::maybe_grow(|| refusal_in_plan(unparser, plan).unwrap_or(error))
+}
+
+/// [`refusal_beside`] for an expression without a plan.
+pub(super) fn refusal_beside_expr(
+    unparser: &Unparser,
+    expr: &Expr,
+    error: DataFusionError,
+) -> DataFusionError {
+    if is_refusal(&error) {
+        return error;
+    }
+    refusal_in_expr(unparser, expr).unwrap_or(error)
+}
+
+fn refusal_in_plan(unparser: &Unparser, plan: &LogicalPlan) -> Option<DataFusionError> {
+    let mut refusal = None;
+    let walked = plan.apply_expressions(|expr| {
+        refusal = refusal_in_expr(unparser, expr);
+        Ok(stop_if(refusal.is_some()))
+    });
+    if let LogicalPlan::Unnest(unnest) = plan
+        && let LogicalPlan::Projection(p) = unnest.input.as_ref()
+    {
+        let mut arrays = unnest.list_type_columns.iter().map(|(i, _)| &p.expr[*i]);
+        if arrays.any(is_null_array) {
+            refusal = refusal.or_else(|| refused(unparser.array_to_sql(vec![])));
+        }
+    }
+    // Each input looks into its own inputs when it has no SQL.
+    let mut inputs = plan.inputs().into_iter();
+    refusal
+        .or_else(|| refused(walked))
+        .or_else(|| inputs.find_map(|input| refused(unparser.plan_to_sql(input))))
+}
+
+fn refusal_in_expr(unparser: &Unparser, expr: &Expr) -> Option<DataFusionError> {
+    let mut refusal = None;
+    let walked = expr.apply(|e| {
+        refusal = match e {
+            Expr::ScalarFunction(f) if is_array_function(f) => {
+                refused(unparser.with_own_render_state().render_expr_to_sql(e))
+            }
+            _ if holds_empty_array(e)? => refused(unparser.array_to_sql(vec![])),
+            _ => subquery_of(e)
+                .and_then(|subquery| refused(unparser.plan_to_sql(&subquery.subquery))),
+        };
+        Ok(stop_if(refusal.is_some()))
+    });
+    refusal.or_else(|| refused(walked))
+}
+
+fn refused<T>(result: Result<T>) -> Option<DataFusionError> {
+    result.err().filter(is_refusal)
+}
+
+fn stop_if(is_found: bool) -> TreeNodeRecursion {
+    if is_found {
+        TreeNodeRecursion::Stop
+    } else {
+        TreeNodeRecursion::Continue
+    }
+}
+
+/// Whether writing `expr` can end in a refusal.
+fn can_be_refused(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarFunction(f) => is_array_function(f) || f.func.name() == "make_array",
+        Expr::Literal(value, _) => value.data_type().is_list(),
+        _ => false,
+    }
+}
+
+/// The functions that a dialect refuses when it writes them, for some arguments.
+fn is_array_function(function: &ScalarFunction) -> bool {
+    matches!(
+        function.func.name(),
+        "array_eq_any" | "array_has" | "array_length" | "generate_series"
+    )
+}
+
+/// Whether `expr` alone is written with a `[]`.
+fn holds_empty_array(expr: &Expr) -> Result<bool> {
+    match expr {
+        Expr::ScalarFunction(f) => Ok(f.func.name() == "make_array" && f.args.is_empty()),
+        Expr::Literal(value, _) => holds_empty_list(value),
+        // See `Unparser::unnest_array_to_sql`.
+        Expr::Unnest(unnest) => Ok(is_null_array(&unnest.expr)),
+        _ => Ok(false),
+    }
+}
+
+fn is_null_array(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(value, _) => value.is_null() && value.data_type().is_list(),
+        Expr::Alias(alias) => is_null_array(&alias.expr),
+        _ => false,
+    }
+}
+
+/// Whether `value` is an empty list, or a list that has one.
+fn holds_empty_list(value: &ScalarValue) -> Result<bool> {
+    let list = match value {
+        ScalarValue::List(list) => list.values(),
+        ScalarValue::LargeList(list) => list.values(),
+        ScalarValue::FixedSizeList(list) => list.values(),
+        ScalarValue::ListView(list) => list.values(),
+        ScalarValue::LargeListView(list) => list.values(),
+        _ => return Ok(false),
+    };
+    if value.is_null() || list.is_empty() {
+        return Ok(!value.is_null());
+    }
+    if !list.data_type().is_list() {
+        return Ok(false);
+    }
+    for i in 0..list.len() {
+        if holds_empty_list(&ScalarValue::try_from_array(list, i)?)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The node that an expression belongs to, and the nodes around the subquery it is in.
@@ -110,6 +249,8 @@ pub(super) struct Found {
     /// Whether the plan is a part of a subquery, and reads a column of the query around it.
     /// Its SQL has a meaning only there. Known for SQL that DataFusion reads.
     pub(super) is_correlated: bool,
+    /// Whether there is anything that can be refused when it is written.
+    pub(super) can_be_refused: bool,
 }
 
 /// Refuses each `x = ANY (array)` of `plan` whose array the engine can make differently.
@@ -153,6 +294,7 @@ impl<'u> Origins<'u> {
             found: Found {
                 has_comparison: false,
                 is_correlated: false,
+                can_be_refused: false,
             },
             #[cfg(test)]
             searched: 0,
@@ -179,6 +321,7 @@ impl<'u> Origins<'u> {
 
     fn find_in_expr(&mut self, expr: &Expr, scope: Option<&Scope<'_>>) -> Result<()> {
         expr.apply(|e| {
+            self.found.can_be_refused |= can_be_refused(e);
             if let Expr::ScalarFunction(ScalarFunction { func, args }) = e
                 && func.name() == "array_eq_any"
                 && let Some(array) = args.first()

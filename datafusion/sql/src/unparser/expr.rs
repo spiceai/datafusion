@@ -108,13 +108,16 @@ impl Unparser<'_> {
                 == 0
             {
                 array_origin::check_expr(self, expr)?;
-                return self.with_own_render_state().render_expr_to_sql(expr);
+                return self
+                    .with_own_render_state()
+                    .render_expr_to_sql(expr)
+                    .map_err(|e| array_origin::refusal_beside_expr(self, expr, e));
             }
             self.render_expr_to_sql(expr)
         })
     }
 
-    fn render_expr_to_sql(&self, expr: &Expr) -> Result<ast::Expr> {
+    pub(super) fn render_expr_to_sql(&self, expr: &Expr) -> Result<ast::Expr> {
         let root_expr = self.expr_to_sql_with_nesting(expr)?;
         // A subquery below this expression may have met a recursive CTE and
         // queued it for a statement root to attach. Rendering an expression on
@@ -864,7 +867,7 @@ impl Unparser<'_> {
         self.array_to_sql(args)
     }
 
-    fn array_to_sql(&self, elem: Vec<ast::Expr>) -> Result<ast::Expr> {
+    pub(super) fn array_to_sql(&self, elem: Vec<ast::Expr>) -> Result<ast::Expr> {
         // A dialect that does not have the comparison says nothing about arrays.
         let knows = |name| self.dialect.array_function_is_equivalent(name, &[]);
         if elem.is_empty() && knows("array_eq_any") && !knows("make_array") {
