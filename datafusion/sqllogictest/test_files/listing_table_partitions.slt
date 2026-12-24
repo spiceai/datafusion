@@ -257,3 +257,100 @@ select a, p from null_part_write order by a;
 
 statement ok
 set datafusion.execution.listing_table_hive_default_partition_name = '__HIVE_DEFAULT_PARTITION__';
+
+# Files that are grouped by partition are not regrouped by statistics when a partition is
+# NULL, which would put its files into two groups. An aggregate returns each value once
+query I
+copy (select 1 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-01/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 2 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-02/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 3 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-02/1.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 4 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=__HIVE_DEFAULT_PARTITION__/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 5 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=__HIVE_DEFAULT_PARTITION__/1.parquet' stored as parquet;
+----
+1
+
+statement ok
+set datafusion.execution.target_partitions = 2;
+
+statement ok
+set datafusion.optimizer.preserve_file_partitions = 1;
+
+statement ok
+set datafusion.execution.split_file_groups_by_statistics = true;
+
+statement count 0
+create external table regrouped (a bigint, d date)
+stored as parquet
+partitioned by (d)
+with order (d asc nulls last)
+location 'test_files/scratch/listing_table_partitions/regrouped/';
+
+query DI
+select d, count(*) from regrouped group by d order by d;
+----
+2024-01-01 1
+2024-01-02 2
+NULL 2
+
+# Two tables have the same partition in the same group, whether they declare an order or not
+statement count 0
+create external table regrouped_unordered (a bigint, d date)
+stored as parquet
+partitioned by (d)
+location 'test_files/scratch/listing_table_partitions/regrouped/';
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+query DI
+select l.d, count(*) from regrouped l join regrouped_unordered r on l.d = r.d group by l.d order by l.d;
+----
+2024-01-01 1
+2024-01-02 4
+
+query DI
+select d, count(*) from (select distinct d from regrouped union all select distinct d from regrouped_unordered) group by d order by d;
+----
+2024-01-01 2
+2024-01-02 2
+NULL 2
+
+statement ok
+reset datafusion.optimizer.hash_join_single_partition_threshold;
+
+statement ok
+reset datafusion.optimizer.hash_join_single_partition_threshold_rows;
+
+statement ok
+drop table regrouped_unordered;
+
+statement ok
+reset datafusion.execution.split_file_groups_by_statistics;
+
+statement ok
+reset datafusion.optimizer.preserve_file_partitions;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+drop table regrouped;
