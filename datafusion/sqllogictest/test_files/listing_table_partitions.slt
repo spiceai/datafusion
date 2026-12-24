@@ -214,7 +214,7 @@ query I
 select column1 from null_part_inferred where d <> '2024-01-01';
 ----
 
-# branch-55 retains an explicit sort when a partition has only NULL values.
+# NULLS LAST puts the partition with only NULL values last, so the scan needs no sort.
 statement ok
 set datafusion.execution.target_partitions = 1;
 
@@ -231,9 +231,7 @@ explain select column1, d from null_part_ordered order by d;
 logical_plan
 01)Sort: null_part_ordered.d ASC NULLS LAST
 02)--TableScan: null_part_ordered projection=[column1, d]
-physical_plan
-01)SortExec: expr=[d@1 ASC NULLS LAST], preserve_partitioning=[false]
-02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=2024-01-01/data.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=__HIVE_DEFAULT_PARTITION__/data.parquet]]}, projection=[column1, d], file_type=parquet
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=2024-01-01/data.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_partitions/null_part/d=__HIVE_DEFAULT_PARTITION__/data.parquet]]}, projection=[column1, d], output_ordering=[d@1 ASC NULLS LAST], file_type=parquet
 
 query ID
 select column1, d from null_part_ordered order by d;
@@ -266,3 +264,100 @@ select a, p from null_part_write order by a;
 ----
 1 x
 2 MY_NULL
+
+# Files that are grouped by partition are not regrouped by statistics when a partition is
+# NULL, which would put its files into two groups. An aggregate returns each value once
+query I
+copy (select 1 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-01/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 2 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-02/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 3 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-02/1.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 4 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=__HIVE_DEFAULT_PARTITION__/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 5 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=__HIVE_DEFAULT_PARTITION__/1.parquet' stored as parquet;
+----
+1
+
+statement ok
+set datafusion.execution.target_partitions = 2;
+
+statement ok
+set datafusion.optimizer.preserve_file_partitions = 1;
+
+statement ok
+set datafusion.execution.split_file_groups_by_statistics = true;
+
+statement count 0
+create external table regrouped (a bigint, d date)
+stored as parquet
+partitioned by (d)
+with order (d asc nulls last)
+location 'test_files/scratch/listing_table_partitions/regrouped/';
+
+query DI
+select d, count(*) from regrouped group by d order by d;
+----
+2024-01-01 1
+2024-01-02 2
+NULL 2
+
+# Two tables have the same partition in the same group, whether they declare an order or not
+statement count 0
+create external table regrouped_unordered (a bigint, d date)
+stored as parquet
+partitioned by (d)
+location 'test_files/scratch/listing_table_partitions/regrouped/';
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+query DI
+select l.d, count(*) from regrouped l join regrouped_unordered r on l.d = r.d group by l.d order by l.d;
+----
+2024-01-01 1
+2024-01-02 4
+
+query DI
+select d, count(*) from (select distinct d from regrouped union all select distinct d from regrouped_unordered) group by d order by d;
+----
+2024-01-01 2
+2024-01-02 2
+NULL 2
+
+statement ok
+reset datafusion.optimizer.hash_join_single_partition_threshold;
+
+statement ok
+reset datafusion.optimizer.hash_join_single_partition_threshold_rows;
+
+statement ok
+drop table regrouped_unordered;
+
+statement ok
+reset datafusion.execution.split_file_groups_by_statistics;
+
+statement ok
+reset datafusion.optimizer.preserve_file_partitions;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+drop table regrouped;
