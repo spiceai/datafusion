@@ -40,7 +40,7 @@ use datafusion_expr::{
 use datafusion_expr::{expr::ScalarFunction, interval_arithmetic::NullableInterval};
 use datafusion_expr::{
     expr::{InList, InSubquery},
-    utils::{iter_conjunction, iter_conjunction_owned},
+    utils::{is_volatile_with_subqueries, iter_conjunction, iter_conjunction_owned},
 };
 use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionProps};
 
@@ -1783,7 +1783,11 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 mut list,
                 negated,
             }) if list.len() == 1
-                && matches!(list.first(), Some(Expr::ScalarSubquery { .. })) =>
+                && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
+                // `RewriteSetComparison` refuses a volatile `IN (subquery)`, and as a
+                // list each side is one value.
+                && !is_volatile_with_subqueries(&expr)?
+                && !is_volatile_with_subqueries(&list[0])? =>
             {
                 let Expr::ScalarSubquery(subquery) = list.remove(0) else {
                     unreachable!()

@@ -4918,7 +4918,7 @@ select o.k from set_cmp_agg_outer o where 7 in (select x from (select (select 7)
 query error Physical plan does not support logical expression InSubquery
 select o.k from set_cmp_agg_outer o where 7 not in (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) q);
 
-query error Physical plan does not support logical expression InSubquery
+query error ANY, ALL or IN over a subquery with a volatile function
 select o.k from set_cmp_agg_outer o where 0 in (select count(*) from set_cmp_agg_inner i where i.k = o.k having random() >= 0);
 
 # Whether this filter keeps the row over no rows is not known when planning.
@@ -5027,13 +5027,13 @@ select c from (select count(*) as c from set_cmp_agg_inner) z where random() < 0
 
 
 # These need one evaluation of a volatile function, and the plan can have several.
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select count(*) from set_cmp_agg_outer o where 0 < any (select count(*) from set_cmp_agg_inner i where i.k = o.k and random() < 0.5 having count(*) = 0 and o.k > 0);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select 1 = any (select max(k) from set_cmp_agg_inner where random() < 0.5 having count(*) >= 0);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select 0 <= any (select coalesce(random(), 0) from set_cmp_agg_inner);
 
 # The outer filter must not be evaluated for a group the HAVING drops.
@@ -5270,42 +5270,42 @@ select o.k, s.c from set_cmp_agg_text o cross join lateral (select count(*) as c
 query error Physical plan does not support logical expression ScalarSubquery
 select o.k, (select count(*) from set_cmp_agg_text i where cast(i.k as int) = o.k) from set_cmp_agg_outer o order by o.k;
 
-# A plan of ANY or ALL over a subquery can evaluate a side more than once, so
+# A plan of ANY, ALL or IN over a subquery can evaluate a side more than once, so
 # different evaluations would add up to a result that no single one has. Here it
 # would always be TRUE. It can also share one evaluation between two comparisons.
 # So a volatile function on either side is refused, also where one plan would not
 # do that, as with the one-row subqueries below.
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select count(*) from set_cmp_agg_outer o where not ((case when o.k > 0 then random() < 0.5 end) = any (select v from (values (true), (false)) t(v)));
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select (random() < 0.5) <> all (select v from (values (true), (false)) t(v));
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select (select random()) < any (select v from set_cmp_agg_inner);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < all (select max(v) from set_cmp_agg_inner);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select 1), random() + 1 <= all (select 1);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select v from (values (1)) t(v)), random() + 1 <= all (select v from (values (1)) t(v));
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select max(v) from (values (1)) t(v) limit 1), random() + 1 <= all (select max(v) from (values (1)) t(v) limit 1);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select max(v) from set_cmp_agg_inner order by 1 limit 5 offset 0), random() + 1 <= all (select max(v) from set_cmp_agg_inner order by 1 limit 5 offset 0);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select distinct v from (values (1)) t(v) order by v), random() + 1 <= all (select distinct v from (values (1)) t(v) order by v);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select sum(v) over () from (values (1)) t(v)), random() + 1 <= all (select sum(v) over () from (values (1)) t(v));
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select o.k from set_cmp_agg_outer o where random() + o.k > any (select 2) order by o.k;
 
 # A subquery that returns one row, whatever the data is, is one comparison. An
@@ -5349,45 +5349,55 @@ select 1 = any (select cast(null as int)) as a, 1 <> all (select cast(null as in
 NULL NULL true false
 
 # These return no row or can return several.
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select 1 limit 0);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select 1 offset 1);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select max(v) from set_cmp_agg_inner limit 0);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select 1 where false);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select v from (values (1), (2)) t(v));
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select max(v) from set_cmp_agg_inner group by k);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select v from set_cmp_agg_inner limit 1);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select 1 union all select 2);
 
 # The planner takes equal scalar subqueries for one value, also volatile ones.
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select (select uuid()) = any (select uuid()), (select uuid()) <> all (select uuid());
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select (select max(random()) from set_cmp_agg_inner) = any (select max(random()) from set_cmp_agg_inner);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < all (select max(random() + 1) from set_cmp_agg_inner);
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select o.k, 0 <= any (select count(*) from set_cmp_agg_inner i where i.k = o.k and random() < 2) from set_cmp_agg_outer o order by o.k;
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
+
+# IN is `= ANY` and NOT IN is `<> ALL`.
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k from set_cmp_agg_outer o where o.k in (select k from set_cmp_agg_inner order by random() limit 1);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k from set_cmp_agg_outer o where o.k + random() not in (select k from set_cmp_agg_inner);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k, o.k in (select k from set_cmp_agg_inner where (select random()) < 2) from set_cmp_agg_outer o order by o.k;
 
 # A volatile value from below the comparison is one value.
 query I
@@ -5406,16 +5416,16 @@ select random() = any (make_array(2, 3));
 ----
 false
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k limit 1) from set_cmp_agg_outer o order by o.k;
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k order by 1) from set_cmp_agg_outer o order by o.k;
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select o.k, random() < any (select distinct max(v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
 
-query error ANY or ALL over a subquery with a volatile function
+query error ANY, ALL or IN over a subquery with a volatile function
 select random() < any (select 1 limit 1 + 0);
 
 # A list of one aggregate value is a comparison with it.

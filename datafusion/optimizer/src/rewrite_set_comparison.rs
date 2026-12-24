@@ -112,8 +112,10 @@ fn rewrite_set_comparison(
     match expr {
         // The plans of a comparison with a subquery can evaluate either side more than
         // once, or share one evaluation between two comparisons.
-        Expr::SetComparison(_) if is_volatile_with_subqueries(&expr)? => {
-            not_impl_err!("ANY or ALL over a subquery with a volatile function")
+        Expr::SetComparison(_) | Expr::InSubquery(_)
+            if is_volatile_with_subqueries(&expr)? =>
+        {
+            not_impl_err!("ANY, ALL or IN over a subquery with a volatile function")
         }
         Expr::SetComparison(set_comparison) => {
             let rewritten = build_set_comparison_subquery(

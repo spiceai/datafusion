@@ -18,10 +18,12 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
     HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
     PartitionEvaluator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, ValueOrLambda, Volatility, col, create_udaf, create_udf, create_udwf,
+    Signature, ValueOrLambda, Volatility, col, create_udaf, create_udf, create_udwf, lit,
+    scalar_subquery,
 };
 use datafusion::prelude::SessionContext;
 use datafusion_functions_aggregate::average::AvgAccumulator;
+use datafusion_functions_aggregate::expr_fn::bool_and;
 
 static NEXT_VALUE: AtomicI64 = AtomicI64::new(0);
 
@@ -216,7 +218,7 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
 
     // Any plan of these can call `tick` more than once, or share one call between two
     // comparisons. So no result is known to be the one SQL asks for.
-    const SUBQUERY: &str = "ANY or ALL over a subquery with a volatile function";
+    const SUBQUERY: &str = "ANY, ALL or IN over a subquery with a volatile function";
     const ARRAY: &str = "ANY or ALL over an array with a volatile function";
     for (query, expected) in [
         // On the left side, on the right side, and on both.
@@ -266,6 +268,15 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
              ON x = ANY (SELECT count(*) WHERE tick() < 9)",
             Err(SUBQUERY),
         ),
+        // IN is `= ANY`, and NOT IN is `<> ALL`.
+        ("SELECT tick() IN (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT tick() NOT IN (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT (SELECT tick()) IN (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT 1 IN (SELECT tick()) AS r", Err(SUBQUERY)),
+        ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x IN (SELECT tick())", Err(SUBQUERY)),
+        ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x NOT IN (SELECT tick())", Err(SUBQUERY)),
+        // The extra parentheses change nothing.
+        ("SELECT tick() IN ((SELECT 1)) AS r", Err(SUBQUERY)),
         // These forms over an array write one side more than once.
         ("SELECT tick() = ALL (ARRAY[1]) AS r", Err(ARRAY)),
         ("SELECT tick() <> ANY (ARRAY[1]) AS r", Err(ARRAY)),
@@ -302,6 +313,26 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
             }
             (actual, _) => panic!("{query}: {actual:?}"),
         }
+    }
+
+    // A list of one scalar subquery is one comparison. As an `IN (subquery)`, which the
+    // simplifier makes of other such lists, it would be refused.
+    let one = Arc::new(ctx.sql("SELECT 1").await?.into_unoptimized_plan());
+    let tick = Arc::new(ctx.sql("SELECT tick()").await?.into_unoptimized_plan());
+    let call = ctx.state().udf("tick")?.call(vec![]);
+    for (needle, item) in [(call, one), (lit(1_i64), tick)] {
+        CALLS.store(0, Ordering::SeqCst);
+        let in_list = needle.in_list(vec![scalar_subquery(item)], false);
+        let batches = ctx
+            .read_empty()?
+            .aggregate(vec![], vec![bool_and(in_list).alias("r")])?
+            .collect()
+            .await?;
+        assert_batches_eq!(
+            ["+------+", "| r    |", "+------+", "| true |", "+------+"],
+            &batches
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     }
     Ok(())
 }
