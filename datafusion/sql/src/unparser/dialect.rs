@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use super::array_origin::ARRAY_COMPARISON_REFUSAL;
 use super::{
     Unparser, utils::bigquery_array_element_to_sql, utils::bigquery_date_trunc_to_sql,
     utils::bigquery_filtered_aggregate_to_sql, utils::bigquery_percentile_to_sql,
@@ -462,43 +463,19 @@ pub trait Dialect: Send + Sync {
     /// Whether this function of an array, or that returns one, has the same result in the
     /// engine: the same elements in the same order, with their NULLs, and NULL for the same
     /// arguments. `x = ANY (array)` is refused when its array is made with another function.
+    /// The comparison itself is the function `array_eq_any`.
     ///
-    /// The default has the functions that are the same in DuckDB 1.5.2 and 2.0.1, so a
-    /// dialect that wraps another one and does not forward this method can refuse more. Add
-    /// a function only after a comparison of its results, with NULL, empty and nested
-    /// arrays, elements that are NULL or `-0.0`, and arguments out of range. SQL that fails
-    /// there counts as another result. Compare again for a new version of the engine.
-    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
-        match func_name {
-            "make_array" | "array_append" | "array_prepend" | "array_reverse"
-            | "array_pop_front" | "array_pop_back" | "array_element" | "named_struct"
-            | "get_field" | "coalesce" | "array_agg" => true,
-            // DuckDB has only the first dimension.
-            "array_length" => args.len() == 1,
-            // Not of dates: DuckDB has another day of the month with an interval.
-            "range" | "generate_series" => {
-                args.len() < 3
-                    || matches!(args[2], Expr::Literal(ScalarValue::Int64(_), _))
-            }
-            // A negative stride starts at another element.
-            "array_slice" => {
-                args.len() == 3
-                    || matches!(
-                        args,
-                        [_, _, _, Expr::Literal(ScalarValue::Int64(Some(1..)), _)]
-                    )
-            }
-            // NULL for a NULL size here, and empty there.
-            "array_resize" => {
-                matches!(args.get(1), Some(Expr::Literal(size, _)) if !size.is_null())
-            }
-            _ => false,
-        }
+    /// The default has none, so a dialect refuses each `= ANY` and `<> ALL` over an array. A
+    /// dialect that wraps another one has to forward this. Add a function only after a
+    /// comparison of its results, with NULL, empty and nested arrays, elements that are NULL
+    /// or `-0.0`, and arguments out of range. SQL that fails there counts as another result.
+    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
+        false
     }
 
     /// Whether `x = ANY (array)` compares `x` with the elements of an array of arrays.
     fn supports_any_over_nested_arrays(&self) -> bool {
-        true
+        false
     }
 
     /// Allows the dialect to override scalar function unparsing if the dialect has specific rules.
@@ -893,6 +870,10 @@ impl Dialect for DefaultDialect {
     fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
         true
     }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        true
+    }
 }
 
 pub struct PostgreSqlDialect {}
@@ -943,15 +924,12 @@ impl Dialect for PostgreSqlDialect {
             // `ARRAY[]` has no type.
             "make_array" => !args.is_empty(),
             "array_length" => args.len() == 1,
-            "array_append" | "array_prepend" | "string_to_array" | "cardinality"
-            | "coalesce" | "array_agg" => true,
+            // An array of arrays is one array with two dimensions, and `= ANY` reads its
+            // numbers, so `supports_any_over_nested_arrays` stays false.
+            "array_eq_any" | "array_append" | "array_prepend" | "string_to_array"
+            | "cardinality" | "coalesce" | "array_agg" => true,
             _ => false,
         }
-    }
-
-    /// An array of arrays is one array with two dimensions, and `= ANY` reads its numbers.
-    fn supports_any_over_nested_arrays(&self) -> bool {
-        false
     }
 
     fn scalar_function_to_sql_overrides(
@@ -1320,6 +1298,40 @@ impl Dialect for DuckDBDialect {
     fn distinct_from_style(&self) -> DistinctFromStyle {
         DistinctFromStyle::FullText
     }
+
+    /// Measured with DuckDB 1.5.2 and 2.0.1. Compare again for a new version.
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        match func_name {
+            "array_eq_any" | "make_array" | "array_append" | "array_prepend"
+            | "array_reverse" | "array_pop_front" | "array_pop_back"
+            | "array_element" | "named_struct" | "get_field" | "coalesce"
+            | "array_agg" => true,
+            // DuckDB has only the first dimension.
+            "array_length" => args.len() == 1,
+            // Not of dates: DuckDB has another day of the month with an interval.
+            "range" | "generate_series" => {
+                args.len() < 3
+                    || matches!(args[2], Expr::Literal(ScalarValue::Int64(_), _))
+            }
+            // A negative stride starts at another element.
+            "array_slice" => {
+                args.len() == 3
+                    || matches!(
+                        args,
+                        [_, _, _, Expr::Literal(ScalarValue::Int64(Some(1..)), _)]
+                    )
+            }
+            // NULL for a NULL size here, and empty there.
+            "array_resize" => {
+                matches!(args.get(1), Some(Expr::Literal(size, _)) if !size.is_null())
+            }
+            _ => false,
+        }
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        true
+    }
 }
 
 /// `element = ANY(array)` for DuckDB, which has the operator but plans it as a subquery.
@@ -1328,7 +1340,7 @@ impl Dialect for DuckDBDialect {
 fn duckdb_eq_any(array: &Expr, element: &Expr) -> Result<Expr> {
     if is_volatile_over(array, &[])? {
         return not_impl_err!(
-            "= ANY over a volatile array in DuckDB, which would read the array more than once"
+            "{ARRAY_COMPARISON_REFUSAL} that is volatile, which the SQL for DuckDB would read more than once"
         );
     }
     let has_null = array_position_udf()

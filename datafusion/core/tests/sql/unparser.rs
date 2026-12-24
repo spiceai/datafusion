@@ -39,8 +39,8 @@ use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider}
 use datafusion_common::Column;
 use datafusion_expr::Expr;
 use datafusion_sql::unparser::dialect::{
-    DefaultDialect, Dialect, DuckDBDialect, MySqlDialect, PostgreSqlDialect,
-    SnowflakeDialect, SqliteDialect,
+    BigQueryDialect, CustomDialectBuilder, DefaultDialect, Dialect, DuckDBDialect,
+    MySqlDialect, PostgreSqlDialect, SnowflakeDialect, SqliteDialect,
 };
 use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
@@ -1493,13 +1493,10 @@ async fn eq_any_with_a_null_round_trips() -> Result<()> {
 /// does not have in every place of an expression, so it gets functions.
 #[tokio::test]
 async fn eq_any_is_the_operator_except_in_duckdb() -> Result<()> {
-    let dialects: [(Box<dyn Dialect>, &str); 6] = [
+    let dialects: [(Box<dyn Dialect>, &str); 3] = [
         (Box::new(DefaultDialect {}), "array_has"),
         (Box::new(DuckDBDialect::new()), "ANY("),
         (Box::new(PostgreSqlDialect {}), "array_has"),
-        (Box::new(MySqlDialect {}), "array_has"),
-        (Box::new(SqliteDialect {}), "array_has"),
-        (Box::new(SnowflakeDialect::new()), "array_has"),
     ];
     for (dialect, other_form) in dialects {
         let ctx = SessionContext::new();
@@ -1773,6 +1770,141 @@ async fn arrays_that_postgres_does_not_have_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// `datafusion-table-providers` looks for this text in an error, and evaluates the plan in
+/// DataFusion then. With another text the query fails there, so do not change it.
+const REFUSAL_OF_AN_ARRAY_COMPARISON: &str = "= ANY or <> ALL over an array";
+
+/// A dialect that says nothing about arrays, like those in other crates.
+struct OtherDialect {}
+
+impl Dialect for OtherDialect {
+    fn identifier_quote_style(&self, _: &str) -> Option<char> {
+        Some('"')
+    }
+}
+
+/// Only DataFusion, DuckDB and PostgreSQL are known to have `= ANY` over an array. SQLite,
+/// MySQL and ClickHouse reject it.
+#[tokio::test]
+async fn any_over_an_array_is_refused_unless_the_engine_is_known_to_have_it() -> Result<()>
+{
+    let ctx = SessionContext::new();
+    ctx.sql(
+        "CREATE TABLE t (id BIGINT, x BIGINT, a BIGINT[]) AS VALUES (1, 1, [1, NULL])",
+    )
+    .await?
+    .collect()
+    .await?;
+    let custom = CustomDialectBuilder::new().build();
+    let dialects: [(&str, &dyn Dialect, bool); 9] = [
+        ("default", &DefaultDialect {}, true),
+        ("PostgreSQL", &PostgreSqlDialect {}, true),
+        ("DuckDB", &DuckDBDialect::new(), true),
+        ("MySQL", &MySqlDialect {}, false),
+        ("SQLite", &SqliteDialect {}, false),
+        ("BigQuery", &BigQueryDialect {}, false),
+        ("Snowflake", &SnowflakeDialect::new(), false),
+        ("custom", &custom, false),
+        ("other", &OtherDialect {}, false),
+    ];
+    for query in [
+        "SELECT id FROM t WHERE x = ANY(a)",
+        "SELECT x <> ALL(a) AS r FROM t",
+        "SELECT x = ANY([1, id, x]) AS r FROM t",
+        "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE t.x = ANY(s.a))",
+    ] {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        for plan in [ctx.state().optimize(&plan)?, plan] {
+            for (name, dialect, is_known) in dialects {
+                // The optimizer makes this a comparison without an array.
+                if !format!("{plan}").contains("array_eq_any") {
+                    continue;
+                }
+                let sql = Unparser::new(dialect).plan_to_sql(&plan);
+                match sql {
+                    Ok(sql) => assert!(is_known, "{name}: {sql}"),
+                    Err(e) => {
+                        let error = e.strip_backtrace();
+                        assert!(!is_known, "{name}: {error}");
+                        assert!(
+                            error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON),
+                            "{error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Queries without the comparison are written as before.
+    for query in [
+        "SELECT array_has(a, x) AS r FROM t",
+        "SELECT id FROM t WHERE x IN (1, 2)",
+    ] {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        for (name, dialect, _) in dialects {
+            assert!(
+                Unparser::new(dialect).plan_to_sql(&plan).is_ok(),
+                "{name}: {query}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every refusal of a plan with such a comparison has the text, also when something beside
+/// the comparison has no SQL.
+#[tokio::test]
+async fn refusals_of_array_comparisons_have_the_text_that_callers_look_for() -> Result<()>
+{
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, f DOUBLE, a BIGINT[]) AS VALUES (1, 1, 1.0, [1, NULL])")
+        .await?
+        .collect()
+        .await?;
+    let (duckdb, postgres) = (DuckDBDialect::new(), PostgreSqlDialect {});
+    let both: &[&dyn Dialect] = &[&duckdb, &postgres];
+    for (query, dialects) in [
+        ("SELECT 3 = ANY(array_distinct(a)) AS r FROM t", both),
+        ("SELECT f = ANY(a) AS r FROM t", both),
+        ("SELECT [f] = ANY([a]) AS r FROM t", both),
+        (
+            "SELECT array_eq_any(CASE WHEN random() < 0.5 THEN a END, 1) AS r FROM t",
+            &both[..1],
+        ),
+        ("SELECT a = ANY([a, [x]]) AS r FROM t", &both[1..]),
+        (
+            "SELECT array_eq_any((SELECT a FROM t LIMIT 1), x) AS r FROM t",
+            &both[1..],
+        ),
+        ("SELECT x = ANY(coalesce(a, [])) AS r FROM t", &both[1..]),
+        (
+            "SELECT x = ANY(CASE WHEN id = 1 THEN [] ELSE a END) AS r FROM t",
+            &both[1..],
+        ),
+        ("SELECT x = ANY(a) AS r FROM t WHERE a <> []", &both[1..]),
+        ("SELECT x = ANY(a) AS r, [a, []] AS s FROM t", &both[1..]),
+        (
+            "SELECT x = ANY(a) AS r, generate_series(1, x) AS s FROM t",
+            &both[1..],
+        ),
+        (
+            "SELECT 1 = ANY(array_agg(id)) AS r, count(u) AS n FROM (SELECT id, generate_series(1, x) AS u FROM t) z",
+            &both[1..],
+        ),
+    ] {
+        let plan = ctx.sql(query).await?.into_optimized_plan()?;
+        for dialect in dialects {
+            let error = Unparser::new(*dialect).plan_to_sql(&plan).expect_err(query);
+            let error = error.strip_backtrace();
+            assert!(
+                error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON),
+                "{query}\n{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `generate_series` makes rows in the `SELECT` list of PostgreSQL, so `array_agg` of the
 /// column beside it has other elements.
 #[tokio::test]
@@ -1902,7 +2034,7 @@ async fn eq_any_over_the_array_of_a_subquery_is_refused_in_postgres() -> Result<
     let plan = ctx.sql(query).await?.into_optimized_plan()?;
     let sql = Unparser::new(&PostgreSqlDialect {}).plan_to_sql(&plan);
     let error = sql.expect_err("a subquery").strip_backtrace();
-    assert!(error.contains("array of a scalar subquery"), "{error}");
+    assert!(error.contains("array that is a scalar subquery"), "{error}");
     let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
     assert_eq!(
         csv_rows(&ctx, &sql).await?,
@@ -1921,7 +2053,7 @@ async fn eq_any_over_a_volatile_array_is_refused_for_duckdb() -> Result<()> {
     let plan = ctx.sql(query).await?.into_unoptimized_plan();
     let sql = Unparser::new(&DuckDBDialect::new()).plan_to_sql(&plan);
     let error = sql.expect_err("a volatile array").strip_backtrace();
-    assert!(error.contains("volatile array"), "{error}");
+    assert!(error.contains("array that is volatile"), "{error}");
     Ok(())
 }
 

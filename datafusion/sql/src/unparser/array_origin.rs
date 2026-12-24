@@ -18,12 +18,13 @@
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
+use arrow::array::Array;
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result, not_impl_err};
+use datafusion_common::{Column, DFSchema, Result, ScalarValue, not_impl_err};
 use datafusion_expr::expr::{
-    AggregateFunction, Between, BinaryExpr, Exists, HigherOrderFunction, InSubquery,
-    ScalarFunction, SetComparison, Sort,
+    AggregateFunction, Between, BinaryExpr, Cast, Exists, HigherOrderFunction,
+    InSubquery, ScalarFunction, SetComparison, Sort, TryCast,
 };
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
@@ -31,6 +32,11 @@ use datafusion_expr::{
 };
 
 use super::Unparser;
+
+/// How each refusal of an `= ANY` or `<> ALL` over an array starts. Do not change it:
+/// `datafusion-table-providers` looks for this text and then evaluates the plan in
+/// DataFusion. With another text the query fails there. What follows it can change.
+pub(super) const ARRAY_COMPARISON_REFUSAL: &str = "= ANY or <> ALL over an array";
 
 /// The node that an expression belongs to, and the nodes around the subquery it is in.
 struct Scope<'a> {
@@ -78,7 +84,9 @@ pub(super) fn check_plan(unparser: &Unparser, plan: &LogicalPlan) -> Result<()> 
     if unparser.dialect.is_datafusion() {
         return Ok(());
     }
-    Origins::new(unparser).find_in_plan(plan, None)
+    let mut origins = Origins::new(unparser);
+    origins.find_in_plan(plan, None)?;
+    origins.finish()
 }
 
 /// [`check_plan`] for an expression without a plan. Its columns count as columns of a table.
@@ -86,7 +94,9 @@ pub(super) fn check_expr(unparser: &Unparser, expr: &Expr) -> Result<()> {
     if unparser.dialect.is_datafusion() {
         return Ok(());
     }
-    Origins::new(unparser).find_in_expr(expr, None)
+    let mut origins = Origins::new(unparser);
+    origins.find_in_expr(expr, None)?;
+    origins.finish()
 }
 
 struct Origins<'u> {
@@ -99,6 +109,10 @@ struct Origins<'u> {
     /// Nodes with every expression checked, by address. A column that is not found leads
     /// back to a node around it.
     all: HashSet<usize>,
+    /// Whether there is an `x = ANY (array)`.
+    has_comparison: bool,
+    /// What has no SQL for the engine, anywhere in the plan.
+    unwritable: Option<&'static str>,
 }
 
 impl<'u> Origins<'u> {
@@ -108,7 +122,54 @@ impl<'u> Origins<'u> {
             followed: HashSet::new(),
             rows: HashSet::new(),
             all: HashSet::new(),
+            has_comparison: false,
+            unwritable: None,
         }
+    }
+
+    /// Refuses a comparison beside something that has no SQL. The error of that alone does
+    /// not say that DataFusion can evaluate the plan.
+    fn finish(self) -> Result<()> {
+        match self.unwritable {
+            Some(what) if self.has_comparison => not_impl_err!(
+                "{ARRAY_COMPARISON_REFUSAL} in a query with {what}, which has no SQL for this engine"
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    fn unwritable(&self, expr: &Expr) -> Result<Option<&'static str>> {
+        let writes = |name, args: &[Expr]| {
+            self.unparser
+                .dialect
+                .array_function_is_equivalent(name, args)
+        };
+        Ok(match expr {
+            Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })
+                if has_array(field.data_type()) =>
+            {
+                Some("a cast to an array")
+            }
+            Expr::Literal(value, _)
+                if holds_empty_array(value)? && !writes("make_array", &[]) =>
+            {
+                Some("an empty array")
+            }
+            Expr::ScalarFunction(ScalarFunction { func, args })
+                if func.name() == "make_array"
+                    && args.is_empty()
+                    && !writes("make_array", &[]) =>
+            {
+                Some("an empty array")
+            }
+            Expr::ScalarFunction(ScalarFunction { func, .. })
+                if func.name() == "generate_series"
+                    && !writes("generate_series", &[]) =>
+            {
+                Some("generate_series as an array")
+            }
+            _ => None,
+        })
     }
 
     fn find_in_plan(
@@ -135,8 +196,18 @@ impl<'u> Origins<'u> {
                 && func.name() == "array_eq_any"
                 && let Some(array) = args.first()
             {
+                self.has_comparison = true;
+                let dialect = self.unparser.dialect;
+                if !dialect.array_function_is_equivalent(func.name(), args) {
+                    return not_impl_err!(
+                        "{ARRAY_COMPARISON_REFUSAL}, which this engine is not known to have"
+                    );
+                }
                 self.check_nesting(array, scope)?;
                 self.check(array, scope)?;
+            }
+            if self.unwritable.is_none() {
+                self.unwritable = self.unwritable(e)?;
             }
             if let Some(subquery) = subquery_of(e) {
                 self.find_in_plan(&subquery.subquery, scope)?;
@@ -183,7 +254,7 @@ impl<'u> Origins<'u> {
         if !self.unparser.dialect.supports_any_over_nested_arrays()
             && self.data_type(array, scope)?.is_some_and(is_nested)
         {
-            return not_impl_err!("= ANY or <> ALL over an array of arrays");
+            return not_impl_err!("{ARRAY_COMPARISON_REFUSAL} of arrays");
         }
         Ok(())
     }
@@ -489,7 +560,7 @@ impl<'u> Origins<'u> {
 
 fn refuse(name: &str) -> Result<()> {
     not_impl_err!(
-        "= ANY or <> ALL over an array that is made with {name}, which can return another array in the engine that this SQL is for"
+        "{ARRAY_COMPARISON_REFUSAL} that is made with {name}, which can have another result in the engine that this SQL is for"
     )
 }
 
@@ -514,6 +585,32 @@ fn has_one_order(data_type: &DataType) -> bool {
                 || matches!(t, DataType::Boolean | DataType::Null)
         }
     }
+}
+
+fn holds_empty_array(value: &ScalarValue) -> Result<bool> {
+    let array: &dyn Array = match value {
+        ScalarValue::List(a) => a.as_ref(),
+        ScalarValue::LargeList(a) => a.as_ref(),
+        ScalarValue::FixedSizeList(a) => a.as_ref(),
+        ScalarValue::ListView(a) => a.as_ref(),
+        ScalarValue::LargeListView(a) => a.as_ref(),
+        _ => return Ok(false),
+    };
+    if array.is_null(0) {
+        return Ok(false);
+    }
+    let elements = ScalarValue::convert_array_to_scalar_vec(array)?;
+    for element in elements.into_iter().flatten() {
+        if element.is_empty() {
+            return Ok(true);
+        }
+        for value in &element {
+            if holds_empty_array(value)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn has_array(data_type: &DataType) -> bool {

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::vec;
 
 use super::Unparser;
-use super::array_origin;
+use super::array_origin::{self, ARRAY_COMPARISON_REFUSAL};
 use super::dialect::{DistinctFromStyle, FloatLiteralStyle, IntervalStyle};
 use super::precedence::{
     binary, is_redundant_nesting, negate, operand_of, postfix_operand, predicate_operand,
@@ -230,14 +230,11 @@ impl Unparser<'_> {
                         // array, and only DataFusion has a function for it.
                         if !matches!(array, Expr::ScalarSubquery(_)) {
                             self.eq_any_to_sql(array, element)
-                        } else if self
-                            .dialect
-                            .array_function_is_equivalent(func_name, args)
-                        {
+                        } else if self.dialect.is_datafusion() {
                             self.scalar_function_to_sql(func_name, args)
                         } else {
                             not_impl_err!(
-                                "= ANY or <> ALL over the array of a scalar subquery"
+                                "{ARRAY_COMPARISON_REFUSAL} that is a scalar subquery"
                             )
                         }
                     }
