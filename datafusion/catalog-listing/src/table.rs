@@ -610,7 +610,10 @@ impl TableProvider for ListingTable {
             state.execution_props(),
             &partitioned_file_lists,
         )?;
+        // Files that are grouped by partition stay so: the partitioning declared below
+        // needs all files of a partition value in one group.
         let split_file_groups_by_statistics = declared_output_partitioning.is_none()
+            && !partitioned_by_file_group
             && state
                 .config_options()
                 .execution

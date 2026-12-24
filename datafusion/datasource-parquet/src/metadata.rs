@@ -20,19 +20,24 @@
 
 use crate::file_format::ObjectStoreFetch;
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
-use arrow::array::{Array, ArrayRef, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{and, sum};
-use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Schema,
+    SchemaRef, TimeUnit,
+};
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
-    internal_datafusion_err,
+    exec_err, internal_datafusion_err,
 };
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
 };
+use datafusion_expr::ColumnarValue;
+use datafusion_expr_common::casts::cast_adds_utc_offset;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -45,8 +50,8 @@ use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::async_reader::ObjectVersionType;
 use parquet::arrow::{parquet_column, parquet_to_arrow_schema};
 use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-    RowGroupMetaData, SortingColumn,
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+    ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::SchemaDescriptor;
@@ -550,6 +555,7 @@ impl<'a> DFParquetMetadata<'a> {
         statistics.num_rows = Precision::Exact(num_rows);
 
         let file_metadata = metadata.file_metadata();
+        let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
         let mut physical_file_schema = parquet_to_arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
@@ -582,6 +588,13 @@ impl<'a> DFParquetMetadata<'a> {
                         file_metadata.schema_descr(),
                     ) {
                         Ok(stats_converter) => {
+                            // A missing count is zero only for writers that omitted
+                            // zero counts; otherwise it stays unknown, so file
+                            // statistics never report a guessed exact zero.
+                            let stats_converter = stats_converter
+                                .with_missing_null_counts_as_zero(
+                                    missing_null_counts_as_zero,
+                                );
                             let mut accumulators = StatisticsAccumulators {
                                 min_accs: &mut min_accs,
                                 max_accs: &mut max_accs,
@@ -591,15 +604,21 @@ impl<'a> DFParquetMetadata<'a> {
                                 column_byte_sizes: &mut column_byte_sizes,
                                 distinct_counts_array: &mut distinct_counts_array,
                             };
-                            summarize_column_statistics(
+                            if let Err(e) = summarize_column_statistics(
                                 logical_file_schema,
                                 &mut accumulators,
                                 idx,
                                 &stats_converter,
                                 row_groups_metadata,
                                 num_rows,
-                            )
-                            .ok();
+                            ) {
+                                // The file can store the column as another type than
+                                // the table. Nothing is known about it then: the NULL
+                                // that the accumulators start with is not a bound.
+                                debug!("Failed to summarize column statistics: {e}");
+                                min_accs[idx] = None;
+                                max_accs[idx] = None;
+                            }
                         }
                         Err(e) => {
                             debug!("Failed to create statistics converter: {e}");
@@ -752,11 +771,46 @@ fn summarize_column_statistics(
     num_rows: usize,
 ) -> Result<()> {
     let parquet_index = stats_converter.parquet_column_index();
+    let arrow_field = logical_file_schema.field(logical_schema_index);
+    let file_type =
+        min_max_aggregate_data_type(stats_converter.arrow_field().data_type());
+    let table_type = min_max_aggregate_data_type(arrow_field.data_type());
+    let same_values = match (file_type, table_type) {
+        (DataType::Timestamp(file_unit, _), DataType::Timestamp(table_unit, _)) => {
+            file_unit == table_unit
+        }
+        _ => file_type == table_type,
+    };
+    // The scan casts the values of the file to the type of the table. A cast that keeps
+    // their order casts the bounds of the file to the bounds of the column.
+    let cast = !same_values;
+    if cast
+        && !cast_keeps_order(
+            stats_converter.arrow_field().data_type(),
+            arrow_field.data_type(),
+        )
+    {
+        return exec_err!("the file stores {table_type} as {file_type}");
+    }
+    let table_bounds = |bounds: ArrayRef| -> Result<ArrayRef> {
+        if !cast {
+            return Ok(bounds);
+        }
+        check_decimal_precision(&bounds)?;
+        ColumnarValue::Array(bounds)
+            .cast_to(table_type, None)?
+            .into_array(row_groups_metadata.len())
+    };
+    // The accumulators ignore time zones, so they would take the value without the offset.
+    if cast_adds_utc_offset(file_type, table_type) {
+        accumulators.max_accs[logical_schema_index] = None;
+        accumulators.min_accs[logical_schema_index] = None;
+    }
 
-    if let Some(max_acc) = &mut accumulators.max_accs[logical_schema_index] {
+    if accumulators.max_accs[logical_schema_index].is_some() {
         accumulators.is_max_value_exact[logical_schema_index] = summarize_bound(
-            max_acc,
-            &stats_converter.row_group_maxes(row_groups_metadata)?,
+            &mut accumulators.max_accs[logical_schema_index],
+            &table_bounds(stats_converter.row_group_maxes(row_groups_metadata)?)?,
             parquet_index,
             row_groups_metadata,
             ParquetStatistics::max_is_exact,
@@ -764,10 +818,10 @@ fn summarize_column_statistics(
         )?;
     }
 
-    if let Some(min_acc) = &mut accumulators.min_accs[logical_schema_index] {
+    if accumulators.min_accs[logical_schema_index].is_some() {
         accumulators.is_min_value_exact[logical_schema_index] = summarize_bound(
-            min_acc,
-            &stats_converter.row_group_mins(row_groups_metadata)?,
+            &mut accumulators.min_accs[logical_schema_index],
+            &table_bounds(stats_converter.row_group_mins(row_groups_metadata)?)?,
             parquet_index,
             row_groups_metadata,
             ParquetStatistics::min_is_exact,
@@ -778,10 +832,11 @@ fn summarize_column_statistics(
     accumulators.null_counts_array[logical_schema_index] =
         summarize_null_counts(stats_converter, row_groups_metadata)?;
 
-    accumulators.distinct_counts_array[logical_schema_index] =
-        summarize_distinct_counts(parquet_index, row_groups_metadata);
+    if !cast || cast_keeps_values_apart(file_type, table_type) {
+        accumulators.distinct_counts_array[logical_schema_index] =
+            summarize_distinct_counts(parquet_index, row_groups_metadata);
+    }
 
-    let arrow_field = logical_file_schema.field(logical_schema_index);
     accumulators.column_byte_sizes[logical_schema_index] = compute_arrow_column_size(
         arrow_field.data_type(),
         row_groups_metadata,
@@ -792,6 +847,98 @@ fn summarize_column_statistics(
     Ok(())
 }
 
+/// Fails if a decimal has more digits than its type allows. The cast to a wider decimal
+/// does not check for overflow, so such a value can wrap around or panic.
+fn check_decimal_precision(values: &ArrayRef) -> Result<()> {
+    match values.data_type() {
+        DataType::Decimal32(precision, _) => values
+            .as_primitive::<Decimal32Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal64(precision, _) => values
+            .as_primitive::<Decimal64Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal128(precision, _) => values
+            .as_primitive::<Decimal128Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal256(precision, _) => values
+            .as_primitive::<Decimal256Type>()
+            .validate_decimal_precision(*precision)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether a cast from `from` to `to` keeps the order of all values, so that the cast
+/// of a minimum or maximum is the minimum or maximum of the cast values.
+fn cast_keeps_order(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    match (from, to) {
+        (from, to) if from.is_integer() && to.is_integer() => {
+            from.primitive_width() < to.primitive_width()
+                && (from.is_unsigned_integer() || to.is_signed_integer())
+        }
+        (from, Float32 | Float64) if from.is_integer() => true,
+        (Date32, Timestamp(_, None)) => true,
+        (Timestamp(from_unit, from_tz), Timestamp(to_unit, to_tz)) => {
+            from_unit < to_unit && from_tz == to_tz
+        }
+        (
+            Decimal32(from_precision, from_scale)
+            | Decimal64(from_precision, from_scale)
+            | Decimal128(from_precision, from_scale)
+            | Decimal256(from_precision, from_scale),
+            Decimal32(to_precision, to_scale)
+            | Decimal64(to_precision, to_scale)
+            | Decimal128(to_precision, to_scale)
+            | Decimal256(to_precision, to_scale),
+        ) => {
+            let integer_digits =
+                |precision: u8, scale: i8| precision as i16 - scale as i16;
+            from_scale <= to_scale
+                && integer_digits(*from_precision, *from_scale)
+                    <= integer_digits(*to_precision, *to_scale)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a cast from `from` to `to` that keeps the order also keeps different values
+/// different. An integer with more bits than the mantissa of a float is rounded.
+fn cast_keeps_values_apart(from: &DataType, to: &DataType) -> bool {
+    match to {
+        DataType::Float32 => from.primitive_width() <= Some(2),
+        DataType::Float64 => from.primitive_width() <= Some(4),
+        _ => true,
+    }
+}
+
+/// Whether a row group statistics entry without a `null_count` means zero.
+///
+/// parquet-rs before 53.1.0 left out `null_count` when it was zero
+/// (<https://github.com/apache/arrow-rs/pull/6490>), so for those writers a
+/// missing count is zero. For any other writer, or an unparsable `created_by`,
+/// it is unknown.
+pub(crate) fn missing_null_counts_are_zero(file_metadata: &FileMetaData) -> bool {
+    let Some((writer, version)) = file_metadata
+        .created_by()
+        .and_then(|created_by| created_by.split_once(" version "))
+    else {
+        return false;
+    };
+    let mut parts = version.split(['.', ' ', '-']).map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match writer {
+        "parquet-rs" => (major, minor) < (53, 1),
+        // DataFusion 42.1.0 was the first release to require parquet >= 53.1.0.
+        // A 42.0.x build may have resolved a newer parquet, but such a writer
+        // never omits a count, so a missing count still means zero.
+        "datafusion" => (major, minor) < (42, 1),
+        _ => false,
+    }
+}
+
 /// Feed a column's per-row-group min or max `values` into `acc` and decide
 /// whether the resulting bound is exact across all row groups.
 ///
@@ -799,13 +946,41 @@ fn summarize_column_statistics(
 /// parquet statistics. `row_group_exactness` rebuilds the exactness as a Boolean
 /// array and is only called for the rare case where row groups disagree.
 fn summarize_bound<A: Accumulator>(
-    acc: &mut A,
+    acc: &mut Option<A>,
     values: &ArrayRef,
     parquet_index: Option<usize>,
     row_groups_metadata: &[RowGroupMetaData],
     is_exact: impl Fn(&ParquetStatistics) -> bool,
     row_group_exactness: impl FnOnce() -> Result<BooleanArray>,
 ) -> Result<Option<bool>> {
+    // A NULL converted bound can mean missing statistics, not just all-NULL
+    // data. Ignoring it in MIN/MAX would let another row group's exact endpoint
+    // incorrectly establish an exact bound for the whole file. Drop this bound
+    // unless the row group is empty or is proven to contain only NULLs.
+    if values.null_count() > 0
+        && parquet_index.is_some_and(|column_index| {
+            row_groups_metadata
+                .iter()
+                .enumerate()
+                .any(|(index, group)| {
+                    if values.is_valid(index) || group.num_rows() == 0 {
+                        return false;
+                    }
+                    let column = group.column(column_index);
+                    let all_null = column
+                        .statistics()
+                        .and_then(|stats| stats.null_count_opt())
+                        .is_some_and(|nulls| nulls == column.num_values() as u64);
+                    !all_null
+                })
+        })
+    {
+        *acc = None;
+        return Ok(None);
+    }
+    let Some(acc) = acc.as_mut() else {
+        return Ok(None);
+    };
     acc.update_batch(&[Arc::clone(values)])?;
 
     Ok(
@@ -1330,10 +1505,12 @@ mod tests {
         );
     }
 
-    mod ndv_tests {
+    mod statistics_tests {
         use super::*;
         use arrow::datatypes::Field;
-        use parquet::basic::Type as PhysicalType;
+        use parquet::basic::{
+            LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
+        };
         use parquet::file::metadata::ColumnChunkMetaData;
         use parquet::file::reader::{FileReader, SerializedFileReader};
         use parquet::file::statistics::Statistics as ParquetStatistics;
@@ -1413,6 +1590,80 @@ mod tests {
             );
 
             ParquetMetaData::new(file_meta, row_groups)
+        }
+
+        #[test]
+        fn test_statistics_preserve_missing_null_counts() {
+            let schema_descr = create_schema_descr(1);
+            let arrow_schema = create_arrow_schema(1);
+            for (null_counts, expected) in [
+                (vec![None], Precision::Absent),
+                (vec![Some(0), None], Precision::Inexact(0)),
+                (vec![Some(2), None], Precision::Inexact(2)),
+                (vec![Some(0), Some(0)], Precision::Exact(0)),
+            ] {
+                let row_groups = null_counts
+                    .into_iter()
+                    .map(|null_count| {
+                        create_row_group_with_stats(
+                            &schema_descr,
+                            vec![Some(ParquetStatistics::int32(
+                                Some(1),
+                                Some(10),
+                                None,
+                                null_count,
+                                false,
+                            ))],
+                            10,
+                        )
+                    })
+                    .collect();
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), row_groups);
+                let statistics = DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &arrow_schema,
+                )
+                .unwrap();
+                assert_eq!(statistics.column_statistics[0].null_count, expected);
+            }
+        }
+
+        #[test]
+        fn test_missing_null_counts_are_zero_by_writer() {
+            for (created_by, expected) in [
+                (Some("parquet-rs version 53.0.0"), true),
+                (Some("parquet-rs version 52.2.0"), true),
+                (Some("parquet-rs version 53.0.0-SNAPSHOT"), true),
+                (Some("parquet-rs version 53.1.0"), false),
+                (Some("parquet-rs version 54.0.0"), false),
+                (Some("datafusion version 42.0.0"), true),
+                (Some("datafusion version 42.1.0"), false),
+                (Some("datafusion version 56.0.0"), false),
+                (Some("parquet-mr version 1.13.1 (build abc)"), false),
+                (Some("parquet-cpp-arrow version 53.0.0"), false),
+                (Some("impala version 4.0.0"), false),
+                (Some("parquet-rs 53.0.0"), false),
+                (Some("parquet-rs version unknown"), false),
+                (Some("parquet-rs version 53"), false),
+                (Some("custom writer"), false),
+                (Some(""), false),
+                (None, false),
+            ] {
+                let file_metadata = FileMetaData::new(
+                    1,
+                    0,
+                    created_by.map(str::to_owned),
+                    None,
+                    create_schema_descr(1),
+                    None,
+                );
+                assert_eq!(
+                    missing_null_counts_are_zero(&file_metadata),
+                    expected,
+                    "created_by: {created_by:?}"
+                );
+            }
         }
 
         #[test]
@@ -1530,6 +1781,140 @@ mod tests {
                 result.column_statistics[0].distinct_count,
                 Precision::Exact(42)
             );
+        }
+
+        #[test]
+        fn test_column_of_another_type() {
+            // Two microseconds of the same millisecond
+            let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
+                .with_logical_type(Some(LogicalType::timestamp(
+                    false,
+                    ParquetTimeUnit::MICROS,
+                )))
+                .build()
+                .unwrap();
+            let schema = SchemaType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(column)])
+                .build()
+                .unwrap();
+            let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+            let statistics = |unit, zone: Option<&str>, min, max| {
+                let stats = ParquetStatistics::int64(min, max, Some(2), Some(0), false);
+                let row_group =
+                    create_row_group_with_stats(&schema_descr, vec![Some(stats)], 2);
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), vec![row_group]);
+                let table_type = DataType::Timestamp(unit, zone.map(Into::into));
+                let table = Schema::new(vec![Field::new("b", table_type, true)]);
+                DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(table),
+                )
+                .unwrap()
+                .column_statistics
+                .remove(0)
+            };
+
+            for zone in [None, Some("UTC"), Some("+02:00")] {
+                for (min, max) in [(Some(1), Some(2)), (None, None)] {
+                    let same = statistics(TimeUnit::Microsecond, zone, min, max);
+                    assert_eq!(same.null_count, Precision::Exact(0));
+                    assert_eq!(same.distinct_count, Precision::Exact(2));
+
+                    let other = statistics(TimeUnit::Millisecond, zone, min, max);
+                    assert_eq!(other, ColumnStatistics::new_unknown());
+                }
+            }
+        }
+
+        #[test]
+        fn test_cast_statistics() {
+            let statistics = |logical_type: Option<LogicalType>, table, min, max| {
+                let (scale, precision) = match &logical_type {
+                    Some(LogicalType::Decimal(decimal)) => {
+                        (decimal.scale, decimal.precision)
+                    }
+                    _ => (-1, -1),
+                };
+                let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
+                    .with_logical_type(logical_type)
+                    .with_scale(scale)
+                    .with_precision(precision)
+                    .build()
+                    .unwrap();
+                let schema = SchemaType::group_type_builder("schema")
+                    .with_fields(vec![Arc::new(column)])
+                    .build()
+                    .unwrap();
+                let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+                let stats = ParquetStatistics::int64(min, max, Some(2), Some(1), false);
+                let row_group =
+                    create_row_group_with_stats(&schema_descr, vec![Some(stats)], 3);
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), vec![row_group]);
+                let table = Schema::new(vec![Field::new("b", table, true)]);
+                DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(table),
+                )
+                .unwrap()
+                .column_statistics
+                .remove(0)
+            };
+            let millis = || Some(LogicalType::timestamp(false, ParquetTimeUnit::MILLIS));
+            let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+
+            let stats = statistics(millis(), nanos.clone(), Some(1), Some(2));
+            assert_eq!(
+                stats.min_value,
+                Precision::Exact(ScalarValue::TimestampNanosecond(Some(1_000_000), None))
+            );
+            assert_eq!(
+                stats.max_value,
+                Precision::Exact(ScalarValue::TimestampNanosecond(Some(2_000_000), None))
+            );
+            assert_eq!(stats.null_count, Precision::Exact(1));
+            assert_eq!(stats.distinct_count, Precision::Exact(2));
+
+            // The scan fails on a value that the type of the table cannot hold
+            let stats = statistics(millis(), nanos, Some(1), Some(i64::MAX));
+            assert_eq!(stats, ColumnStatistics::new_unknown());
+
+            // A decimal is cast unless a value has more digits than the file declares
+            let decimal = |precision| Some(LogicalType::decimal(2, precision));
+            let table = DataType::Decimal64(18, 4);
+            let stats = statistics(decimal(16), table.clone(), Some(-1), Some(100));
+            assert_eq!(
+                (stats.min_value, stats.max_value),
+                (
+                    Precision::Exact(ScalarValue::Decimal64(Some(-100), 18, 4)),
+                    Precision::Exact(ScalarValue::Decimal64(Some(10_000), 18, 4))
+                )
+            );
+            let too_long = 1_000_000_000_000_000_000;
+            for (min, max) in [(1, too_long), (-too_long, 1)] {
+                let stats = statistics(decimal(16), table.clone(), Some(min), Some(max));
+                assert_eq!(stats, ColumnStatistics::new_unknown());
+                let table = DataType::Decimal32(9, 2);
+                let stats = statistics(decimal(9), table, Some(min), Some(max));
+                assert_eq!(stats, ColumnStatistics::new_unknown());
+            }
+
+            // Two integers that round to the same float
+            let two_pow_53 = 9_007_199_254_740_992;
+            let stats = statistics(
+                None,
+                DataType::Float64,
+                Some(two_pow_53),
+                Some(two_pow_53 + 1),
+            );
+            let bound = Precision::Exact(ScalarValue::Float64(Some(two_pow_53 as f64)));
+            assert_eq!(stats.min_value, bound);
+            assert_eq!(stats.max_value, bound);
+            assert_eq!(stats.distinct_count, Precision::Absent);
+
+            let stats = statistics(None, DataType::Int32, Some(1), Some(2));
+            assert_eq!(stats, ColumnStatistics::new_unknown());
         }
 
         #[test]
@@ -1725,6 +2110,108 @@ mod tests {
                 result.column_statistics[2].distinct_count,
                 Precision::Exact(100)
             );
+        }
+
+        #[test]
+        fn test_min_max_require_complete_row_group_bounds() {
+            let known =
+                || ParquetStatistics::int32(Some(1), Some(3), None, Some(0), false);
+            let exact = |v| Precision::Exact(ScalarValue::Int32(Some(v)));
+            let cases = [
+                (None, 3, Precision::Absent, Precision::Absent),
+                (
+                    Some(ParquetStatistics::int32(
+                        None,
+                        Some(6),
+                        None,
+                        Some(0),
+                        false,
+                    )),
+                    3,
+                    Precision::Absent,
+                    exact(6),
+                ),
+                (
+                    Some(ParquetStatistics::int32(
+                        Some(4),
+                        None,
+                        None,
+                        Some(0),
+                        false,
+                    )),
+                    3,
+                    exact(1),
+                    Precision::Absent,
+                ),
+                (
+                    Some(ParquetStatistics::int32(None, None, None, None, false)),
+                    3,
+                    Precision::Absent,
+                    Precision::Absent,
+                ),
+                (
+                    Some(ParquetStatistics::int32(None, None, None, Some(2), false)),
+                    3,
+                    Precision::Absent,
+                    Precision::Absent,
+                ),
+                // Empty and proven all-NULL row groups do not contribute extrema.
+                (None, 0, exact(1), exact(3)),
+                (
+                    Some(ParquetStatistics::int32(None, None, None, Some(3), false)),
+                    3,
+                    exact(1),
+                    exact(3),
+                ),
+                (
+                    Some(ParquetStatistics::int32(
+                        Some(4),
+                        Some(6),
+                        None,
+                        Some(0),
+                        false,
+                    )),
+                    3,
+                    exact(1),
+                    exact(6),
+                ),
+            ];
+            for (other, rows, expected_min, expected_max) in cases {
+                for reverse in [false, true] {
+                    let schema_descr = create_schema_descr(1);
+                    let arrow_schema = create_arrow_schema(1);
+                    let mut groups = vec![
+                        create_row_group_with_stats(
+                            &schema_descr,
+                            vec![Some(known())],
+                            3,
+                        ),
+                        create_row_group_with_stats(
+                            &schema_descr,
+                            vec![other.clone()],
+                            rows,
+                        ),
+                    ];
+                    if reverse {
+                        groups.reverse();
+                    }
+                    let metadata = create_parquet_metadata(schema_descr, groups);
+                    let stats = DFParquetMetadata::statistics_from_parquet_metadata(
+                        &metadata,
+                        &arrow_schema,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        stats.column_statistics[0].min_value, expected_min,
+                        "other={other:?}, rows={rows}, reverse={reverse}"
+                    );
+                    assert_eq!(
+                        stats.column_statistics[0].max_value, expected_max,
+                        "other={other:?}, rows={rows}, reverse={reverse}"
+                    );
+                    assert_eq!(stats.num_rows, Precision::Exact((3 + rows) as usize));
+                }
+            }
         }
 
         #[test]
