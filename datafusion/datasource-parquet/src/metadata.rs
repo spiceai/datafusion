@@ -1953,7 +1953,7 @@ mod tests {
                 for (min, max) in [(Some(1), Some(2)), (None, None)] {
                     let same = statistics(TimeUnit::Microsecond, zone, min, max);
                     assert_eq!(same.null_count, Precision::Exact(0));
-                    assert_eq!(same.distinct_count, Precision::Exact(2));
+                    assert_eq!(same.distinct_count, Precision::Inexact(2));
 
                     let other = statistics(TimeUnit::Millisecond, zone, min, max);
                     assert_eq!(other, ColumnStatistics::new_unknown());
@@ -2008,7 +2008,7 @@ mod tests {
                 Precision::Exact(ScalarValue::TimestampNanosecond(Some(2_000_000), None))
             );
             assert_eq!(stats.null_count, Precision::Exact(1));
-            assert_eq!(stats.distinct_count, Precision::Exact(2));
+            assert_eq!(stats.distinct_count, Precision::Inexact(2));
 
             // The scan fails on a value that the type of the table cannot hold
             let stats = statistics(millis(), nanos, Some(1), Some(i64::MAX));
