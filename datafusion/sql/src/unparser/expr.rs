@@ -107,13 +107,8 @@ impl Unparser<'_> {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == 0
             {
-                let has_array_comparison = array_origin::check_expr(self, expr)?;
-                let sql = self.with_own_render_state().render_expr_to_sql(expr);
-                return if has_array_comparison {
-                    sql.map_err(array_origin::refusal_beside_comparison)
-                } else {
-                    sql
-                };
+                array_origin::check_expr(self, expr)?;
+                return self.with_own_render_state().render_expr_to_sql(expr);
             }
             self.render_expr_to_sql(expr)
         })

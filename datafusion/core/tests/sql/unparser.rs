@@ -37,6 +37,7 @@ use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_expr::Expr;
 use datafusion_sql::unparser::dialect::{
     BigQueryDialect, CustomDialectBuilder, DefaultDialect, Dialect, DuckDBDialect,
@@ -1854,8 +1855,8 @@ async fn any_over_an_array_is_refused_unless_the_engine_is_known_to_have_it() ->
     Ok(())
 }
 
-/// Every refusal of a plan with such a comparison has the text, also when something beside
-/// the comparison has no SQL.
+/// Every refusal of the guard has the text. An error of something beside the comparison does
+/// not: see `a_node_without_sql_beside_an_array_comparison_is_not_a_refusal`.
 #[tokio::test]
 async fn refusals_of_array_comparisons_have_the_text_that_callers_look_for() -> Result<()>
 {
@@ -1906,7 +1907,7 @@ async fn refusals_of_array_comparisons_have_the_text_that_callers_look_for() -> 
             "SELECT array_eq_any([true, false], array_has(a, CAST(random() AS BIGINT))) AS r FROM t",
             &both[1..],
         ),
-        ("SELECT x = ANY(a) AS r, a::VARCHAR[] AS s FROM t", both),
+        ("SELECT x = ANY(a::INT[]) AS r FROM t", both),
         // Also without a comparison, for what this dialect alone refuses.
         ("SELECT [] AS s", &both[1..]),
         ("SELECT generate_series(1, x) AS s FROM t", &both[1..]),
@@ -1925,6 +1926,83 @@ async fn refusals_of_array_comparisons_have_the_text_that_callers_look_for() -> 
             let error = error.strip_backtrace();
             assert!(
                 error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON),
+                "{query}\n{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Federation asks whether each node of a plan has SQL, and stops at a refusal. A node that has
+/// no SQL on its own is not one: the plan above it can have SQL, and is pushed down whole.
+#[tokio::test]
+async fn a_node_without_sql_beside_an_array_comparison_is_not_a_refusal() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, a BIGINT[]) AS VALUES (1, 1, [1, NULL]), (2, 3, [2]), (3, 3, [3, 4])")
+        .await?
+        .collect()
+        .await?;
+    let duckdb = DuckDBDialect::new();
+    let dialects: [&dyn Dialect; 3] =
+        [&DefaultDialect {}, &duckdb, &PostgreSqlDialect {}];
+    for (query, node_without_sql) in [
+        ("SELECT unnest(a) AS u FROM t WHERE x = ANY(a)", "Unnest: "),
+        (
+            "SELECT id, unnest(a) AS u FROM t WHERE x <> ALL(a)",
+            "Unnest: ",
+        ),
+        (
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE t.x = ANY(s.a))",
+            "Subquery:",
+        ),
+        (
+            "SELECT id, (SELECT max(s.id) FROM t s WHERE s.x = t.x AND s.x = ANY(s.a)) AS m FROM t",
+            "Subquery:",
+        ),
+    ] {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        for dialect in dialects {
+            let unparser = Unparser::new(dialect);
+            let sql = unparser.plan_to_sql(&plan)?.to_string();
+            if dialect.is_datafusion() {
+                assert_eq!(
+                    sorted_lines(&ctx, &sql).await?,
+                    sorted_lines(&ctx, query).await?,
+                    "{sql}"
+                );
+            }
+            let mut without_sql = vec![];
+            plan.apply_with_subqueries(|node| {
+                if let Err(error) = unparser.plan_to_sql(node) {
+                    let error = error.strip_backtrace();
+                    assert!(
+                        !error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON),
+                        "{query}\n{}\n{error}",
+                        node.display()
+                    );
+                    without_sql.push(node.display().to_string());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(without_sql.len(), 1, "{query}\n{without_sql:?}");
+            assert!(
+                without_sql[0].starts_with(node_without_sql),
+                "{without_sql:?}"
+            );
+        }
+    }
+    // A cast to an array has no SQL. It is a refusal where it makes the array.
+    for (query, is_refusal) in [
+        ("SELECT x = ANY(a) AS r, a::VARCHAR[] AS s FROM t", false),
+        ("SELECT x = ANY(a::INT[]) AS r FROM t", true),
+    ] {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        for dialect in &dialects[1..] {
+            let error = Unparser::new(*dialect).plan_to_sql(&plan).expect_err(query);
+            let error = error.strip_backtrace();
+            assert_eq!(
+                error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON),
+                is_refusal,
                 "{query}\n{error}"
             );
         }

@@ -23,8 +23,8 @@ use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DataFusionError, Result};
 use datafusion_expr::expr::{
-    AggregateFunction, Between, BinaryExpr, Exists, HigherOrderFunction, InSubquery,
-    ScalarFunction, SetComparison, Sort,
+    AggregateFunction, Between, BinaryExpr, Cast, Exists, HigherOrderFunction,
+    InSubquery, ScalarFunction, SetComparison, Sort, TryCast,
 };
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
@@ -38,25 +38,14 @@ use super::Unparser;
 /// DataFusion. With another text the query fails there. What follows it can change.
 const REFUSAL: &str = "= ANY or <> ALL over an array";
 
-/// The error for a comparison over an array that has no SQL, or for a function of arrays
-/// that has none. `rest` continues the sentence. This is the only way to make one.
+/// The error for a comparison over an array, or a function of arrays, that the SQL for this
+/// engine would evaluate differently or cannot have. `rest` continues the sentence. This is
+/// the only way to make one.
+///
+/// A node that has no SQL on its own, like an `Unnest`, has another error: a caller that asks
+/// about each node of a plan goes on to the node above, which can have SQL.
 pub(super) fn array_refusal(rest: impl Display) -> DataFusionError {
     DataFusionError::NotImplemented(format!("{REFUSAL}{rest}"))
-}
-
-/// Makes the error of anything else in a query with such a comparison a [`array_refusal`] too.
-/// The error alone does not say that DataFusion can evaluate the plan.
-pub(super) fn refusal_beside_comparison(error: DataFusionError) -> DataFusionError {
-    match error.find_root() {
-        DataFusionError::NotImplemented(cause) if !cause.contains(REFUSAL) => {
-            let cause = cause.split(DataFusionError::BACK_TRACE_SEP).next();
-            array_refusal(format_args!(
-                " in a query that has no SQL for this engine: {}",
-                cause.unwrap_or_default()
-            ))
-        }
-        _ => error,
-    }
 }
 
 /// The node that an expression belongs to, and the nodes around the subquery it is in.
@@ -114,19 +103,26 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// What [`check_plan`] found in a plan that it does not refuse.
+pub(super) struct Found {
+    /// Whether there is an `x = ANY (array)`.
+    pub(super) has_comparison: bool,
+    /// Whether the plan is a part of a subquery, and reads a column of the query around it.
+    /// Its SQL has a meaning only there. Known for SQL that DataFusion reads.
+    pub(super) is_correlated: bool,
+}
+
 /// Refuses each `x = ANY (array)` of `plan` whose array the engine can make differently.
-/// Returns whether there is one.
-pub(super) fn check_plan(unparser: &Unparser, plan: &LogicalPlan) -> Result<bool> {
+pub(super) fn check_plan(unparser: &Unparser, plan: &LogicalPlan) -> Result<Found> {
     let mut origins = Origins::new(unparser, Some(plan));
     origins.find_in_plan(plan, None)?;
-    Ok(origins.has_comparison)
+    Ok(origins.found)
 }
 
 /// [`check_plan`] for an expression without a plan. Its columns count as columns of a table.
-pub(super) fn check_expr(unparser: &Unparser, expr: &Expr) -> Result<bool> {
+pub(super) fn check_expr(unparser: &Unparser, expr: &Expr) -> Result<()> {
     let mut origins = Origins::new(unparser, None);
-    origins.find_in_expr(expr, None)?;
-    Ok(origins.has_comparison)
+    origins.find_in_expr(expr, None)
 }
 
 struct Origins<'u> {
@@ -140,8 +136,7 @@ struct Origins<'u> {
     /// Nodes with every expression checked, by address. A column that is not found leads
     /// back to a node around it.
     all: HashSet<usize>,
-    /// Whether there is an `x = ANY (array)`.
-    has_comparison: bool,
+    found: Found,
     /// How many scopes were searched for a column of a query around a subquery.
     #[cfg(test)]
     searched: usize,
@@ -155,7 +150,10 @@ impl<'u> Origins<'u> {
             followed: HashSet::new(),
             rows: HashSet::new(),
             all: HashSet::new(),
-            has_comparison: false,
+            found: Found {
+                has_comparison: false,
+                is_correlated: false,
+            },
             #[cfg(test)]
             searched: 0,
         }
@@ -185,7 +183,7 @@ impl<'u> Origins<'u> {
                 && func.name() == "array_eq_any"
                 && let Some(array) = args.first()
             {
-                self.has_comparison = true;
+                self.found.has_comparison = true;
                 let dialect = self.unparser.dialect;
                 if !dialect.array_function_is_equivalent(func.name(), args) {
                     return Err(array_refusal(
@@ -196,6 +194,12 @@ impl<'u> Origins<'u> {
                     self.check_nesting(array, scope)?;
                     self.check(array, scope)?;
                 }
+            }
+            if let Expr::OuterReferenceColumn(_, column) = e
+                && self.unparser.dialect.is_datafusion()
+                && !is_in_scope(column, scope.and_then(|s| s.outer))?
+            {
+                self.found.is_correlated = true;
             }
             if let Some(subquery) = subquery_of(e) {
                 self.find_in_plan(&subquery.subquery, scope)?;
@@ -316,6 +320,11 @@ impl<'u> Origins<'u> {
             }
             Expr::Between(Between { expr, .. }) => {
                 return refuse_arrays("BETWEEN", &[expr]);
+            }
+            Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })
+                if has_array(field.data_type()) =>
+            {
+                return refuse("CAST");
             }
             Expr::SetComparison(SetComparison { expr, .. }) => {
                 return refuse_arrays("ANY or ALL", &[expr]);
@@ -551,6 +560,22 @@ impl<'u> Origins<'u> {
     }
 }
 
+/// Whether `nearest`, or a scope around it, has `column`.
+fn is_in_scope(column: &Column, nearest: Option<&Scope<'_>>) -> Result<bool> {
+    let mut scope = nearest;
+    while let Some(s) = scope {
+        let inputs = s.node.inputs();
+        // A filter in a scan reads the columns of the table.
+        if inputs.iter().any(|i| i.schema().has_column(column))
+            || inputs.is_empty() && s.schema()?.has_column(column)
+        {
+            return Ok(true);
+        }
+        scope = s.outer;
+    }
+    Ok(false)
+}
+
 fn refuse(name: &str) -> Result<()> {
     Err(array_refusal(format_args!(
         " that is made with {name}, which can have another result in the engine that this SQL is for"
@@ -634,7 +659,7 @@ mod tests {
         let unparser = Unparser::new(&dialect);
         let mut origins = Origins::new(&unparser, Some(&plan));
         origins.find_in_plan(&plan, None)?;
-        assert!(origins.has_comparison);
+        assert!(origins.found.has_comparison);
         Ok(origins.searched)
     }
 
@@ -679,7 +704,7 @@ mod tests {
         };
         assert_eq!(count("\"= ANY or <> ALL over an array"), 1);
         // The function itself, and its calls.
-        assert_eq!(count("array_refusal("), 1 + 13);
+        assert_eq!(count("array_refusal("), 1 + 12);
     }
 
     #[test]

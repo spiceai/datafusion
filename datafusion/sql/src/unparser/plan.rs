@@ -561,18 +561,14 @@ impl Unparser<'_> {
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
         {
-            let has_array_comparison = array_origin::check_plan(self, plan)?;
+            let found = array_origin::check_plan(self, plan)?;
             let mut unparser = self.with_own_render_state();
-            unparser.is_replanned = has_array_comparison && self.dialect.is_datafusion();
+            unparser.is_replanned = found.has_comparison && self.dialect.is_datafusion();
             let _ = unparser
                 .statement_names
                 .set(unparser.statement_names_of(plan)?);
-            let sql = unparser.render_statement(plan);
-            if !has_array_comparison {
-                return sql;
-            }
-            let sql = sql.map_err(array_origin::refusal_beside_comparison)?;
-            if unparser.is_replanned {
+            let sql = unparser.render_statement(plan)?;
+            if unparser.is_replanned && !found.is_correlated {
                 replan::check(plan, &sql)?;
             }
             return Ok(sql);
