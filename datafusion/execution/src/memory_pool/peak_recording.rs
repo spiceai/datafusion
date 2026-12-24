@@ -207,6 +207,11 @@ impl MemoryPool for PeakRecordingPool {
         Ok(())
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        // The total, and so the peak and the drift, stays the same
+        self.inner.transfer(from, to, bytes);
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }
@@ -242,6 +247,9 @@ mod tests {
         a.try_grow(300).unwrap();
         b.try_grow(400).unwrap();
         // Peak of the sum, not the largest single reservation.
+        assert_eq!(recording.peak_reserved(), 700);
+        // A transfer keeps the sum, and so the peak.
+        b.transfer_to(&a, 100).unwrap();
         assert_eq!(recording.peak_reserved(), 700);
 
         a.shrink(300);
