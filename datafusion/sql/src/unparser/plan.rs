@@ -13,6 +13,7 @@ use super::{
         TableRelationBuilder, TableWithJoinsBuilder, is_numbered_alias,
         renumbered_derived_table_alias,
     },
+    expr::reads_null_elements,
     rewrite::{
         TableAliasRewriter, inject_column_aliases_into_subquery, normalize_union_schema,
         remove_dangling_qualifier, requalify_column_onto_derived_table,
@@ -541,6 +542,29 @@ impl Unparser<'_> {
         }
     }
 
+    /// Refuses `ANY` or `ALL` over an array in a plan that also has an array function whose
+    /// NULLs differ in the engine. The array of the comparison can be a column that another
+    /// node computes, also after common subexpressions are extracted, so the function counts
+    /// wherever it is in the plan.
+    fn refuse_null_elements_of_another_engine(&self, plan: &LogicalPlan) -> Result<()> {
+        let mut reads = false;
+        plan.apply_with_subqueries(|node| {
+            node.apply_expressions(|expr| {
+                reads |= expr.exists(|e| Ok(reads_null_elements(e)))?;
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        if reads {
+            plan.apply_with_subqueries(|node| {
+                node.apply_expressions(|expr| {
+                    self.refuse_array_functions_with_other_nulls([expr])?;
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn plan_to_sql(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
         // A top-level rendering gets traversal state of its own.
         //
@@ -560,6 +584,7 @@ impl Unparser<'_> {
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
         {
+            self.refuse_null_elements_of_another_engine(plan)?;
             let unparser = self.with_own_render_state();
             let _ = unparser
                 .statement_names

@@ -31,7 +31,8 @@ use regex::Regex;
 use sqlparser::tokenizer::Span;
 use sqlparser::{
     ast::{
-        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo, WindowFrameBound,
+        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo,
+        WindowFrameBound, helpers::attached_token::AttachedToken,
     },
     keywords::ALL_KEYWORDS,
 };
@@ -449,6 +450,19 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// Whether this function returns a NULL array, and NULL elements, for the same arguments
+    /// as it does here. `ANY` and `ALL` over an array are not written for a query that has
+    /// a function for which this is false.
+    ///
+    /// The default has the functions that differ in DuckDB, so a dialect that wraps
+    /// another one and does not forward this method refuses more, not less.
+    fn array_function_has_same_nulls(&self, func_name: &str) -> bool {
+        !matches!(
+            func_name,
+            "array_concat" | "array_distinct" | "array_intersect" | "array_resize"
+        )
+    }
+
     /// Allows the dialect to override scalar function unparsing if the dialect has specific rules.
     /// Returns None if the default unparsing should be used, or Some(ast::Expr) if there is
     /// a custom implementation for the function.
@@ -833,6 +847,10 @@ impl Dialect for DefaultDialect {
             || identifier.chars().any(|c| c.is_ascii_uppercase());
         if needs_quote { Some('"') } else { None }
     }
+
+    fn array_function_has_same_nulls(&self, _func_name: &str) -> bool {
+        true
+    }
 }
 
 pub struct PostgreSqlDialect {}
@@ -885,7 +903,7 @@ impl Dialect for PostgreSqlDialect {
         args: &[Expr],
     ) -> Result<Option<ast::Expr>> {
         if func_name == "array_has" {
-            return self.array_has_to_sql_any(unparser, args);
+            return self.array_has_to_sql(unparser, args);
         }
 
         if func_name == "round" {
@@ -899,7 +917,10 @@ impl Dialect for PostgreSqlDialect {
 }
 
 impl PostgreSqlDialect {
-    fn array_has_to_sql_any(
+    /// `array_has` is false, and not NULL as `= ANY`, when the element is not found and the
+    /// array has a NULL. `array_positions` has no element then. It also finds a NULL, where
+    /// `array_has` is NULL.
+    fn array_has_to_sql(
         &self,
         unparser: &Unparser,
         args: &[Expr],
@@ -908,7 +929,36 @@ impl PostgreSqlDialect {
             return internal_err!("array_has expected 2 arguments, got {}", args.len());
         };
 
-        unparser.eq_any_to_sql(haystack, needle).map(Some)
+        let positions = function_call(
+            "array_positions",
+            [
+                unparser.expr_to_sql_with_nesting(haystack)?,
+                unparser.expr_to_sql_with_nesting(needle)?,
+            ],
+        );
+        let found = ast::Expr::BinaryOp {
+            left: Box::new(function_call("cardinality", [positions])),
+            op: BinaryOperator::Gt,
+            right: Box::new(ast::Expr::value(ast::Value::Number("0".to_string(), false))),
+        };
+        if matches!(needle, Expr::Literal(value, _) if !value.is_null()) {
+            return Ok(Some(ast::Expr::Nested(Box::new(found))));
+        }
+        if is_volatile_over(needle, &[])? {
+            return not_impl_err!(
+                "array_has with a volatile element in PostgreSQL, which would read the element twice"
+            );
+        }
+        Ok(Some(ast::Expr::Case {
+            case_token: AttachedToken::empty(),
+            end_token: AttachedToken::empty(),
+            operand: None,
+            conditions: vec![ast::CaseWhen {
+                condition: unparser.expr_to_sql(&needle.clone().is_not_null())?,
+                result: found,
+            }],
+            else_result: None,
+        }))
     }
 
     fn round_to_sql_enforce_numeric(
@@ -1176,15 +1226,6 @@ fn duckdb_eq_any(array: &Expr, element: &Expr) -> Result<Expr> {
             "= ANY over a volatile array in DuckDB, which would read the array more than once"
         );
     }
-    // `array_distinct` drops a NULL in DuckDB. It does not change what `= ANY` finds.
-    let array = match array {
-        Expr::ScalarFunction(function)
-            if function.func.name() == "array_distinct" && function.args.len() == 1 =>
-        {
-            &function.args[0]
-        }
-        _ => array,
-    };
     let has_null = array_position_udf()
         .call(vec![array.clone(), lit(ScalarValue::Null)])
         .is_not_null();

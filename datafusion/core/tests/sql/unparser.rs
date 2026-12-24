@@ -1417,7 +1417,6 @@ const EQ_ANY_QUERIES: [&str; 24] = [
     "SELECT id AS r FROM t WHERE NOT (y = ANY(ARRAY[x, 2]))",
     "SELECT id AS r FROM t WHERE NOT (3 = ANY(array_append(ARRAY[id], x)))",
     "SELECT 3 = ANY(array_append(ARRAY[id], 2)) AS r FROM t",
-    "SELECT id AS r FROM t WHERE NOT (3 = ANY(array_distinct(ARRAY[id, NULL])))",
     "SELECT 3 = ANY(coalesce(ARRAY[id, x], ARRAY[1])) AS r FROM t",
     "SELECT 3 = ANY(ARRAY[1, NULL]) AS r FROM t",
     "SELECT y = ANY(ARRAY[x, NULL]) AS r, count(*) AS c FROM t GROUP BY y = ANY(ARRAY[x, NULL])",
@@ -1432,6 +1431,7 @@ const EQ_ANY_QUERIES: [&str; 24] = [
     "SELECT id, CASE WHEN x = ANY(a) THEN 1 ELSE 2 END AS r, x > 1 OR 3 = ANY(a) AND id = 2 AS s FROM t",
     "SELECT count(*) FILTER (WHERE NOT (3 = ANY(a))) AS r, max(1 = ANY(a)) AS s FROM t",
     "SELECT id, (NULL::BIGINT = ANY(a)) AS r FROM t",
+    "SELECT -0.0 = ANY(ARRAY[x * 0.0, NULL]) AS r FROM t",
     // DuckDB has no subquery in the condition of these joins, and plans `= ANY` as one.
     "SELECT l.id AS l, r.id AS r FROM t l LEFT JOIN t r ON l.x = ANY(r.a)",
     "SELECT l.id AS l, r.id AS r FROM t l FULL JOIN t r ON l.id = r.id AND l.x = ANY(r.a)",
@@ -1558,16 +1558,85 @@ async fn eq_any_with_a_null_runs_in_duckdb() -> Result<()> {
     let dialect = DuckDBDialect::new();
     for (query, unparsed, rows) in unparse_eq_any(&ctx, &dialect).await? {
         let rows: Vec<_> = rows.iter().map(|row| row.replace('"', "")).collect();
-        // DuckDB has false for the NULL array in `a`, and PostgreSQL has NULL.
-        // Its `array_distinct` drops a NULL, and it refuses `= ANY` in the joins.
-        if !["ANY(a)", "array_distinct(", " JOIN "]
-            .iter()
-            .any(|text| query.contains(text))
-        {
+        // DuckDB has false for the NULL array in `a`, and PostgreSQL has NULL. It refuses
+        // `= ANY` in the joins.
+        if !["ANY(a)", " JOIN "].iter().any(|text| query.contains(text)) {
             assert_eq!(rows, duckdb(query), "{query}");
         }
         for sql in unparsed {
             assert_eq!(rows, duckdb(&sql), "{query}\n{sql}");
+        }
+    }
+    Ok(())
+}
+
+/// These functions drop a NULL element or a NULL array in DuckDB. The array of a comparison
+/// can be a column that another node of the plan computes, as in the query with two of them
+/// after common subexpressions are extracted.
+#[tokio::test]
+async fn any_over_an_array_with_other_nulls_in_duckdb_is_refused() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, a BIGINT[]) AS VALUES (1, [1, NULL])")
+        .await?
+        .collect()
+        .await?;
+    let refused = [
+        "SELECT id FROM t WHERE NOT (3 = ANY(array_intersect(a, [2, NULL])))",
+        "SELECT id FROM t WHERE NOT (3 = ANY(array_append(array_distinct(a), 4)))",
+        "SELECT 3 = ANY(array_distinct(a)) AS r, 4 = ANY(array_distinct(a)) AS s FROM t",
+        "SELECT 3 = ANY(d) AS r FROM (SELECT array_distinct(a) AS d FROM t LIMIT 1) s",
+        "SELECT 3 = ANY(a || a) AS r FROM t",
+        "SELECT 3 = ANY(array_resize(a, id)) AS r FROM t",
+        "SELECT 3 > ALL(array_distinct(a)) AS r FROM t",
+        "SELECT 3 <> ALL(array_distinct(a)) AS r FROM t",
+        "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE t.id = ANY(array_distinct(s.a)))",
+    ];
+    let written = [
+        "SELECT array_distinct(a) AS r FROM t",
+        "SELECT array_position(array_distinct(a), 1) AS r FROM t",
+        "SELECT 3 = ANY(array_append(a, 4)) AS r FROM t",
+    ];
+    for (query, is_refused) in refused
+        .map(|q| (q, true))
+        .into_iter()
+        .chain(written.map(|q| (q, false)))
+    {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        for plan in [ctx.state().optimize(&plan)?, plan] {
+            Unparser::default().plan_to_sql(&plan)?;
+            let sql = Unparser::new(&DuckDBDialect::new()).plan_to_sql(&plan);
+            let error = sql.err().map(|e| e.strip_backtrace());
+            assert_eq!(
+                error
+                    .as_ref()
+                    .is_some_and(|e| e.contains("with other NULLs")),
+                is_refused,
+                "{query}\n{error:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `array_has` is false beside a NULL, and not NULL as `= ANY`.
+#[tokio::test]
+async fn array_has_in_postgres_is_not_any() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, a BIGINT[]) AS VALUES (1, 1, [1, NULL]), (2, 9, [3, NULL]), (3, NULL, [2]), (4, 2, []), (5, 2, NULL), (6, NULL, [NULL])")
+        .await?
+        .collect()
+        .await?;
+    let unparser = Unparser::new(&PostgreSqlDialect {});
+    for query in [
+        "SELECT id FROM t WHERE NOT array_has(a, 3)",
+        "SELECT id, array_has(a, 3) AS r, array_has(a, x) AS s FROM t",
+        "SELECT id FROM t WHERE NOT array_has(a, x + 1) AND NOT (4 = ANY(a))",
+    ] {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        let rows = csv_rows(&ctx, query).await?;
+        for plan in [ctx.state().optimize(&plan)?, plan] {
+            let sql = unparser.plan_to_sql(&plan)?.to_string();
+            assert_eq!(csv_rows(&ctx, &sql).await?, rows, "{query}\n{sql}");
         }
     }
     Ok(())
