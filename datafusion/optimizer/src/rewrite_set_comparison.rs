@@ -11,15 +11,13 @@ use crate::{OptimizerConfig, OptimizerRule};
 use arrow::datatypes::DataType;
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::nested_struct::is_injective_cast;
-use datafusion_common::tree_node::{
-    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
-};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, ExprSchema, Result, ScalarValue, not_impl_err,
     plan_err,
 };
 use datafusion_expr::expr::{
-    self, Exists, InList, InSubquery, ScalarFunction, SetComparison, SetQuantifier,
+    self, Exists, InList, ScalarFunction, SetComparison, SetQuantifier,
 };
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::logical_plan::{
@@ -31,7 +29,7 @@ use datafusion_expr::{
 };
 use std::sync::Arc;
 
-use datafusion_expr::utils::{conjunction, merge_schema};
+use datafusion_expr::utils::{conjunction, is_volatile_with_subqueries, merge_schema};
 
 /// Rewrite `SetComparison` expressions to scalar subqueries that return the
 /// correct boolean value (including SQL NULL semantics). After this rule
@@ -112,6 +110,11 @@ fn rewrite_set_comparison(
     correlated_scalar: CorrelatedScalarSubquery,
 ) -> Result<Transformed<Expr>> {
     match expr {
+        // The plans of a comparison with a subquery can evaluate either side more than
+        // once, or share one evaluation between two comparisons.
+        Expr::SetComparison(_) if is_volatile_with_subqueries(&expr)? => {
+            not_impl_err!("ANY or ALL over a subquery with a volatile function")
+        }
         Expr::SetComparison(set_comparison) => {
             let rewritten = build_set_comparison_subquery(
                 set_comparison,
@@ -145,29 +148,15 @@ fn build_set_comparison_subquery(
     // avoid `head_output_expr` for aggr/window plan, it will gives group-by expr if exists
     let first_column = Column::from(subquery_schema.qualified_field(0));
 
-    // The planner and the simplifier take equal scalar subqueries for one value,
-    // also volatile ones. So no form below may add a volatile scalar subquery, or
-    // compare one of the left side.
-    if has_volatile_subquery(&expr)? {
-        return not_impl_err!("ANY or ALL with a volatile function on the left side");
-    }
-    let volatile_subquery = is_volatile_plan(&subquery.subquery)?;
-
     // ANY and ALL over exactly one value are the comparison with that value.
     // The scalar form keeps the aggregate's row for an outer row that matches
     // no subquery row (`max` NULL, `count` 0), which the EXISTS form below
     // loses once decorrelation turns the subquery into a join.
     let scalar_allowed = subquery.outer_ref_columns.is_empty()
         || matches!(correlated_scalar, CorrelatedScalarSubquery::Allowed);
-    let one_row = scalar_allowed && returns_exactly_one_row(&subquery.subquery)
-        || subquery.outer_ref_columns.is_empty() && is_one_row_plan(&subquery.subquery)?;
-    if one_row && volatile_subquery && !subquery.outer_ref_columns.is_empty() {
-        // The EXISTS form would lose the row the aggregate returns over no input.
-        return not_impl_err!(
-            "ANY or ALL over a correlated aggregate with a volatile function"
-        );
-    }
-    if one_row && !volatile_subquery {
+    if scalar_allowed && returns_exactly_one_row(&subquery.subquery)
+        || subquery.outer_ref_columns.is_empty() && is_one_row_plan(&subquery.subquery)?
+    {
         let scalar = Subquery {
             subquery: Arc::new(
                 LogicalPlanBuilder::from(subquery.subquery.as_ref().clone())
@@ -192,7 +181,6 @@ fn build_set_comparison_subquery(
     // keep the EXISTS form. So do expressions that can fail above the aggregate,
     // which this form evaluates over no input and for groups the HAVING drops.
     if scalar_allowed
-        && !volatile_subquery
         && let Some((having, one_row)) = split_having_over_one_row(&subquery.subquery)
         && !having.contains_outer()
         && expr_reads_input(&having, &one_row)
@@ -238,12 +226,6 @@ fn build_set_comparison_subquery(
         && let Some(over_aggregate) = OverAggregate::try_new(&subquery.subquery)
         && let Some(having) = over_aggregate.having()
     {
-        // The HAVING and the value would be read from different evaluations.
-        if volatile_subquery {
-            return not_impl_err!(
-                "ANY or ALL over a correlated aggregate with a HAVING and a volatile function"
-            );
-        }
         // One HAVING would evaluate the outer filter for rows the inner one drops.
         if let Some((_, later)) = over_aggregate.filters.split_first()
             && later
@@ -260,7 +242,7 @@ fn build_set_comparison_subquery(
             over_aggregate.in_outer_query(value, outer_schema, &subquery)?,
         ) else {
             return not_impl_err!(
-                "ANY or ALL over a correlated aggregate whose HAVING or SELECT list holds a subquery or a volatile function"
+                "ANY or ALL over a correlated aggregate whose HAVING or SELECT list holds a subquery"
             );
         };
         if !scalar_allowed {
@@ -280,18 +262,6 @@ fn build_set_comparison_subquery(
             )],
             else_expr: Some(Box::new(lit(matches!(quantifier, SetQuantifier::All)))),
         }));
-    }
-
-    // The EXISTS below evaluate the left side for each value of the subquery.
-    if expr.is_volatile() {
-        return not_impl_err!("ANY or ALL with a volatile function on the left side");
-    }
-    // They evaluate the subquery once each. With values that can be
-    // NULL, different evaluations can add up to a result no single one has.
-    if subquery_schema.field(0).is_nullable() && volatile_subquery {
-        return not_impl_err!(
-            "ANY or ALL over a subquery with a volatile function and values that can be NULL"
-        );
     }
 
     let left_expr = to_outer_reference(*expr, outer_schema)?;
@@ -472,7 +442,7 @@ impl OverAggregate {
         outer_schema: &DFSchema,
         subquery: &Subquery,
     ) -> Result<Option<Expr>> {
-        let mut movable = !expr.is_volatile();
+        let mut movable = true;
         let moved = expr.transform_up(|expr| match expr {
             Expr::Column(column) => {
                 let value = LogicalPlanBuilder::from(self.aggregate.clone())
@@ -650,34 +620,6 @@ fn may_fail_above_aggregate(plan: &LogicalPlan) -> bool {
         }
         _ => false,
     }
-}
-
-/// Whether `plan` or a subquery in it calls a volatile function.
-fn is_volatile_plan(plan: &LogicalPlan) -> Result<bool> {
-    let mut volatile = false;
-    plan.apply_with_subqueries(|node| {
-        node.apply_expressions(|expr| {
-            volatile |= expr.is_volatile();
-            Ok(TreeNodeRecursion::Continue)
-        })
-    })?;
-    Ok(volatile)
-}
-
-/// Whether a subquery in `expr` calls a volatile function.
-fn has_volatile_subquery(expr: &Expr) -> Result<bool> {
-    let mut volatile = false;
-    expr.apply(|expr| {
-        if let Expr::ScalarSubquery(subquery)
-        | Expr::Exists(Exists { subquery, .. })
-        | Expr::InSubquery(InSubquery { subquery, .. })
-        | Expr::SetComparison(SetComparison { subquery, .. }) = expr
-        {
-            volatile |= is_volatile_plan(&subquery.subquery)?;
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(volatile)
 }
 
 fn is_subquery(expr: &Expr) -> bool {

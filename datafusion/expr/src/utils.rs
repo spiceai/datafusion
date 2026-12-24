@@ -8,7 +8,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use crate::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
+use crate::expr::{
+    Alias, Exists, InSubquery, SetComparison, Sort, WildcardOptions, WindowFunctionParams,
+};
 use crate::expr_rewriter::strip_outer_reference;
 use crate::{
     BinaryExpr, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, and,
@@ -1546,6 +1548,28 @@ pub fn only_or_err<T>(slice: &[T]) -> Result<&T> {
         [] => plan_err!("No items found!"),
         _ => plan_err!("More than one item found!"),
     }
+}
+
+/// Whether `expr`, or a subquery at any depth in it, calls a volatile function.
+/// [`Expr::is_volatile`] does not look into subqueries.
+pub fn is_volatile_with_subqueries(expr: &Expr) -> Result<bool> {
+    let mut volatile = expr.is_volatile();
+    expr.apply(|expr| {
+        if let Expr::ScalarSubquery(subquery)
+        | Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::SetComparison(SetComparison { subquery, .. }) = expr
+        {
+            subquery.subquery.apply_with_subqueries(|node| {
+                node.apply_expressions(|expr| {
+                    volatile |= expr.is_volatile();
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(volatile)
 }
 
 /// merge inputs schema into a single schema.

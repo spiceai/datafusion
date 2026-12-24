@@ -25,7 +25,9 @@ use datafusion_common::{
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::expr::SetQuantifier;
 use datafusion_expr::expr::{InList, WildcardOptions};
-use datafusion_expr::utils::{find_window_exprs, window_function_not_allowed_err};
+use datafusion_expr::utils::{
+    find_window_exprs, is_volatile_with_subqueries, window_function_not_allowed_err,
+};
 use datafusion_expr::{
     Between, BinaryExpr, Cast, Expr, ExprSchemable, GetFieldAccess, Like, Literal,
     Operator, TryCast, lit, when,
@@ -781,6 +783,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 _ => {
                     let left_expr = self.sql_to_expr(*left, schema, planner_context)?;
                     let right_expr = self.sql_to_expr(*right, schema, planner_context)?;
+                    // `= ANY` is one `array_has`, which uses each side once.
+                    if compare_op != BinaryOperator::Eq {
+                        refuse_volatile_array_comparison(&left_expr, &right_expr)?;
+                    }
                     plan_any_op(left_expr, right_expr, &compare_op)
                 }
             },
@@ -800,6 +806,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 _ => {
                     let left_expr = self.sql_to_expr(*left, schema, planner_context)?;
                     let right_expr = self.sql_to_expr(*right, schema, planner_context)?;
+                    refuse_volatile_array_comparison(&left_expr, &right_expr)?;
                     plan_all_op(&left_expr, &right_expr, &compare_op)
                 }
             },
@@ -1549,6 +1556,15 @@ fn any_op_with_null_handling(bound: Expr, comparison: Expr, arr: Expr) -> Result
     when(bound.is_not_null(), comparison)
         .when(arr.is_not_null(), lit(false))
         .otherwise(lit(ScalarValue::Boolean(None)))
+}
+
+/// `plan_any_op` and `plan_all_op` write a side more than once, so a volatile
+/// one would be compared with several of its values.
+fn refuse_volatile_array_comparison(left: &Expr, right: &Expr) -> Result<()> {
+    if is_volatile_with_subqueries(left)? || is_volatile_with_subqueries(right)? {
+        return not_impl_err!("ANY or ALL over an array with a volatile function");
+    }
+    Ok(())
 }
 
 /// Plans a `<left> <op> ANY(<right>)` expression for non-subquery operands.

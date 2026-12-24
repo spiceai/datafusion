@@ -12,6 +12,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::test_util::batches_to_string;
 use datafusion::common::{Result, ScalarValue, assert_batches_eq};
+use datafusion::execution::registry::FunctionRegistry;
 use datafusion::logical_expr::expr::{HigherOrderFunction, WindowFunction};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
@@ -167,9 +168,9 @@ async fn volatile_higher_order_function_is_not_eliminated() -> Result<()> {
     Ok(())
 }
 
-/// Each occurrence of a volatile subquery is an evaluation of its own.
+/// A comparison with a subquery evaluates each volatile function once, or is refused.
 #[tokio::test]
-async fn set_comparison_evaluates_each_volatile_subquery() -> Result<()> {
+async fn set_comparison_refuses_volatile_functions() -> Result<()> {
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct Tick {
         signature: Signature,
@@ -213,57 +214,78 @@ async fn set_comparison_evaluates_each_volatile_subquery() -> Result<()> {
         }));
     }
 
-    const LEFT: &str = "ANY or ALL with a volatile function on the left side";
-    const NULLABLE: &str =
-        "ANY or ALL over a subquery with a volatile function and values that can be NULL";
-    const CORRELATED: &str =
-        "ANY or ALL over a correlated aggregate with a volatile function";
-    let aggregate = "(SELECT max(tick()) FROM (VALUES (1)) t(v))";
+    // Any plan of these can call `tick` more than once, or share one call between two
+    // comparisons. So no result is known to be the one SQL asks for.
+    const SUBQUERY: &str = "ANY or ALL over a subquery with a volatile function";
+    const ARRAY: &str = "ANY or ALL over an array with a volatile function";
     for (query, expected) in [
-        ("SELECT (SELECT tick()) = ANY (SELECT tick()) AS r".to_string(), Err(LEFT)),
-        ("SELECT (SELECT tick()) <> ALL (SELECT tick()) AS r".to_string(), Err(LEFT)),
-        (format!("SELECT {aggregate} = ANY {aggregate} AS r"), Err(LEFT)),
-        // The planner would take the two left sides for one value.
+        // On the left side, on the right side, and on both.
+        ("SELECT tick() = ANY (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT 1 + tick() >= ALL (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT (SELECT tick()) = ANY (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT 1 = ANY (SELECT tick()) AS r", Err(SUBQUERY)),
+        ("SELECT 1 = ANY (SELECT nullable_tick()) AS r", Err(SUBQUERY)),
+        ("SELECT (SELECT tick()) <> ALL (SELECT tick()) AS r", Err(SUBQUERY)),
+        ("SELECT 1 = ANY (SELECT max(tick()) FROM (VALUES (1)) t(v)) AS r", Err(SUBQUERY)),
+        // One call for both comparisons would give FALSE, and no row.
         (
-            "SELECT (SELECT tick()) = ANY (SELECT 1) AS a, (SELECT tick()) = ANY (SELECT 1) AS b"
-                .to_string(),
-            Err(LEFT),
+            "SELECT count(*) AS r FROM (VALUES (1)) t(x)
+             WHERE (1 = ANY (SELECT (SELECT tick()))) <> (11 = ALL (SELECT (SELECT tick()) + 10))",
+            Err(SUBQUERY),
+        ),
+        // One call for TRUE and one for NULL.
+        ("SELECT x, x = ANY (SELECT tick()) AS r FROM (VALUES (1), (NULL)) t(x)", Err(SUBQUERY)),
+        ("SELECT x, x = ALL (SELECT tick()) AS r FROM (VALUES (1), (NULL)) t(x)", Err(SUBQUERY)),
+        // In a filter, a HAVING, a limit, a join, and two subqueries deep.
+        ("SELECT 1 = ANY (SELECT 1 WHERE tick() = 1) AS r", Err(SUBQUERY)),
+        (
+            "SELECT 0 = ANY (SELECT count(*) FROM (VALUES (1)) i(k) WHERE i.k = o.k AND tick() = 1 OFFSET 0) AS r
+             FROM (VALUES (1)) o(k)",
+            Err(SUBQUERY),
         ),
         (
-            "SELECT (SELECT tick()) = ANY (SELECT count(*) FROM (VALUES (1)) t(v) HAVING count(*) > 0) AS r"
-                .to_string(),
-            Err(LEFT),
+            "SELECT tick() = ALL (SELECT count(*) FROM (VALUES (1)) t(x) HAVING count(*) = 0) AS r",
+            Err(SUBQUERY),
         ),
-        ("SELECT 1 = ANY (SELECT nullable_tick()) AS r".to_string(), Err(NULLABLE)),
-        (format!("SELECT 1 = ANY {aggregate} AS r"), Err(NULLABLE)),
+        ("SELECT 1 = ANY (SELECT count(*) HAVING tick() = 1) AS r", Err(SUBQUERY)),
+        ("SELECT 1 = ANY (SELECT v FROM (VALUES (1)) t(v) ORDER BY tick() LIMIT 1) AS r", Err(SUBQUERY)),
         (
-            "SELECT 1 = ANY (SELECT count(*) FROM (VALUES (1)) i(k) WHERE i.k = o.k AND tick() > 0) AS r
-             FROM (VALUES (1), (2)) o(k)"
-                .to_string(),
-            Err(CORRELATED),
-        ),
-        // One call for each column, so one of them compares with 1.
-        (
-            "SELECT count(*) AS r FROM (VALUES (1)) o(k)
-             WHERE (1 = ANY (SELECT tick())) <> (1 = ANY (SELECT tick()))"
-                .to_string(),
-            Ok(("1", 2)),
+            "SELECT 1 = ANY (SELECT a.v FROM (VALUES (1)) a(v) JOIN (VALUES (1)) b(v) ON a.v = b.v * tick()) AS r",
+            Err(SUBQUERY),
         ),
         (
-            "SELECT count(*) AS r FROM (VALUES (1)) o(k)
-             WHERE (1 <> ALL (SELECT tick())) <> (1 <> ALL (SELECT tick()))"
-                .to_string(),
-            Ok(("1", 2)),
+            "SELECT 1 = ANY (SELECT 1 WHERE EXISTS (SELECT 1 WHERE 1 = (SELECT tick()))) AS r",
+            Err(SUBQUERY),
         ),
-        // A volatile left side is one comparison with the constant.
+        ("SELECT (SELECT 1 = ANY (SELECT tick())) AS r", Err(SUBQUERY)),
+        // In an aggregate, a window and a join predicate.
+        ("SELECT count(1 = ANY (SELECT count(*) WHERE tick() < 9)) AS r", Err(SUBQUERY)),
+        ("SELECT count(1 = ALL (SELECT count(*) WHERE tick() < 9)) OVER () AS r", Err(SUBQUERY)),
         (
-            "SELECT CAST(tick() = ANY (SELECT 1) AS INT) + CAST(tick() = ANY (SELECT 1) AS INT) AS r"
-                .to_string(),
-            Ok(("1", 2)),
+            "SELECT count(*) AS r FROM (VALUES (1)) t(x) JOIN (VALUES (1)) u(y)
+             ON x = ANY (SELECT count(*) WHERE tick() < 9)",
+            Err(SUBQUERY),
         ),
+        // These forms over an array write one side more than once.
+        ("SELECT tick() = ALL (ARRAY[1]) AS r", Err(ARRAY)),
+        ("SELECT tick() <> ANY (ARRAY[1]) AS r", Err(ARRAY)),
+        ("SELECT 1 < ANY (ARRAY[tick()]) AS r", Err(ARRAY)),
+        ("SELECT (SELECT tick()) <> ALL (ARRAY[1]) AS r", Err(ARRAY)),
+        // Accepted: one call for each `tick`.
+        ("SELECT tick() = ANY (ARRAY[1]) AS r", Ok(("true", 1))),
+        ("SELECT tick() IN (1) AS r", Ok(("true", 1))),
+        ("SELECT (SELECT tick()) IN (1) AS r", Ok(("true", 1))),
+        // The left side is a column here, and the subquery that computes it runs once.
+        (
+            "SELECT x = ANY (SELECT 1 UNION ALL SELECT 2) AS r FROM (SELECT tick() AS x) t",
+            Ok(("true", 1)),
+        ),
+        ("SELECT count(*) AS r FROM (SELECT tick() AS x) t WHERE x IN (SELECT 1)", Ok(("1", 1))),
+        // `tick` is beside the comparison, not in it.
+        ("SELECT tick() = 1 AND 1 = ANY (SELECT 1) AS r", Ok(("true", 1))),
     ] {
         CALLS.store(0, Ordering::SeqCst);
-        let result = match ctx.sql(&query).await {
+        let result = match ctx.sql(query).await {
             Ok(frame) => frame.collect().await,
             Err(error) => Err(error),
         };
