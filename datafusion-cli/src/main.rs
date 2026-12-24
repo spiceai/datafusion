@@ -882,7 +882,7 @@ mod tests {
         }
 
         let reader = ctx.clone();
-        let reads = tokio::spawn(async move {
+        let _reads = datafusion::common::runtime::SpawnedTask::spawn(async move {
             loop {
                 let frame = reader.sql("SELECT * FROM listed").await.expect("a plan");
                 frame.collect().await.expect("rows");
@@ -917,7 +917,6 @@ mod tests {
                 "{function}: {error}"
             );
         }
-        reads.abort();
         Ok(())
     }
 

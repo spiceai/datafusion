@@ -1408,12 +1408,11 @@ fn nest_each_operand(operators: &[&str], operands: &[String]) -> Vec<String> {
 }
 
 /// Compares each query with its unparsed form. The queries that fail must be the
-/// ones in `refused`, each with an error that has `reason` in it.
+/// ones in `refused`, each with an error that has the text beside it.
 async fn assert_unparsed_queries_agree(
     ctx: &SessionContext,
     queries: &[String],
-    refused: &[&str],
-    reason: &str,
+    refused: &[(&str, &str)],
 ) -> Result<()> {
     let mut failures = vec![];
     let mut failed = vec![];
@@ -1421,8 +1420,7 @@ async fn assert_unparsed_queries_agree(
         let expected = match csv_rows(ctx, query).await {
             Ok(rows) => rows,
             Err(error) => {
-                assert!(error.to_string().contains(reason), "{query}: {error}");
-                failed.push(query.as_str());
+                failed.push((query.as_str(), error.to_string()));
                 continue;
             }
         };
@@ -1445,7 +1443,14 @@ async fn assert_unparsed_queries_agree(
         queries.len(),
         failures[..failures.len().min(20)].join("\n")
     );
-    assert_eq!(failed, refused);
+    let as_listed = failed.len() == refused.len()
+        && failed
+            .iter()
+            .zip(refused)
+            .all(|((query, error), (listed, reason))| {
+                query == listed && error.contains(reason)
+            });
+    assert!(as_listed, "refused: {failed:#?}");
     Ok(())
 }
 
@@ -1508,16 +1513,72 @@ async fn unparsed_boolean_operators_keep_their_grouping() -> Result<()> {
         .iter()
         .map(|expression| format!("SELECT id FROM t WHERE {expression}"))
         .collect();
+    // One comparison with a subquery inside another. These fail in DataFusion
+    // 55 and in the unmodified 56.0.0 too.
+    let in_subquery = "Physical plan does not support logical expression InSubquery";
+    let exists = "Physical plan does not support logical expression Exists";
+    let no_column = "No field named t.a";
     assert_unparsed_queries_agree(
         &ctx,
         &queries,
         &[
-            "SELECT id FROM t WHERE (a IN (SELECT true)) IN (SELECT true)",
-            "SELECT id FROM t WHERE (a NOT IN (SELECT true)) IN (SELECT true)",
-            "SELECT id FROM t WHERE (a IN (SELECT true)) NOT IN (SELECT true)",
-            "SELECT id FROM t WHERE (a NOT IN (SELECT true)) NOT IN (SELECT true)",
+            (
+                "SELECT id FROM t WHERE (a IN (SELECT true)) IN (SELECT true)",
+                in_subquery,
+            ),
+            (
+                "SELECT id FROM t WHERE (a NOT IN (SELECT true)) IN (SELECT true)",
+                in_subquery,
+            ),
+            (
+                "SELECT id FROM t WHERE (a = ANY (SELECT true)) IN (SELECT true)",
+                no_column,
+            ),
+            (
+                "SELECT id FROM t WHERE (a < ALL (SELECT true)) IN (SELECT true)",
+                no_column,
+            ),
+            (
+                "SELECT id FROM t WHERE (a IN (SELECT true)) NOT IN (SELECT true)",
+                in_subquery,
+            ),
+            (
+                "SELECT id FROM t WHERE (a NOT IN (SELECT true)) NOT IN (SELECT true)",
+                in_subquery,
+            ),
+            (
+                "SELECT id FROM t WHERE (a IN (SELECT true)) = ANY (SELECT true)",
+                exists,
+            ),
+            (
+                "SELECT id FROM t WHERE (a NOT IN (SELECT true)) = ANY (SELECT true)",
+                exists,
+            ),
+            (
+                "SELECT id FROM t WHERE (a = ANY (SELECT true)) = ANY (SELECT true)",
+                no_column,
+            ),
+            (
+                "SELECT id FROM t WHERE (a < ALL (SELECT true)) = ANY (SELECT true)",
+                no_column,
+            ),
+            (
+                "SELECT id FROM t WHERE (a IN (SELECT true)) < ALL (SELECT true)",
+                exists,
+            ),
+            (
+                "SELECT id FROM t WHERE (a NOT IN (SELECT true)) < ALL (SELECT true)",
+                exists,
+            ),
+            (
+                "SELECT id FROM t WHERE (a = ANY (SELECT true)) < ALL (SELECT true)",
+                no_column,
+            ),
+            (
+                "SELECT id FROM t WHERE (a < ALL (SELECT true)) < ALL (SELECT true)",
+                no_column,
+            ),
         ],
-        "Physical plan does not support logical expression InSubquery",
     )
     .await?;
 
@@ -1604,8 +1665,8 @@ async fn unparsed_arithmetic_operators_keep_their_grouping() -> Result<()> {
             &integer[..],
             120,
             &[
-                "SELECT a / (b / c) AS r FROM t",
-                "SELECT a % (b / c) AS r FROM t",
+                ("SELECT a / (b / c) AS r FROM t", "Divide by zero"),
+                ("SELECT a % (b / c) AS r FROM t", "Divide by zero"),
             ][..],
         ),
         ("BIGINT", "(-9, 5, 4)", &integer[..], 120, &[]),
@@ -1629,7 +1690,7 @@ async fn unparsed_arithmetic_operators_keep_their_grouping() -> Result<()> {
             .iter()
             .map(|operand| format!("SELECT {operand} AS r FROM t"))
             .collect();
-        assert_unparsed_queries_agree(&ctx, &queries, refused, "Divide by zero").await?;
+        assert_unparsed_queries_agree(&ctx, &queries, refused).await?;
     }
     Ok(())
 }
@@ -1649,7 +1710,7 @@ async fn unparsed_filters_do_not_regroup_floating_point_arithmetic() -> Result<(
     for (filter, expected) in [("a + (b + c) = 0", "1"), ("a * (b * c) = a", "2")] {
         let query = format!("SELECT id FROM t WHERE {filter}");
         assert_eq!(csv_rows(&ctx, &query).await?, [expected]);
-        assert_unparsed_queries_agree(&ctx, &[query], &[], "none").await?;
+        assert_unparsed_queries_agree(&ctx, &[query], &[]).await?;
     }
     Ok(())
 }
