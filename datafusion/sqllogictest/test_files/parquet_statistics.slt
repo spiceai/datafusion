@@ -397,3 +397,58 @@ RESET datafusion.explain.physical_plan_only;
 
 statement ok
 RESET datafusion.explain.show_statistics;
+
+# A file that stores a column as another type than the table has no usable
+# minimum and maximum for it, so they are unknown, not NULL.
+
+statement ok
+set datafusion.execution.collect_statistics = true;
+
+statement ok
+COPY (SELECT column1::BIGINT AS b FROM VALUES (10), (20)) TO 'test_files/scratch/parquet_statistics/other_type/0.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT column1::INT AS b FROM VALUES (5), (200)) TO 'test_files/scratch/parquet_statistics/other_type/1.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE other_type (b BIGINT) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/other_type/';
+
+query I
+SELECT max(b) FROM other_type;
+----
+200
+
+statement ok
+DROP TABLE other_type;
+
+# Sorted files whose names are in the reverse order of their rows
+
+statement ok
+COPY (SELECT column1::INT AS b FROM VALUES (3), (4)) TO 'test_files/scratch/parquet_statistics/other_type_sorted/0.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT column1::INT AS b FROM VALUES (1), (2)) TO 'test_files/scratch/parquet_statistics/other_type_sorted/1.parquet' STORED AS PARQUET;
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE EXTERNAL TABLE other_type_sorted (b BIGINT) STORED AS PARQUET WITH ORDER (b ASC) LOCATION 'test_files/scratch/parquet_statistics/other_type_sorted/';
+
+query I
+SELECT b FROM other_type_sorted ORDER BY b;
+----
+1
+2
+3
+4
+
+statement ok
+DROP TABLE other_type_sorted;
+
+# The SLT runner sets `target_partitions` to 4 instead of using the default
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+RESET datafusion.execution.collect_statistics;
