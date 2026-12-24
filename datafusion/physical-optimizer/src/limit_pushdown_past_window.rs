@@ -70,8 +70,10 @@ impl TraverseState {
         self.ties_in_one_partition = ties_in_one_partition;
     }
 
-    pub fn max_lookahead(&mut self, new_val: usize) {
-        self.lookahead = self.lookahead.max(new_val);
+    /// The rows that a window reads ahead come on top of those that the windows
+    /// above it read ahead.
+    pub fn add_lookahead(&mut self, rows: usize) {
+        self.lookahead = self.lookahead.saturating_add(rows);
     }
 }
 
@@ -157,6 +159,7 @@ impl PhysicalOptimizerRule for LimitPushPastWindows {
 
 fn grow_limit(window: &BoundedWindowAggExec, ctx: &mut TraverseState) -> bool {
     let mut max_rel = 0;
+    let mut max_end_bound = 0;
     for expr in window.window_expr().iter() {
         // grow based on function requirements
         match get_limit_effect(expr) {
@@ -177,11 +180,11 @@ fn grow_limit(window: &BoundedWindowAggExec, ctx: &mut TraverseState) -> bool {
         let Some(end_bound) = bound_to_usize(&frame.end_bound) else {
             return false; // can't optimize unbounded window expressions
         };
-        ctx.max_lookahead(end_bound);
+        max_end_bound = max_end_bound.max(end_bound);
     }
 
     // finish grow
-    ctx.max_lookahead(ctx.lookahead.saturating_add(max_rel));
+    ctx.add_lookahead(max_end_bound.saturating_add(max_rel));
     // A limit that overflows with the lookahead bounds nothing.
     let limit = ctx.limit.unwrap_or(0);
     limit.checked_add(ctx.lookahead).is_some()
