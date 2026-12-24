@@ -33,6 +33,7 @@ use datafusion_common::{
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
 };
+use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::casts::cast_adds_utc_offset;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::expressions::Column;
@@ -777,9 +778,25 @@ fn summarize_column_statistics(
         }
         _ => file_type == table_type,
     };
-    if !same_values {
+    // The scan casts the values of the file to the type of the table. A cast that keeps
+    // their order casts the bounds of the file to the bounds of the column.
+    let cast = !same_values;
+    if cast
+        && !cast_keeps_order(
+            stats_converter.arrow_field().data_type(),
+            arrow_field.data_type(),
+        )
+    {
         return exec_err!("the file stores {table_type} as {file_type}");
     }
+    let table_bounds = |bounds: ArrayRef| -> Result<ArrayRef> {
+        if !cast {
+            return Ok(bounds);
+        }
+        ColumnarValue::Array(bounds)
+            .cast_to(table_type, None)?
+            .into_array(row_groups_metadata.len())
+    };
     // The accumulators ignore time zones, so they would take the value without the offset.
     if cast_adds_utc_offset(file_type, table_type) {
         accumulators.max_accs[logical_schema_index] = None;
@@ -789,7 +806,7 @@ fn summarize_column_statistics(
     if accumulators.max_accs[logical_schema_index].is_some() {
         accumulators.is_max_value_exact[logical_schema_index] = summarize_bound(
             &mut accumulators.max_accs[logical_schema_index],
-            &stats_converter.row_group_maxes(row_groups_metadata)?,
+            &table_bounds(stats_converter.row_group_maxes(row_groups_metadata)?)?,
             parquet_index,
             row_groups_metadata,
             ParquetStatistics::max_is_exact,
@@ -800,7 +817,7 @@ fn summarize_column_statistics(
     if accumulators.min_accs[logical_schema_index].is_some() {
         accumulators.is_min_value_exact[logical_schema_index] = summarize_bound(
             &mut accumulators.min_accs[logical_schema_index],
-            &stats_converter.row_group_mins(row_groups_metadata)?,
+            &table_bounds(stats_converter.row_group_mins(row_groups_metadata)?)?,
             parquet_index,
             row_groups_metadata,
             ParquetStatistics::min_is_exact,
@@ -811,8 +828,10 @@ fn summarize_column_statistics(
     accumulators.null_counts_array[logical_schema_index] =
         summarize_null_counts(stats_converter, row_groups_metadata)?;
 
-    accumulators.distinct_counts_array[logical_schema_index] =
-        summarize_distinct_counts(parquet_index, row_groups_metadata);
+    if !cast || cast_keeps_values_apart(file_type, table_type) {
+        accumulators.distinct_counts_array[logical_schema_index] =
+            summarize_distinct_counts(parquet_index, row_groups_metadata);
+    }
 
     accumulators.column_byte_sizes[logical_schema_index] = compute_arrow_column_size(
         arrow_field.data_type(),
@@ -822,6 +841,50 @@ fn summarize_column_statistics(
     );
 
     Ok(())
+}
+
+/// Whether a cast from `from` to `to` keeps the order of all values, so that the cast
+/// of a minimum or maximum is the minimum or maximum of the cast values.
+fn cast_keeps_order(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    match (from, to) {
+        (from, to) if from.is_integer() && to.is_integer() => {
+            from.primitive_width() < to.primitive_width()
+                && (from.is_unsigned_integer() || to.is_signed_integer())
+        }
+        (from, Float32 | Float64) if from.is_integer() => true,
+        (Date32, Timestamp(_, None)) => true,
+        (Timestamp(from_unit, from_tz), Timestamp(to_unit, to_tz)) => {
+            from_unit < to_unit && from_tz == to_tz
+        }
+        (
+            Decimal32(from_precision, from_scale)
+            | Decimal64(from_precision, from_scale)
+            | Decimal128(from_precision, from_scale)
+            | Decimal256(from_precision, from_scale),
+            Decimal32(to_precision, to_scale)
+            | Decimal64(to_precision, to_scale)
+            | Decimal128(to_precision, to_scale)
+            | Decimal256(to_precision, to_scale),
+        ) => {
+            let integer_digits =
+                |precision: u8, scale: i8| precision as i16 - scale as i16;
+            from_scale <= to_scale
+                && integer_digits(*from_precision, *from_scale)
+                    <= integer_digits(*to_precision, *to_scale)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a cast from `from` to `to` that keeps the order also keeps different values
+/// different. An integer with more bits than the mantissa of a float is rounded.
+fn cast_keeps_values_apart(from: &DataType, to: &DataType) -> bool {
+    match to {
+        DataType::Float32 => from.primitive_width() <= Some(2),
+        DataType::Float64 => from.primitive_width() <= Some(4),
+        _ => true,
+    }
 }
 
 /// Whether a row group statistics entry without a `null_count` means zero.
@@ -1737,6 +1800,68 @@ mod tests {
                     assert_eq!(other, ColumnStatistics::new_unknown());
                 }
             }
+        }
+
+        #[test]
+        fn test_cast_statistics() {
+            let statistics = |logical_type: Option<LogicalType>, table, min, max| {
+                let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
+                    .with_logical_type(logical_type)
+                    .build()
+                    .unwrap();
+                let schema = SchemaType::group_type_builder("schema")
+                    .with_fields(vec![Arc::new(column)])
+                    .build()
+                    .unwrap();
+                let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+                let stats = ParquetStatistics::int64(min, max, Some(2), Some(1), false);
+                let row_group =
+                    create_row_group_with_stats(&schema_descr, vec![Some(stats)], 3);
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), vec![row_group]);
+                let table = Schema::new(vec![Field::new("b", table, true)]);
+                DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(table),
+                )
+                .unwrap()
+                .column_statistics
+                .remove(0)
+            };
+            let millis = || Some(LogicalType::timestamp(false, ParquetTimeUnit::MILLIS));
+            let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+
+            let stats = statistics(millis(), nanos.clone(), Some(1), Some(2));
+            assert_eq!(
+                stats.min_value,
+                Precision::Exact(ScalarValue::TimestampNanosecond(Some(1_000_000), None))
+            );
+            assert_eq!(
+                stats.max_value,
+                Precision::Exact(ScalarValue::TimestampNanosecond(Some(2_000_000), None))
+            );
+            assert_eq!(stats.null_count, Precision::Exact(1));
+            assert_eq!(stats.distinct_count, Precision::Exact(2));
+
+            // The scan fails on a value that the type of the table cannot hold
+            let stats = statistics(millis(), nanos, Some(1), Some(i64::MAX));
+            assert_eq!(stats, ColumnStatistics::new_unknown());
+
+            // Two integers that round to the same float
+            let two_pow_53 = 9_007_199_254_740_992;
+            let stats = statistics(
+                None,
+                DataType::Float64,
+                Some(two_pow_53),
+                Some(two_pow_53 + 1),
+            );
+            let bound = Precision::Exact(ScalarValue::Float64(Some(two_pow_53 as f64)));
+            assert_eq!(stats.min_value, bound);
+            assert_eq!(stats.max_value, bound);
+            assert_eq!(stats.distinct_count, Precision::Absent);
+
+            let stats = statistics(None, DataType::Int32, Some(1), Some(2));
+            assert_eq!(stats, ColumnStatistics::new_unknown());
         }
 
         #[test]
