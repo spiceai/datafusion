@@ -264,3 +264,65 @@ select a, p from null_part_write order by a;
 ----
 1 x
 2 MY_NULL
+
+# Statistics can put the files of one partition into two groups. The scan is then
+# not partitioned by the partition column, and an aggregate returns each value once
+query I
+copy (select 1 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-01/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 2 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-02/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 3 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=2024-01-02/1.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 4 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=__HIVE_DEFAULT_PARTITION__/0.parquet' stored as parquet;
+----
+1
+
+query I
+copy (select 5 as a) to 'test_files/scratch/listing_table_partitions/regrouped/d=__HIVE_DEFAULT_PARTITION__/1.parquet' stored as parquet;
+----
+1
+
+statement ok
+set datafusion.execution.target_partitions = 2;
+
+statement ok
+set datafusion.optimizer.preserve_file_partitions = 1;
+
+statement ok
+set datafusion.execution.split_file_groups_by_statistics = true;
+
+statement count 0
+create external table regrouped (a bigint, d date)
+stored as parquet
+partitioned by (d)
+with order (d asc nulls last)
+location 'test_files/scratch/listing_table_partitions/regrouped/';
+
+query DI
+select d, count(*) from regrouped group by d order by d;
+----
+2024-01-01 1
+2024-01-02 2
+NULL 2
+
+statement ok
+reset datafusion.execution.split_file_groups_by_statistics;
+
+statement ok
+reset datafusion.optimizer.preserve_file_partitions;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+drop table regrouped;
