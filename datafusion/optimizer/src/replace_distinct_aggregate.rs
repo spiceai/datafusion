@@ -8,10 +8,11 @@ use crate::optimizer::{ApplyOrder, ApplyOrder::BottomUp};
 use crate::{OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
-use datafusion_common::tree_node::Transformed;
-use datafusion_common::{Column, Dependency, Result};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, Dependency, Result, not_impl_err};
+use datafusion_expr::expr::Sort as SortExpr;
 use datafusion_expr::expr_rewriter::normalize_cols;
-use datafusion_expr::utils::expand_wildcard;
+use datafusion_expr::utils::{expand_wildcard, is_volatile_over};
 use datafusion_expr::{Aggregate, Distinct, DistinctOn, Expr, LogicalPlan};
 use datafusion_expr::{ExprFunctionExt, Limit, LogicalPlanBuilder, col, lit};
 
@@ -120,6 +121,7 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
                 schema,
             })) => {
                 let expr_cnt = on_expr.len();
+                refuse_volatile_copies(&select_expr, &on_expr, sort_expr.as_deref())?;
 
                 // Construct the aggregation expression to be used to fetch the selected expressions.
                 let first_value_udaf: Arc<datafusion_expr::AggregateUDF> =
@@ -192,6 +194,41 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(BottomUp)
     }
+}
+
+/// The keys, the sort and the selected values of `DISTINCT ON` become separate expressions
+/// of the aggregate. A volatile call that is in two of them, as with the alias `b` in
+/// `SELECT DISTINCT ON (b) random() < 0.5 AS b`, would have two values.
+fn refuse_volatile_copies(
+    select_expr: &[Expr],
+    on_expr: &[Expr],
+    sort_expr: Option<&[SortExpr]>,
+) -> Result<()> {
+    let sort_expr = sort_expr.unwrap_or_default().iter().map(|s| &s.expr);
+    let mut seen: Vec<Expr> = vec![];
+    for expr in on_expr.iter().chain(sort_expr).chain(select_expr) {
+        let mut calls = vec![];
+        expr.apply(|e| {
+            let is_subquery = matches!(
+                e,
+                Expr::ScalarSubquery(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+            );
+            if e.is_volatile_node() || is_subquery && is_volatile_over(e, &[])? {
+                calls.push(e.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if calls.iter().any(|call| seen.contains(call)) {
+            return not_impl_err!(
+                "DISTINCT ON with the same volatile function in two of its keys, its sort and its selected values. Compute the value in a subquery in FROM and use its column"
+            );
+        }
+        seen.extend(calls);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

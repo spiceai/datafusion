@@ -1632,6 +1632,15 @@ impl SessionContext {
             .build();
         let simplifier = ExprSimplifier::new(context);
 
+        // Simplification can remove a volatile call.
+        for parameter in &parameters {
+            if datafusion_expr::utils::is_volatile_over(parameter, &[])? {
+                return not_impl_err!(
+                    "Unsupported parameter type: {parameter} calls a volatile function. Compute the value first and pass it as a literal"
+                );
+            }
+        }
+
         // Only allow literals as parameters for now.
         let mut params: Vec<ScalarAndMetadata> = parameters
             .into_iter()

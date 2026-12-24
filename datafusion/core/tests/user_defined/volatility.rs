@@ -288,6 +288,7 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
     const GROUP_BY: &str =
         "GROUP BY an expression that reads the alias of a volatile function";
     const ALIAS: &str = "that reads the alias of a subquery with a volatile function";
+    const DISTINCT_ON: &str = "DISTINCT ON with the same volatile function in two";
     const LIST: &str = "IN over a list of one subquery with a volatile function";
     const ARRAY: &str = "ANY or ALL over an array with a volatile function";
     let mut mismatches = Vec::new();
@@ -496,6 +497,16 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
             "SELECT r FROM (SELECT tick() AS r FROM (VALUES (1)) t(v)) GROUP BY r, r <> ANY (ARRAY[1, 2])",
             Ok(("1", 1)),
         ),
+        // DISTINCT ON plans its keys, its sort and its selected values as separate expressions.
+        (
+            "SELECT DISTINCT ON (b) (tick() = 1 AND k = 1) AS b FROM (VALUES (1), (2)) t(k)",
+            Err(DISTINCT_ON),
+        ),
+        ("SELECT DISTINCT ON (k) tick() AS r, k FROM (VALUES (1)) t(k) ORDER BY k, r", Err(DISTINCT_ON)),
+        ("SELECT DISTINCT ON (tick() > 0) k AS r FROM (VALUES (1)) t(k) ORDER BY tick() > 0", Err(DISTINCT_ON)),
+        ("SELECT DISTINCT ON (b) b FROM (SELECT tick() AS b FROM (VALUES (1)) t(k)) s ORDER BY b", Ok(("1", 1))),
+        ("SELECT DISTINCT ON (k) tick() AS r, k FROM (VALUES (1)) t(k) ORDER BY k", Ok(("1", 1))),
+        ("SELECT DISTINCT ON (k) k AS r FROM (VALUES (1)) t(k) ORDER BY k, tick()", Ok(("1", 1))),
         ("SELECT tick() <> ANY (ARRAY[1]) AS r", Err(ARRAY)),
         ("SELECT 1 < ANY (ARRAY[tick()]) AS r", Err(ARRAY)),
         ("SELECT (SELECT tick()) <> ALL (ARRAY[1]) AS r", Err(ARRAY)),
@@ -534,6 +545,34 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    // Simplification folds `A OR NOT A` without a call.
+    ctx.sql("PREPARE p(BIGINT) AS SELECT 0 IN (SELECT value FROM (VALUES (0)) t(x), LATERAL range(x, $1)) AS hit")
+        .await?;
+    for (parameter, expected) in [
+        (
+            "(coalesce(tick() = 2, false) OR NOT coalesce(tick() = 2, false))::bigint",
+            None,
+        ),
+        ("(SELECT tick())", None),
+        ("0", Some("false")),
+        ("(1 = 1 OR NOT 1 = 1)::bigint", Some("true")),
+    ] {
+        CALLS.store(0, Ordering::SeqCst);
+        match (ctx.sql(&format!("EXECUTE p({parameter})")).await, expected) {
+            (Ok(frame), Some(expected)) => {
+                let batches = frame.collect().await?;
+                let rows = batches.iter().find(|b| b.num_rows() > 0).expect("a row");
+                assert_eq!(array_value_to_string(rows.column(0), 0)?, expected);
+            }
+            (Err(error), None) => {
+                let error = error.to_string();
+                assert!(error.contains("calls a volatile function"), "{error}");
+            }
+            (result, _) => panic!("EXECUTE p({parameter}): {result:?}"),
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    }
 
     // A lambda parameter is not the alias of the same name.
     for clause in [
