@@ -214,8 +214,8 @@ uuid = "1.23"
 zstd = { version = "0.14", default-features = false }
 # TEMPORARY: the head of https://github.com/spiceai/vortex/pull/123. Repin both to
 # the merged commit.
-vortex = { git = "https://github.com/spiceai/vortex.git", rev = "528fe50a8ae8ea9e5212919ae9f750c4eb58e84d" } # branch: sgrebnov/spiceai-56-patches
-vortex-datafusion = { git = "https://github.com/spiceai/vortex.git", rev = "528fe50a8ae8ea9e5212919ae9f750c4eb58e84d" } # branch: sgrebnov/spiceai-56-patches
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches
+vortex-datafusion = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches
 
 # Keep this list sorted alphabetically.
 # See https://github.com/apache/datafusion/issues/18467 for the ongoing effort of
