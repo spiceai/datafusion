@@ -20,8 +20,12 @@ use std::sync::Arc;
 
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
-use crate::metadata::missing_null_counts_are_zero;
+use crate::metadata::{
+    has_untrusted_min_max_order, has_untrusted_unsigned_stats,
+    missing_null_counts_are_zero,
+};
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use arrow::compute::nullif;
 use arrow::datatypes::Schema;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, Result, ScalarValue};
@@ -32,7 +36,8 @@ use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprSimplifier};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use parquet::basic::ColumnOrder;
+use parquet::file::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
 use parquet::schema::types::SchemaDescriptor;
 
 /// Reduces the [`ParquetAccessPlan`] based on row group level metadata.
@@ -253,12 +258,12 @@ impl RowGroupAccessPlanFilter {
     ///
     /// Updates this set to mark row groups that should not be scanned
     ///
-    /// Note: This method currently ignores ColumnOrder
-    /// <https://github.com/apache/datafusion/issues/8335>
-    ///
-    /// A missing null count is unknown here. Use
+    /// This method has no file footer, so it cannot establish the sort order
+    /// of string or binary min/max statistics. Such bounds are ignored. Use
     /// [`Self::prune_by_statistics_with_metadata`] when the full metadata is
-    /// available.
+    /// available. Null counts and other columns' statistics remain usable.
+    ///
+    /// A missing null count is unknown here, too.
     ///
     /// # Panics
     /// if `groups.len() != self.len()`
@@ -274,14 +279,19 @@ impl RowGroupAccessPlanFilter {
             arrow_schema,
             parquet_schema,
             groups,
-            false,
+            None,
             predicate,
             metrics,
         );
     }
 
-    /// Prune row groups like [`Self::prune_by_statistics`]. A missing null count
-    /// is zero when the writer of the file leaves out zero counts.
+    /// Prune row groups using statistics and the comparison orders recorded
+    /// in the Parquet file footer.
+    ///
+    /// Unlike [`Self::prune_by_statistics`], this method can use string and
+    /// binary bounds when their ordering is known to match Arrow's ordering. A
+    /// missing null count is zero when the writer of the file leaves out zero
+    /// counts.
     ///
     /// # Panics
     /// if `metadata.num_row_groups() != self.len()`
@@ -297,7 +307,7 @@ impl RowGroupAccessPlanFilter {
             arrow_schema,
             file_metadata.schema_descr(),
             metadata.row_groups(),
-            missing_null_counts_are_zero(file_metadata),
+            Some(file_metadata),
             predicate,
             metrics,
         );
@@ -308,7 +318,7 @@ impl RowGroupAccessPlanFilter {
         arrow_schema: &Schema,
         parquet_schema: &SchemaDescriptor,
         groups: &[RowGroupMetaData],
-        missing_null_counts_as_zero: bool,
+        file_metadata: Option<&FileMetaData>,
         predicate: &PruningPredicate,
         metrics: &ParquetFileMetrics,
     ) {
@@ -325,9 +335,13 @@ impl RowGroupAccessPlanFilter {
 
         let pruning_stats = RowGroupPruningStatistics {
             parquet_schema,
+            column_orders: file_metadata
+                .and_then(|metadata| metadata.column_orders())
+                .map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema,
-            missing_null_counts_as_zero,
+            missing_null_counts_as_zero: file_metadata
+                .is_some_and(missing_null_counts_are_zero),
         };
 
         // try to prune the row groups in a single call
@@ -380,8 +394,8 @@ impl RowGroupAccessPlanFilter {
         if candidate_row_group_indices.is_empty() {
             return;
         }
-
         let arrow_schema = pruning_stats.arrow_schema;
+
         let mut inverted_expr: Arc<dyn PhysicalExpr> =
             Arc::new(NotExpr::new(Arc::clone(predicate.orig_expr())));
 
@@ -424,6 +438,7 @@ impl RowGroupAccessPlanFilter {
 
         let inverted_pruning_stats = RowGroupPruningStatistics {
             parquet_schema: pruning_stats.parquet_schema,
+            column_orders: pruning_stats.column_orders,
             row_group_metadatas: candidate_row_group_indices
                 .iter()
                 .map(|&i| &groups[i])
@@ -503,6 +518,7 @@ impl RowGroupAccessPlanFilter {
 /// duplicating the statistics-to-`PruningStatistics` plumbing.
 pub(crate) struct RowGroupPruningStatistics<'a> {
     pub(crate) parquet_schema: &'a SchemaDescriptor,
+    pub(crate) column_orders: Option<&'a [ColumnOrder]>,
     pub(crate) row_group_metadatas: Vec<&'a RowGroupMetaData>,
     pub(crate) arrow_schema: &'a Schema,
     pub(crate) missing_null_counts_as_zero: bool,
@@ -510,14 +526,11 @@ pub(crate) struct RowGroupPruningStatistics<'a> {
 
 impl<'a> RowGroupPruningStatistics<'a> {
     /// Return an iterator over the row group metadata
-    fn metadata_iter(&'a self) -> impl Iterator<Item = &'a RowGroupMetaData> + 'a {
+    fn metadata_iter(&self) -> impl Iterator<Item = &'a RowGroupMetaData> + '_ {
         self.row_group_metadatas.iter().copied()
     }
 
-    fn statistics_converter<'b>(
-        &'a self,
-        column: &'b Column,
-    ) -> Result<StatisticsConverter<'a>> {
+    fn statistics_converter(&self, column: &Column) -> Result<StatisticsConverter<'a>> {
         Ok(StatisticsConverter::try_new(
             &column.name,
             self.arrow_schema,
@@ -527,19 +540,53 @@ impl<'a> RowGroupPruningStatistics<'a> {
         // when pruning groups or when proving that every row matches the predicate.
         .with_missing_null_counts_as_zero(self.missing_null_counts_as_zero))
     }
+
+    fn min_max_statistics_converter(
+        &self,
+        column: &Column,
+    ) -> Option<StatisticsConverter<'a>> {
+        let converter = self.statistics_converter(column).ok()?;
+        let parquet_index = converter.parquet_column_index();
+        if parquet_index.is_some_and(|index| {
+            has_untrusted_min_max_order(self.parquet_schema, self.column_orders, index)
+        }) {
+            return None;
+        }
+        Some(converter)
+    }
+
+    fn mask_untrusted_unsigned_stats(
+        &self,
+        parquet_index: Option<usize>,
+        values: ArrayRef,
+    ) -> Option<ArrayRef> {
+        if !has_untrusted_unsigned_stats(
+            self.parquet_schema,
+            parquet_index,
+            self.metadata_iter(),
+        ) {
+            return Some(values);
+        }
+        // A file may mix legacy and modern row-group statistics. Keep the
+        // modern bounds usable rather than discarding this entire column.
+        let mask = BooleanArray::from_iter(self.metadata_iter().map(|group| {
+            has_untrusted_unsigned_stats(self.parquet_schema, parquet_index, [group])
+        }));
+        nullif(values.as_ref(), &mask).ok()
+    }
 }
 
 impl PruningStatistics for RowGroupPruningStatistics<'_> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
-        self.statistics_converter(column)
-            .and_then(|c| Ok(c.row_group_mins(self.metadata_iter())?))
-            .ok()
+        let converter = self.min_max_statistics_converter(column)?;
+        let values = converter.row_group_mins(self.metadata_iter()).ok()?;
+        self.mask_untrusted_unsigned_stats(converter.parquet_column_index(), values)
     }
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
-        self.statistics_converter(column)
-            .and_then(|c| Ok(c.row_group_maxes(self.metadata_iter())?))
-            .ok()
+        let converter = self.min_max_statistics_converter(column)?;
+        let values = converter.row_group_maxes(self.metadata_iter()).ok()?;
+        self.mask_untrusted_unsigned_stats(converter.parquet_column_index(), values)
     }
 
     fn num_containers(&self) -> usize {
