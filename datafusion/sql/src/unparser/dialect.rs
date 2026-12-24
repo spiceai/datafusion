@@ -453,6 +453,12 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// Whether the SQL is for DataFusion, where each function, comparison and sort has the
+    /// same result. `x = ANY (array)` is then written for every array.
+    fn is_datafusion(&self) -> bool {
+        false
+    }
+
     /// Whether this function of an array, or that returns one, has the same result in the
     /// engine: the same elements in the same order, with their NULLs, and NULL for the same
     /// arguments. `x = ANY (array)` is refused when its array is made with another function.
@@ -880,6 +886,10 @@ impl Dialect for DefaultDialect {
         if needs_quote { Some('"') } else { None }
     }
 
+    fn is_datafusion(&self) -> bool {
+        true
+    }
+
     fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
         true
     }
@@ -950,6 +960,13 @@ impl Dialect for PostgreSqlDialect {
         func_name: &str,
         args: &[Expr],
     ) -> Result<Option<ast::Expr>> {
+        // A set-returning function there: it makes rows, also of the columns beside it.
+        if func_name == "generate_series" {
+            return not_impl_err!(
+                "generate_series as an array in PostgreSQL, which returns a row for each element"
+            );
+        }
+
         if func_name == "array_has" {
             return self.array_has_to_sql(unparser, args);
         }

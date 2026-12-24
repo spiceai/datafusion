@@ -1773,6 +1773,127 @@ async fn arrays_that_postgres_does_not_have_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// `generate_series` makes rows in the `SELECT` list of PostgreSQL, so `array_agg` of the
+/// column beside it has other elements.
+#[tokio::test]
+async fn generate_series_as_an_array_is_refused_in_postgres() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT) AS VALUES (1, 0), (2, 2)")
+        .await?
+        .collect()
+        .await?;
+    let dialect = PostgreSqlDialect {};
+    let unparser = Unparser::new(&dialect);
+    for query in [
+        "SELECT 2 = ANY(array_agg(id)) AS v, count(u) AS n FROM (SELECT id, generate_series(x, 1, 1) AS u FROM t) z",
+        "SELECT id, generate_series(x, 1) AS u FROM t",
+        "SELECT id FROM t WHERE array_length(generate_series(x, 1)) = 1",
+    ] {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        for plan in [ctx.state().optimize(&plan)?, plan] {
+            let error = unparser.plan_to_sql(&plan).expect_err(query);
+            let error = error.strip_backtrace();
+            assert!(error.contains("generate_series as an array"), "{error}");
+        }
+    }
+    // The optimizer removes a column that is not read.
+    let query = "SELECT id, 2 = ANY([id, x]) AS v FROM (SELECT id, x, generate_series(x, 1) AS u FROM t) z";
+    let plan = ctx.sql(query).await?.into_unoptimized_plan();
+    unparser.plan_to_sql(&plan).expect_err(query);
+    let sql = unparser.plan_to_sql(&ctx.state().optimize(&plan)?)?;
+    assert!(!sql.to_string().contains("generate_series"), "{sql}");
+    Ok(())
+}
+
+/// The array of a `LATERAL` subquery depends on the relations beside it.
+#[tokio::test]
+async fn any_over_an_array_of_a_lateral_subquery_ends() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql(
+        "CREATE TABLE t (id BIGINT, a BIGINT[]) AS VALUES (1, [1, NULL]), (2, [2, 2])",
+    )
+    .await?
+    .collect()
+    .await?;
+    let from = "(SELECT id, a, array_distinct(a) AS d FROM t) l CROSS JOIN LATERAL";
+    let unsupported = "Unsupported operator: Subquery";
+    let refused = "made with array_distinct";
+    for (query, expected) in [
+        (
+            "SELECT 1 = ANY(q.b) AS r FROM t l CROSS JOIN LATERAL (SELECT r.a AS b FROM t r WHERE r.id = l.id) q".to_string(),
+            unsupported,
+        ),
+        (
+            format!("SELECT 1 = ANY(q.b) AS r FROM {from} (SELECT r.a AS b FROM t r WHERE r.id = l.id) q"),
+            unsupported,
+        ),
+        (
+            format!("SELECT 1 = ANY(q.b) AS r FROM {from} (SELECT r.a AS b FROM t r WHERE r.id = l.id) AS q(b)"),
+            unsupported,
+        ),
+        (
+            format!("SELECT 1 = ANY(q.b) AS r FROM {from} (SELECT r.a AS b FROM t r WHERE r.id = array_length(l.d)) q"),
+            refused,
+        ),
+        (
+            format!("SELECT 1 = ANY(q.b) AS r FROM {from} (SELECT l.d AS b) AS q(b)"),
+            refused,
+        ),
+        (
+            format!("SELECT 1 = ANY(q.b) AS r FROM {from} (SELECT p.b FROM t r CROSS JOIN LATERAL (SELECT l.d AS b WHERE r.id = l.id) p) q"),
+            refused,
+        ),
+        (
+            format!("SELECT 1 = ANY(q.b) AS r FROM {from} (SELECT (SELECT s.a FROM t s WHERE s.id = l.id AND s.a = l.d LIMIT 1) AS b FROM t r) q"),
+            refused,
+        ),
+    ] {
+        let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let duckdb = DuckDBDialect::new();
+            let sql = Unparser::new(&duckdb).plan_to_sql(&plan);
+            let _ = sender.send(sql.map(|s| s.to_string()).map_err(|e| e.to_string()));
+        });
+        let error = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("no SQL and no error for {query}"))
+            .expect_err(&query);
+        assert!(error.contains(expected), "{query}\n{error}");
+    }
+    Ok(())
+}
+
+/// The default dialect writes SQL for DataFusion, which evaluates it as the plan.
+#[tokio::test]
+async fn any_over_every_array_is_written_for_datafusion() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (i BIGINT, f DOUBLE, w VARCHAR, a BIGINT[], b BIGINT[]) AS VALUES (1, 2.0, 'b', [1], [2]), (2, 1.0, 'a', [2, NULL], [3])")
+        .await?
+        .collect()
+        .await?;
+    let unparser = Unparser::default();
+    for query in [
+        "SELECT 2 = ANY(a) AS r FROM (SELECT a, row_number() OVER (ORDER BY f) AS rn FROM t) w WHERE rn = 1",
+        "SELECT 2 = ANY(array_agg(i ORDER BY f)) AS r, 2 = ANY(array_slice(array_agg(i ORDER BY w), 1, 1)) AS s FROM t",
+        "SELECT 2 = ANY(a) AS r FROM t WHERE a < b",
+        "SELECT 2 = ANY(a) AS r FROM (SELECT a FROM t ORDER BY a LIMIT 1) s",
+        "SELECT 3 = ANY(array_distinct(a)) AS r, [2] = ANY([a, b]) AS s FROM t",
+        "SELECT 1 = ANY(coalesce(a, [])) AS r, 2 <> ALL(generate_series(i, 2)) AS s FROM t",
+    ] {
+        let rows = csv_rows(&ctx, query).await?;
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        for plan in [ctx.state().optimize(&plan)?, plan] {
+            let sql = unparser.plan_to_sql(&plan)?.to_string();
+            // The planner reserves the names that the optimizer gives.
+            if !sql.contains("__common_expr") {
+                assert_eq!(csv_rows(&ctx, &sql).await?, rows, "{query}\n{sql}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `= ANY((SELECT ..))` compares with the rows of the subquery.
 #[tokio::test]
 async fn eq_any_over_the_array_of_a_subquery_is_refused_in_postgres() -> Result<()> {

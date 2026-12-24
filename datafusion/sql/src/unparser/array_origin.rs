@@ -48,9 +48,10 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The scope around `input`. A `LATERAL` input reads the columns of its siblings.
+    /// The scope around `input`. A `LATERAL` input of a join reads the columns of its
+    /// siblings, also below an alias.
     fn around(&'a self, input: &LogicalPlan) -> Option<&'a Scope<'a>> {
-        if matches!(input, LogicalPlan::Subquery(_)) {
+        if matches!(self.node, LogicalPlan::Join(_)) && is_lateral(input) {
             Some(self)
         } else {
             self.outer
@@ -74,11 +75,17 @@ impl<'a> Scope<'a> {
 
 /// Refuses each `x = ANY (array)` of `plan` whose array the engine can make differently.
 pub(super) fn check_plan(unparser: &Unparser, plan: &LogicalPlan) -> Result<()> {
+    if unparser.dialect.is_datafusion() {
+        return Ok(());
+    }
     Origins::new(unparser).find_in_plan(plan, None)
 }
 
 /// [`check_plan`] for an expression without a plan. Its columns count as columns of a table.
 pub(super) fn check_expr(unparser: &Unparser, expr: &Expr) -> Result<()> {
+    if unparser.dialect.is_datafusion() {
+        return Ok(());
+    }
     Origins::new(unparser).find_in_expr(expr, None)
 }
 
@@ -89,6 +96,9 @@ struct Origins<'u> {
     followed: HashSet<(usize, usize)>,
     /// Nodes whose rows were checked, by address.
     rows: HashSet<usize>,
+    /// Nodes with every expression checked, by address. A column that is not found leads
+    /// back to a node around it.
+    all: HashSet<usize>,
 }
 
 impl<'u> Origins<'u> {
@@ -97,6 +107,7 @@ impl<'u> Origins<'u> {
             unparser,
             followed: HashSet::new(),
             rows: HashSet::new(),
+            all: HashSet::new(),
         }
     }
 
@@ -142,7 +153,7 @@ impl<'u> Origins<'u> {
                 match e {
                     Expr::Column(column) => self.follow(column, scope)?,
                     Expr::OuterReferenceColumn(_, column) => {
-                        self.follow(column, scope.and_then(|s| s.outer))?
+                        self.follow_outer(column, scope.and_then(|s| s.outer))?
                     }
                     Expr::ScalarSubquery(subquery) => {
                         self.check_output(&subquery.subquery, 0, scope)?
@@ -350,6 +361,23 @@ impl<'u> Origins<'u> {
         Ok(())
     }
 
+    /// [`Self::follow`] for a column of a query around this one, at any depth.
+    fn follow_outer(
+        &mut self,
+        column: &Column,
+        nearest: Option<&Scope<'_>>,
+    ) -> Result<()> {
+        let mut scope = nearest;
+        while let Some(s) = scope {
+            let inputs = s.node.inputs();
+            if inputs.iter().any(|i| i.schema().has_column(column)) {
+                return self.follow(column, Some(s));
+            }
+            scope = s.outer;
+        }
+        self.follow(column, nearest)
+    }
+
     /// Checks the expression that output `index` of `plan` comes from.
     fn check_output(
         &mut self,
@@ -436,6 +464,9 @@ impl<'u> Origins<'u> {
 
     /// Checks every expression of `plan`, for a node whose outputs are not known.
     fn check_all(&mut self, plan: &LogicalPlan, outer: Option<&Scope<'_>>) -> Result<()> {
+        if !self.all.insert(std::ptr::from_ref(plan).addr()) {
+            return Ok(());
+        }
         crate::stack::maybe_grow(|| {
             let scope = Scope::new(plan, outer);
             plan.apply_expressions(|expr| {
@@ -447,6 +478,15 @@ impl<'u> Origins<'u> {
             }
             Ok(())
         })
+    }
+}
+
+fn is_lateral(input: &LogicalPlan) -> bool {
+    match input {
+        LogicalPlan::Subquery(_) => true,
+        LogicalPlan::SubqueryAlias(alias) => is_lateral(&alias.input),
+        LogicalPlan::Projection(projection) => is_lateral(&projection.input),
+        _ => false,
     }
 }
 
