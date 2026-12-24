@@ -38,6 +38,7 @@ mod dispatch;
 mod dynamic_filters;
 mod exprs;
 mod filters;
+mod function_calls;
 mod joins;
 mod leaves;
 mod limits;
