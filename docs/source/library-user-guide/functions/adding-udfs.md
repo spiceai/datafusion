@@ -1432,6 +1432,9 @@ Passed struct includes function arguments as a slice of `Expr`s.
 In the `call_with_args` method, you parse the input `Expr`s and return a `TableProvider`. You might also want to do some
 validation of the input `Expr`s, e.g. checking that the number of arguments is correct.
 
+The `volatility` method says whether two calls in one query with the same arguments return the same rows. The default is
+`Volatility::Volatile`, and `ANY`, `ALL` and `IN` refuse a subquery that calls such a function.
+
 ```rust
 use std::sync::Arc;
 use datafusion::common::{plan_err, ScalarValue, Result};
@@ -1440,13 +1443,18 @@ use datafusion::arrow::array::{ArrayRef, Int64Array};
 use datafusion::datasource::memory::MemTable;
 use arrow::record_batch::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, Volatility};
 
 /// A table function that returns a table provider with the value as a single column
 #[derive(Debug)]
 pub struct EchoFunction {}
 
 impl TableFunctionImpl for EchoFunction {
+    // The same argument always gives the same rows
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let exprs = args.exprs();
         let Some(Expr::Literal(ScalarValue::Int64(Some(value)), _)) = exprs.get(0) else {
@@ -1482,13 +1490,17 @@ With the UDTF implemented, you can register it with the `SessionContext`:
 # use datafusion::datasource::memory::MemTable;
 # use arrow::record_batch::RecordBatch;
 # use arrow::datatypes::{DataType, Field, Schema};
-# use datafusion_expr::Expr;
+# use datafusion_expr::{Expr, Volatility};
 #
 # /// A table function that returns a table provider with the value as a single column
 # #[derive(Debug, Default)]
 # pub struct EchoFunction {}
 #
 # impl TableFunctionImpl for EchoFunction {
+#     fn volatility(&self) -> Volatility {
+#         Volatility::Immutable
+#     }
+#
 #    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
 #        let exprs = args.exprs();
 #         let Some(Expr::Literal(ScalarValue::Int64(Some(value)), _)) = exprs.get(0) else {

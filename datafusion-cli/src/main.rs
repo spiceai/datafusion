@@ -841,6 +841,72 @@ mod tests {
         Ok(())
     }
 
+    /// `expires_in` is computed at each call, so two calls in one query can differ, and
+    /// `IN` has to refuse the function. The other caches only change with the files.
+    #[tokio::test]
+    async fn test_list_files_cache_is_volatile() -> Result<(), DataFusionError> {
+        let list_files_cache = Arc::new(DefaultCache::new_with_ttl(
+            1024 * 1024,
+            Some(Duration::from_secs(600)),
+        ));
+        let rt = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default()
+                    .with_list_files_cache(Some(list_files_cache)),
+            )
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), rt);
+        ctx.register_object_store(
+            &Url::parse("mem://listed").unwrap(),
+            Arc::new(InMemory::new()),
+        );
+        let caches = ctx.task_ctx().runtime_env().cache_manager.clone();
+        ctx.register_udtf(
+            "list_files_cache",
+            Arc::new(ListFilesCacheFunc::new(Arc::clone(&caches))),
+        );
+        ctx.register_udtf("metadata_cache", Arc::new(MetadataCacheFunc::new(caches)));
+        for sql in [
+            "COPY (SELECT 1 AS a) TO 'mem://listed/0.parquet' STORED AS PARQUET",
+            "CREATE EXTERNAL TABLE listed STORED AS PARQUET LOCATION 'mem://listed/'",
+            "SELECT * FROM listed",
+        ] {
+            ctx.sql(sql).await?.collect().await?;
+        }
+
+        let differ = "SELECT a.expires_in FROM list_files_cache() a CROSS JOIN list_files_cache() b
+                      WHERE a.expires_in <> b.expires_in";
+        let start = std::time::Instant::now();
+        while ctx.sql(differ).await?.count().await? == 0 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+        }
+
+        let error = ctx
+            .sql(
+                "WITH a AS (SELECT cast(expires_in AS bigint) e FROM list_files_cache()),
+                      b AS (SELECT cast(expires_in AS bigint) e FROM list_files_cache())
+                 SELECT a.e, b.e, a.e IN (SELECT e FROM b) AS hit FROM a CROSS JOIN b",
+            )
+            .await?
+            .collect()
+            .await
+            .expect_err("refused");
+        assert!(
+            error
+                .to_string()
+                .contains("with a volatile function or table function"),
+            "{error}"
+        );
+
+        let batches = ctx
+            .sql("SELECT 'x' IN (SELECT path FROM metadata_cache()) AS hit")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_list_files_cache() -> Result<(), DataFusionError> {
         let list_files_cache = Arc::new(DefaultCache::new_with_ttl(

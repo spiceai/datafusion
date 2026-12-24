@@ -969,8 +969,9 @@ impl ListFilesCacheFunc {
 }
 
 impl TableFunctionImpl for ListFilesCacheFunc {
+    /// `expires_in` is computed at each call.
     fn volatility(&self) -> Volatility {
-        Volatility::Stable
+        Volatility::Volatile
     }
 
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {

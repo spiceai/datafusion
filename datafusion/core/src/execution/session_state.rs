@@ -2205,9 +2205,11 @@ impl ContextProvider for SessionContextProvider<'_> {
                 }
             })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
-        let is_volatile = tbl_func.function().volatility()
-            == datafusion_expr::Volatility::Volatile
-            || args.iter().any(Expr::is_volatile);
+        let mut is_volatile =
+            tbl_func.function().volatility() == datafusion_expr::Volatility::Volatile;
+        for arg in &args {
+            is_volatile |= datafusion_expr::utils::is_volatile_over(arg, &[])?;
+        }
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 

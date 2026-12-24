@@ -23,7 +23,9 @@ use datafusion::prelude::SessionContext;
 use datafusion_catalog::TableFunctionImpl;
 use datafusion_catalog::{Session, TableFunctionArgs};
 use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{EmptyRelation, Expr, LogicalPlan, Projection, TableType};
+use datafusion_expr::{
+    EmptyRelation, Expr, LogicalPlan, Projection, TableType, Volatility,
+};
 
 use async_trait::async_trait;
 
@@ -183,6 +185,10 @@ impl SimpleCsvTable {
 struct SimpleCsvTableFunc {}
 
 impl TableFunctionImpl for SimpleCsvTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let exprs = args.exprs();
         let mut new_exprs = vec![];
@@ -205,6 +211,26 @@ impl TableFunctionImpl for SimpleCsvTableFunc {
     }
 }
 
+/// A function that only reads a file can be compared with `IN`.
+#[tokio::test]
+async fn test_udtf_in_a_comparison() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_udtf("read_csv", Arc::new(SimpleCsvTableFunc {}));
+    let rbs = ctx
+        .sql("SELECT 'BRAZIL' IN (SELECT n_name FROM read_csv('tests/tpch-csv/nation.csv')) AS hit")
+        .await?
+        .collect()
+        .await?;
+    insta::assert_snapshot!(batches_to_string(&rbs), @r"
+    +------+
+    | hit  |
+    +------+
+    | true |
+    +------+
+    ");
+    Ok(())
+}
+
 /// Test that expressions passed to UDTFs are properly type-coerced
 /// This is a regression test for https://github.com/apache/datafusion/issues/19914
 #[tokio::test]
@@ -215,6 +241,10 @@ async fn test_udtf_type_coercion() -> Result<()> {
     struct NoOpTableFunc;
 
     impl TableFunctionImpl for NoOpTableFunc {
+        fn volatility(&self) -> Volatility {
+            Volatility::Immutable
+        }
+
         fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
             let schema = Arc::new(arrow::datatypes::Schema::empty());
             Ok(Arc::new(MemTable::try_new(schema, vec![vec![]])?))
@@ -254,6 +284,10 @@ fn read_csv_batches(csv_path: impl AsRef<Path>) -> Result<(SchemaRef, Vec<Record
 struct Lookup;
 
 impl TableFunctionImpl for Lookup {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     fn bind_with_input(
         &self,
         args: TableFunctionArgs,
