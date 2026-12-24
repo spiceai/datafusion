@@ -758,6 +758,91 @@ from (values (1, NULL), (2, NULL), (3, 4)) t(x, y);
 2 true NULL 0
 3 false NULL 1
 
+# Arrays that a function, a cast or a CASE makes from the columns.
+query IBBBBBB rowsort
+select k, 3 = any(try_cast(make_array(k, NULL) as INT[])), 3 = any(array_append(make_array(k), NULL)), 3 = any(array_concat(make_array(k), make_array(NULL))),
+  3 = any(coalesce(make_array(k, NULL), make_array(1))), 3 = any(case when k = 1 then make_array(k, NULL) else make_array(k) end), 3 = any(try_cast(make_array('1', 'x') as INT[]))
+from (values (1), (2), (3)) t(k);
+----
+1 NULL NULL NULL NULL NULL NULL
+2 NULL NULL NULL NULL false NULL
+3 true true true true true NULL
+
+query I
+select k from (values (1), (2)) t(k) where not (3 = any(array_append(make_array(k), NULL)));
+----
+
+query B
+select 3 = any(array_agg(k)) from (values (1), (NULL)) t(k);
+----
+NULL
+
+# Binary elements, with and without a NULL.
+query BBB
+select 'a'::BINARY = any(make_array('a', NULL)::BINARY[]), 'b'::BINARY = any(make_array('a', NULL)::BINARY[]), 'a'::BINARY = any(make_array(try_cast('a' as BINARY)));
+----
+true NULL true
+
+# The array is a parameter, with and without a type.
+statement ok
+prepare eq_any_untyped as select 3 = any($1);
+
+statement ok
+prepare eq_any_typed(INT[]) as select 3 = any($1);
+
+statement ok
+prepare eq_any_both as select $1 = any($2);
+
+query B
+execute eq_any_untyped(make_array(1, NULL));
+----
+NULL
+
+query B
+execute eq_any_untyped(make_array(1, 3, NULL));
+----
+true
+
+query B
+execute eq_any_untyped(make_array(1, 2));
+----
+false
+
+query B
+execute eq_any_untyped(NULL);
+----
+NULL
+
+query B
+execute eq_any_typed(make_array(1, NULL));
+----
+NULL
+
+query B
+execute eq_any_both(named_struct('a', 2), make_array(named_struct('a', 1), NULL));
+----
+NULL
+
+query B
+execute eq_any_both('x', make_array('a', 'b'));
+----
+false
+
+statement ok
+deallocate eq_any_untyped;
+
+statement ok
+deallocate eq_any_typed;
+
+statement ok
+deallocate eq_any_both;
+
+# An array column is not covered: this should be NULL.
+query B
+select 3 = any(a) from (values (make_array(1, NULL))) t(a);
+----
+false
+
 # The same comparison in GROUP BY, HAVING, ORDER BY and DISTINCT ON.
 query BI
 select x = any(make_array(NULL, 2)), count(*) from (values (1), (2), (3), (NULL)) t(x)
@@ -787,11 +872,13 @@ describe select x = any(make_array(NULL, 2)), not (x = any(make_array(NULL, 2)))
 array_has(make_array(NULL,Int64(2)),t.x) Boolean YES
 NOT array_has(make_array(NULL,Int64(2)),t.x) Boolean YES
 
-# An array of structs keeps the plan of `array_has`, which is false beside a NULL.
-query B
-select named_struct('a', 1) = any(make_array(named_struct('a', 1), NULL));
+# Elements that are structs, lists or maps. DuckDB gives the same rows.
+query BBBBBB
+select named_struct('a', 1) = any(make_array(named_struct('a', 1), NULL)), named_struct('a', 2) = any(make_array(named_struct('a', 1), NULL)),
+  make_array(1) = any(make_array(make_array(1), NULL)), make_array(2) = any(make_array(make_array(1), NULL)), make_array(2) = any(make_array(make_array(1), make_array(3))),
+  map(make_array('b'), make_array(1)) = any(make_array(map(make_array('a'), make_array(1)), NULL));
 ----
-true
+true NULL true NULL false NULL
 
 # Without a NULL the plan and the column name are those of `array_has`.
 query TT

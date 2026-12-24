@@ -1407,6 +1407,87 @@ fn nest_each_operand(operators: &[&str], operands: &[String]) -> Vec<String> {
     nested
 }
 
+/// `= ANY` over an array that can hold a NULL.
+const EQ_ANY_QUERIES: [&str; 8] = [
+    "SELECT x = ANY(ARRAY[x, NULL]) AS r FROM t",
+    "SELECT y = ANY(ARRAY[x, NULL]) AS r FROM t",
+    "SELECT id AS r FROM t WHERE NOT (y = ANY(ARRAY[x, 2]))",
+    "SELECT id AS r FROM t WHERE NOT (3 = ANY(array_append(ARRAY[id], x)))",
+    "SELECT 3 = ANY(coalesce(ARRAY[id, x], ARRAY[1])) AS r FROM t",
+    "SELECT 3 = ANY(ARRAY[1, NULL]) AS r FROM t",
+    "SELECT y = ANY(ARRAY[x, NULL]) AS r, count(*) AS c FROM t GROUP BY y = ANY(ARRAY[x, NULL])",
+    "SELECT ARRAY[id] = ANY(ARRAY[ARRAY[x], CASE WHEN id < 3 THEN ARRAY[y] END]) AS r FROM t",
+];
+
+/// The DuckDB SQL of each query in [`EQ_ANY_QUERIES`], from its plan before and after the
+/// optimizer, and the rows here.
+async fn eq_any_as_duckdb_sql() -> Result<Vec<(String, [String; 2], Vec<String>)>> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, y BIGINT) AS VALUES (1, 1, 1), (2, NULL, 5), (3, 2, NULL), (4, 7, 2)")
+        .await?
+        .collect()
+        .await?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let mut queries = vec![];
+    for query in EQ_ANY_QUERIES {
+        let plan = ctx.sql(query).await?.into_unoptimized_plan();
+        let optimized = ctx.state().optimize(&plan)?;
+        let sql = [
+            unparser.plan_to_sql(&plan)?.to_string(),
+            unparser.plan_to_sql(&optimized)?.to_string(),
+        ];
+        queries.push((query.to_string(), sql, csv_rows(&ctx, query).await?));
+    }
+    Ok(queries)
+}
+
+/// DuckDB has no `array_position` with a start.
+/// `eq_any_with_a_null_runs_in_duckdb` runs the same SQL there.
+#[tokio::test]
+async fn eq_any_with_a_null_has_no_start_position() -> Result<()> {
+    for (query, unparsed, _) in eq_any_as_duckdb_sql().await? {
+        for sql in unparsed {
+            assert!(!sql.contains(", NULL, 1)"), "{query}\n{sql}");
+            assert!(
+                sql.contains("array_position(") || !query.contains("[x, NULL]"),
+                "{query}\n{sql}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs the duckdb command"]
+async fn eq_any_with_a_null_runs_in_duckdb() -> Result<()> {
+    let duckdb = |query: &str| -> Vec<String> {
+        let output = std::process::Command::new("duckdb")
+            .args(["-csv", "-noheader", "-nullvalue", "", "-c"])
+            .arg("CREATE TABLE t (id BIGINT, x BIGINT, y BIGINT); INSERT INTO t VALUES (1, 1, 1), (2, NULL, 5), (3, 2, NULL), (4, 7, 2)")
+            .args(["-c", query])
+            .output()
+            .expect("run duckdb");
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{query}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).expect("UTF-8");
+        let mut rows: Vec<_> = text.lines().map(|row| row.replace('"', "")).collect();
+        rows.sort_unstable();
+        rows
+    };
+    for (query, unparsed, rows) in eq_any_as_duckdb_sql().await? {
+        let rows: Vec<_> = rows.iter().map(|row| row.replace('"', "")).collect();
+        assert_eq!(rows, duckdb(&query), "{query}");
+        for sql in unparsed {
+            assert_eq!(rows, duckdb(&sql), "{query}\n{sql}");
+        }
+    }
+    Ok(())
+}
+
 /// Compares each query with its unparsed form. The queries that fail must be the
 /// ones in `refused`, each with an error that has the text beside it.
 async fn assert_unparsed_queries_agree(
@@ -1513,8 +1594,8 @@ async fn unparsed_boolean_operators_keep_their_grouping() -> Result<()> {
         .iter()
         .map(|expression| format!("SELECT id FROM t WHERE {expression}"))
         .collect();
-    // One comparison with a subquery inside another. These fail in DataFusion
-    // 55 and in the unmodified 56.0.0 too.
+    // One comparison with a subquery inside another. These fail in the
+    // unmodified 56.0.0 too. DataFusion 55 runs the four with `exists`.
     let in_subquery = "Physical plan does not support logical expression InSubquery";
     let exists = "Physical plan does not support logical expression Exists";
     let no_column = "No field named t.a";

@@ -1159,7 +1159,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     &plan.using_columns()?,
                 )?;
 
-                Ok(SelectExpr::Expression(name_eq_any_as_array_has(col)?))
+                Ok(SelectExpr::Expression(name_eq_any_as_array_has(
+                    col,
+                    plan.schema(),
+                )?))
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 let select_expr =

@@ -38,6 +38,7 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_functions_nested::expr_fn::{
     array_has, array_max, array_min, array_position, cardinality,
 };
+use datafusion_functions_nested::position::array_position_udf;
 
 mod binary_op;
 mod function;
@@ -785,12 +786,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     let left_expr = self.sql_to_expr(*left, schema, planner_context)?;
                     let right_expr = self.sql_to_expr(*right, schema, planner_context)?;
                     refuse_volatile_array_comparison(&left_expr, &right_expr)?;
-                    if compare_op == BinaryOperator::Eq
-                        && constant_array_may_hold_null(&right_expr, schema)
-                    {
-                        return plan_eq_any_with_null_elements(left_expr, right_expr);
-                    }
-                    plan_any_op(left_expr, right_expr, &compare_op)
+                    let not_found = if compare_op == BinaryOperator::Eq {
+                        eq_any_not_found(&left_expr, &right_expr, schema)?
+                    } else {
+                        None
+                    };
+                    let found = plan_any_op(left_expr, right_expr, &compare_op)?;
+                    Ok(match not_found {
+                        Some(not_found) => found.or(not_found),
+                        None => found,
+                    })
                 }
             },
             SQLExpr::AllOp {
@@ -1571,59 +1576,85 @@ fn refuse_volatile_array_comparison(left: &Expr, right: &Expr) -> Result<()> {
     Ok(())
 }
 
-/// Whether `array` can hold a NULL element that [`plan_eq_any_with_null_elements`] has
-/// to look for: an array constructor, also below a cast, with a nullable element, or another
-/// array that reads no column, such as a parameter. An array column is not included, and
-/// neither is an array of structs, lists or maps, in which `array_position` cannot look.
-fn constant_array_may_hold_null(array: &Expr, schema: &DFSchema) -> bool {
-    let is_flat = array.get_type(schema).is_ok_and(|t| match t {
-        DataType::List(element)
-        | DataType::LargeList(element)
-        | DataType::FixedSizeList(element, _) => !element.data_type().is_nested(),
-        _ => false,
-    });
-    let mut constructor = array;
-    while let Expr::Cast(cast) = constructor {
-        constructor = &cast.expr;
+/// The value of `needle = ANY(array)` when `array_has` does not find `needle`: NULL if the
+/// array has a NULL element, else FALSE, which folds away. Returns `None` where `array_has`
+/// is planned alone:
+/// * for an array constructor, also below a cast, whose elements cannot be NULL;
+/// * for an array that is a column, also below a cast. The result is wrong beside a NULL
+///   there: false, and not NULL.
+fn eq_any_not_found(
+    needle: &Expr,
+    array: &Expr,
+    schema: &DFSchema,
+) -> Result<Option<Expr>> {
+    // A TRY_CAST can make an element NULL, so what is below it does not count.
+    let mut source = array;
+    while let Expr::Cast(cast) = source {
+        source = &cast.expr;
     }
-    is_flat
-        && match constructor {
-            Expr::ScalarFunction(ScalarFunction { func, args })
-                if func.name() == "make_array" =>
-            {
-                args.iter().any(|arg| arg.nullable(schema).unwrap_or(true))
-            }
-            array => {
-                !array.any_column_refs()
-                    && !array.contains_outer()
-                    && !array.contains_scalar_subquery()
-            }
+    if let Expr::ScalarFunction(ScalarFunction { func, args }) = source
+        && func.name() == "make_array"
+        && !args.iter().any(|arg| arg.nullable(schema).unwrap_or(true))
+    {
+        return Ok(None);
+    }
+    while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) = source
+    {
+        source = expr;
+    }
+    if matches!(source, Expr::Column(_) | Expr::OuterReferenceColumn(..)) {
+        return Ok(None);
+    }
+
+    // The type of a parameter can be unknown until it is bound.
+    let known_type = |expr: &Expr| match expr.get_type(schema) {
+        Ok(DataType::Null) | Err(_) => None,
+        Ok(data_type) => Some(data_type),
+    };
+    let array_type = known_type(array);
+    let element_type = match &array_type {
+        Some(
+            DataType::List(element)
+            | DataType::LargeList(element)
+            | DataType::FixedSizeList(element, _),
+        ) => Some(element.data_type().clone()),
+        Some(_) => return Ok(None),
+        None if array.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))? => {
+            known_type(needle)
         }
+        None => return Ok(None),
+    };
+    let null = match element_type {
+        Some(element) => lit(ScalarValue::try_new_null(&element)?),
+        // This has the type of `needle` once its parameter is bound.
+        None => when(lit(false), needle.clone()).end()?,
+    };
+    let null_result = lit(ScalarValue::Boolean(None));
+    let has_null = array_position_udf()
+        .call(vec![array.clone(), null])
+        .is_not_null();
+    if array_type.is_some() {
+        when(has_null, null_result).otherwise(lit(false))
+    } else {
+        // `array_position` does not accept a bound NULL.
+        when(array.clone().is_null(), null_result.clone())
+            .when(has_null, null_result)
+            .otherwise(lit(false))
+    }
+    .map(Some)
 }
 
-/// Plans `needle = ANY(array)` as `array_has(array, needle) OR <NULL if the array has a
-/// NULL element, else FALSE>`. `array_has` alone is false for a needle that is not found
-/// beside a NULL, where SQL asks for NULL. For an array without NULLs the second operand
-/// folds to FALSE, which leaves the plan of `array_has`.
-fn plan_eq_any_with_null_elements(needle: Expr, array: Expr) -> Result<Expr> {
-    let null = lit(ScalarValue::Null);
-    let has_null = array_position(array.clone(), null, lit(1i64)).is_not_null();
-    let not_found =
-        when(has_null, lit(ScalarValue::Boolean(None))).otherwise(lit(false))?;
-    Ok(array_has(array, needle).or(not_found))
-}
-
-/// Gives a SELECT item without an alias the name it has when each comparison planned by
-/// [`plan_eq_any_with_null_elements`] is the plain `array_has`. The name cannot be an alias
-/// inside the expression, because a GROUP BY would then not match it.
-pub(crate) fn name_eq_any_as_array_has(expr: Expr) -> Result<Expr> {
+/// Gives a SELECT item without an alias the name it has when each `= ANY` in it is the
+/// plain `array_has`, without [`eq_any_not_found`]. The name cannot be an alias inside the
+/// expression, because a GROUP BY would then not match it.
+pub(crate) fn name_eq_any_as_array_has(expr: Expr, schema: &DFSchema) -> Result<Expr> {
     let plain = expr.clone().transform_down(|e| {
-        if let Expr::BinaryExpr(BinaryExpr { left, op, .. }) = &e
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
             && *op == Operator::Or
             && let Expr::ScalarFunction(has) = left.as_ref()
             && has.func.name() == "array_has"
             && let [array, needle] = has.args.as_slice()
-            && plan_eq_any_with_null_elements(needle.clone(), array.clone())? == e
+            && eq_any_not_found(needle, array, schema)?.as_ref() == Some(right.as_ref())
         {
             return Ok(Transformed::yes(left.as_ref().clone()));
         }
