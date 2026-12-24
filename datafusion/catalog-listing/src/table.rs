@@ -610,12 +610,15 @@ impl TableProvider for ListingTable {
             state.execution_props(),
             &partitioned_file_lists,
         )?;
+        // Files that are grouped by partition stay so: the partitioning declared below
+        // needs all files of a partition value in one group, and the same group for
+        // the same value in every table.
         let split_file_groups_by_statistics = declared_output_partitioning.is_none()
+            && !partitioned_by_file_group
             && state
                 .config_options()
                 .execution
                 .split_file_groups_by_statistics;
-        let mut regrouped_by_statistics = false;
         match split_file_groups_by_statistics
             .then(|| {
                 output_ordering.first().map(|output_ordering| {
@@ -633,7 +636,6 @@ impl TableProvider for ListingTable {
             Some(Ok(new_groups)) => {
                 if new_groups.len() <= file_group_count {
                     partitioned_file_lists = new_groups;
-                    regrouped_by_statistics = true;
                 } else {
                     log::debug!(
                         "attempted to split file groups by statistics, but there were more file groups than target_partitions; falling back to unordered"
@@ -675,7 +677,7 @@ impl TableProvider for ListingTable {
                 );
             }
             Some(output_partitioning)
-        } else if partitioned_by_file_group && !regrouped_by_statistics {
+        } else if partitioned_by_file_group {
             // Files are grouped by partition column values: declare output
             // partitioning on those columns so the optimizer can skip
             // repartitioning for aggregates and joins on the partition columns.

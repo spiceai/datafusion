@@ -1164,7 +1164,14 @@ mod tests {
         let ts = |tz: Option<&str>| {
             DataType::Timestamp(TimeUnit::Millisecond, tz.map(Into::into))
         };
-        for tz in ["+02:00", "-0500", "+00:30", "Europe/London", "Etc/GMT-2"] {
+        for tz in [
+            "+02:00",
+            "-0500",
+            "+00:30",
+            "+",
+            "Europe/London",
+            "Etc/GMT-2",
+        ] {
             assert!(cast_adds_utc_offset(&ts(None), &ts(Some(tz))), "{tz}");
             assert!(!cast_adds_utc_offset(&ts(Some(tz)), &ts(None)), "{tz}");
             assert!(
