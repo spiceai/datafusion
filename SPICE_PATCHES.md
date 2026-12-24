@@ -36,16 +36,20 @@ A change that adds, drops or upstreams a patch updates its row here.
 | A predicate with `TRY_CAST` never marks a Parquet row group or page as fully matched | 56.0.0 skips the row filter there and returns rows whose `TRY_CAST` is NULL |
 | A correlated scalar subquery with a filter above its `HAVING` is rejected | 56.0.0 drops the `HAVING` and returns a value |
 | A null-aware join is unparsed as `NOT IN`, or as `NOT EXISTS` with the NULL cases written out; Substrait gets the NULL cases in the join expression. A null-aware mark join that has no such form is rejected | 56.0.0 plans `NOT IN` as a null-aware join, and both converters dropped the flag and returned rows that `NOT IN` excludes |
-| Pretty SQL keeps the parentheses of an `OR` that is combined with `AND`, and of a boolean `NOT IN` probe | without them the SQL had another meaning |
+| Pretty SQL keeps the parentheses of an `OR` that is combined with `AND` | without them the SQL had another meaning |
+| SQL keeps the parentheses of a predicate (`NOT`, `IS NULL`, `BETWEEN`, `LIKE`, `IN`) on the left of `IN`, `ANY` or `ALL`, and on either side of a comparison | `(NOT a) IN (...)` became `NOT a IN (...)`, which has another meaning |
 | Eager aggregation keeps the null-aware keys of the join it rebuilds | 56.0.0 joins can have them; the rule failed to plan the query |
 | A comparison through `TRY_CAST`, or a physical cast with `safe`, is not rewritten when the cast can overflow to NULL | the rewrite returned rows whose `TRY_CAST` is NULL |
 | A named-argument call with a gap is rejected unless the function resolves names itself (`TypeSignature::UserDefined`) | the next argument was used at the wrong position |
 | A correlated scalar, `IN`, `EXISTS` or `LATERAL` subquery over an aggregate is rejected when its value for an unmatched row, or whether a `HAVING` keeps that row, cannot be computed | the query returned a wrong value for unmatched rows, or lost them |
 | `LATERAL` drops an outer row when the `HAVING` rejects the aggregate's row over no input | the join returned the outer row with NULLs |
-| A correlated aggregate is not grouped by a correlation column under a lossy cast | one outer row matched several groups |
-| No filter moves below an aggregate without `GROUP BY` | the aggregate returned a row that the filter rejects |
-| `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input, or is rejected (also for a volatile function, or a filter above the `HAVING` that can fail) | the comparison was wrong for outer rows with no match |
+| A correlated aggregate is grouped by a correlation column under a cast only when the cast is known to keep different keys different: integers to wider integers or text, text to text, and the numeric and date widenings in `keeps_values_distinct`. With any other cast, for example text to integer, the subquery is rejected | one outer row matched several groups |
+| A correlated aggregate without `GROUP BY` below a join in its subquery is rejected | it failed with an unrelated schema error |
+| A filter that reads no column stays above an aggregate without `GROUP BY` or with grouping sets, `ROLLUP` or `CUBE`, and a volatile filter stays above every aggregate | the aggregate returned a row over no input that the filter rejects, or groups with some of their rows missing |
+| `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input. It is rejected when the subquery calls a volatile function, when the `HAVING` or the `SELECT` list holds a correlated, `EXISTS` or `IN` subquery, outside of a `WHERE` clause or a `SELECT` list, and when a filter above the `HAVING` holds an expression that is not known to be free of errors (`may_fail`: a division, a narrowing cast, decimal arithmetic, most functions) | the comparison was wrong for outer rows with no match |
+| Other `ANY`/`ALL` comparisons, correlated or not, are rejected when the left side is volatile, or when the subquery is volatile and its values can be NULL. A subquery that always returns one row is not affected | the rewrite evaluates them several times, and the results together matched no single evaluation |
 | The object version pin, and each file's ETag and version, are encoded in plans (protobuf tags from 1000) | a decoded scan read the current object instead of the listed one |
+| Every option of a Vortex scan is encoded, and an option that is not set keeps the reader's default | decoding ignored the options |
 | A Vortex, Avro or Parquet scan node without its feature is an error | decoding it panicked |
 | Sort spill compaction subtracts view data buffers | arrow 60 counts them in `get_slice_memory_size` |
 
