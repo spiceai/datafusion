@@ -205,6 +205,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             .having
             .map::<Result<Option<Expr>>, _>(|having_expr| {
                 self.warn_on_null_equality_predicate(&having_expr);
+                self.refuse_volatile_alias_comparison(
+                    &having_expr,
+                    &alias_map,
+                    "HAVING",
+                )?;
                 let window_span = self.window_function_span(&having_expr, &alias_map);
                 let having_expr = self.sql_expr_to_logical_expr(
                     having_expr,
@@ -275,6 +280,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     for f in base_plan.schema().fields() {
                         alias_map.remove(f.name());
                     }
+                    self.refuse_volatile_alias_comparison(&e, &alias_map, "GROUP BY")?;
                     let window_span = self.window_function_span(&e, &alias_map);
 
                     let group_by_expr = self.sql_expr_to_logical_expr(
@@ -333,6 +339,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let qualify_expr_opt = select
             .qualify
             .map::<Result<Option<Expr>>, _>(|qualify_expr| {
+                self.refuse_volatile_alias_comparison(
+                    &qualify_expr,
+                    &alias_map,
+                    "QUALIFY",
+                )?;
                 let qualify_expr = self.sql_expr_to_logical_expr(
                     qualify_expr,
                     &combined_schema,

@@ -20,6 +20,7 @@ use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::nested_struct::has_one_of_more_common_fields;
 use datafusion_common::{
     DFSchema, DataFusionError, Result, ScalarValue, exec_datafusion_err, internal_err,
+    not_impl_err,
 };
 use datafusion_common::{
     HashMap,
@@ -40,7 +41,7 @@ use datafusion_expr::{
 use datafusion_expr::{expr::ScalarFunction, interval_arithmetic::NullableInterval};
 use datafusion_expr::{
     expr::{InList, InSubquery},
-    utils::{iter_conjunction, iter_conjunction_owned},
+    utils::{is_volatile_over, iter_conjunction, iter_conjunction_owned},
 };
 use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionProps};
 
@@ -1777,13 +1778,31 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 Transformed::yes(lit_bool_null())
             }
 
+            // Equal scalar subqueries on the two sides would share one evaluation.
+            Expr::InList(InList { expr, list, .. })
+                if list.len() == 1
+                    && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
+                    && expr.contains_scalar_subquery()
+                    && is_volatile_over(&expr, &[])?
+                    && is_volatile_over(&list[0], &[])? =>
+            {
+                return not_impl_err!(
+                    "IN with a volatile subquery on both sides. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+                );
+            }
+
             // expr IN ((subquery)) -> expr IN (subquery), see ##5529
             Expr::InList(InList {
                 expr,
                 mut list,
                 negated,
             }) if list.len() == 1
-                && matches!(list.first(), Some(Expr::ScalarSubquery { .. })) =>
+                && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
+                // A volatile one stays a list, where it is one value: NULL over no rows,
+                // and an error over several. `IN (subquery)` would lose both, and
+                // `RewriteSetComparison` would refuse it.
+                && !is_volatile_over(&expr, &[])?
+                && !is_volatile_over(&list[0], &[])? =>
             {
                 let Expr::ScalarSubquery(subquery) = list.remove(0) else {
                     unreachable!()
