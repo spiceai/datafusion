@@ -140,7 +140,7 @@ impl PlanContext {
         context.planners = vec![
             Arc::new(NestedFunctionPlanner),
             Arc::new(FieldAccessPlanner),
-            Arc::new(StructPlanner(context.scalar.get("named_struct").cloned())),
+            Arc::new(SyntaxPlanner(context.scalar.clone())),
         ];
         Ok(context)
     }
@@ -235,21 +235,48 @@ impl ContextProvider for PlanContext {
     }
 }
 
-/// Plans `{'a': 1}` with the function of the plan it was written from.
+/// Plans the functions that SQL has a syntax of its own for, with those of the plan it was
+/// written from.
 #[derive(Debug)]
-struct StructPlanner(Option<Arc<ScalarUDF>>);
+struct SyntaxPlanner(HashMap<String, Arc<ScalarUDF>>);
 
-impl ExprPlanner for StructPlanner {
+impl SyntaxPlanner {
+    fn call(&self, name: &str, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        Ok(match self.0.get(name) {
+            Some(function) => PlannerResult::Planned(function.call(args)),
+            None => PlannerResult::Original(args),
+        })
+    }
+}
+
+impl ExprPlanner for SyntaxPlanner {
     fn plan_dictionary_literal(
         &self,
         expr: RawDictionaryExpr,
         _schema: &DFSchema,
     ) -> Result<PlannerResult<RawDictionaryExpr>> {
-        let Some(named_struct) = &self.0 else {
+        let Some(named_struct) = self.0.get("named_struct") else {
             return Ok(PlannerResult::Original(expr));
         };
         let args = expr.keys.into_iter().zip(expr.values);
         let args = args.flat_map(|(key, value)| [key, value]).collect();
         Ok(PlannerResult::Planned(named_struct.call(args)))
+    }
+
+    fn plan_struct_literal(
+        &self,
+        args: Vec<Expr>,
+        is_named_struct: bool,
+    ) -> Result<PlannerResult<Vec<Expr>>> {
+        let name = if is_named_struct {
+            "named_struct"
+        } else {
+            "struct"
+        };
+        self.call(name, args)
+    }
+
+    fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        self.call("substr", args)
     }
 }

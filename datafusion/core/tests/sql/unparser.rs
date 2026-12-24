@@ -2333,6 +2333,22 @@ async fn any_over_an_array_that_would_not_replan_is_refused_for_datafusion() -> 
             None,
             None,
         ),
+        // Functions that SQL has a syntax of its own for.
+        (
+            "SELECT id, x = ANY(a) AS r, substring('abc' FROM 2 FOR 1) AS s, substr(CAST(id AS VARCHAR), 1) AS u FROM t".to_string(),
+            None,
+            None,
+        ),
+        (
+            "SELECT CAST(x = ANY(a) AS VARCHAR) AS r FROM t UNION ALL SELECT substr('abc', id) FROM t".to_string(),
+            None,
+            None,
+        ),
+        (
+            "SELECT x = ANY(a) AS r, struct(x, id) AS s FROM t".to_string(),
+            None,
+            None,
+        ),
     ] {
         let rows = sorted_lines(&ctx, &query).await?;
         let plan = ctx.sql(&query).await?.into_unoptimized_plan();
