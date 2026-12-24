@@ -507,6 +507,7 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ("SELECT DISTINCT ON (b) b FROM (SELECT tick() AS b FROM (VALUES (1)) t(k)) s ORDER BY b", Ok(("1", 1))),
         ("SELECT DISTINCT ON (k) tick() AS r, k FROM (VALUES (1)) t(k) ORDER BY k", Ok(("1", 1))),
         ("SELECT DISTINCT ON (k) k AS r FROM (VALUES (1)) t(k) ORDER BY k, tick()", Ok(("1", 1))),
+        ("SELECT DISTINCT ON (k) tick() AS r, tick() AS s FROM (VALUES (1)) t(k)", Ok(("1", 2))),
         ("SELECT tick() <> ANY (ARRAY[1]) AS r", Err(ARRAY)),
         ("SELECT 1 < ANY (ARRAY[tick()]) AS r", Err(ARRAY)),
         ("SELECT (SELECT tick()) <> ALL (ARRAY[1]) AS r", Err(ARRAY)),

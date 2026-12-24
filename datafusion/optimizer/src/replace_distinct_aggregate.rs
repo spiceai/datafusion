@@ -9,7 +9,7 @@ use crate::{OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Dependency, Result, not_impl_err};
+use datafusion_common::{Column, DataFusionError, Dependency, Result, not_impl_err};
 use datafusion_expr::expr::Sort as SortExpr;
 use datafusion_expr::expr_rewriter::normalize_cols;
 use datafusion_expr::utils::{expand_wildcard, is_volatile_over};
@@ -198,15 +198,14 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
 
 /// The keys, the sort and the selected values of `DISTINCT ON` become separate expressions
 /// of the aggregate. A volatile call that is in two of them, as with the alias `b` in
-/// `SELECT DISTINCT ON (b) random() < 0.5 AS b`, would have two values.
+/// `SELECT DISTINCT ON (b) random() < 0.5 AS b`, would have two values. Two selected values
+/// do not read each other, so they can have the same call.
 fn refuse_volatile_copies(
     select_expr: &[Expr],
     on_expr: &[Expr],
     sort_expr: Option<&[SortExpr]>,
 ) -> Result<()> {
-    let sort_expr = sort_expr.unwrap_or_default().iter().map(|s| &s.expr);
-    let mut seen: Vec<Expr> = vec![];
-    for expr in on_expr.iter().chain(sort_expr).chain(select_expr) {
+    let volatile_calls = |expr: &Expr| {
         let mut calls = vec![];
         expr.apply(|e| {
             let is_subquery = matches!(
@@ -221,12 +220,25 @@ fn refuse_volatile_copies(
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        if calls.iter().any(|call| seen.contains(call)) {
+        Ok::<_, DataFusionError>(calls)
+    };
+    let sort_expr = sort_expr.unwrap_or_default().iter().map(|s| &s.expr);
+    let mut read = vec![];
+    for (expr, is_selected) in on_expr
+        .iter()
+        .chain(sort_expr)
+        .map(|e| (e, false))
+        .chain(select_expr.iter().map(|e| (e, true)))
+    {
+        let calls = volatile_calls(expr)?;
+        if calls.iter().any(|call| read.contains(call)) {
             return not_impl_err!(
                 "DISTINCT ON with the same volatile function in two of its keys, its sort and its selected values. Compute the value in a subquery in FROM and use its column"
             );
         }
-        seen.extend(calls);
+        if !is_selected {
+            read.extend(calls);
+        }
     }
     Ok(())
 }
