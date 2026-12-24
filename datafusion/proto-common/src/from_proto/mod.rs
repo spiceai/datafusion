@@ -1413,12 +1413,12 @@ impl TryFrom<&protobuf::VortexOptions> for VortexOptions {
         Ok(VortexOptions {
             footer_cache_size_mb: proto_opts.footer_cache_size_mb as usize,
             segment_cache_size_mb: proto_opts.segment_cache_size_mb as usize,
-            footer_initial_read_size_bytes: proto_opts
+            footer_initial_read_size_bytes: match proto_opts
                 .footer_initial_read_size_bytes
-                .map_or(
-                    VortexOptions::default().footer_initial_read_size_bytes,
-                    |bytes| bytes as usize,
-                ),
+            {
+                Some(bytes) => bytes as usize,
+                None => VortexOptions::default().footer_initial_read_size_bytes,
+            },
         })
     }
 }
@@ -1465,6 +1465,24 @@ mod tests {
         DFParquetCompression, DFParquetEncoding, DFParquetStatistics, DFTimeUnit,
         RowGroupRangeAssignment,
     };
+
+    #[test]
+    fn vortex_footer_read_size_that_is_not_set_keeps_the_default() {
+        use datafusion_common::config::VortexOptions;
+
+        let read_size = |bytes| {
+            let options = crate::protobuf_common::VortexOptions {
+                footer_initial_read_size_bytes: bytes,
+                ..Default::default()
+            };
+            VortexOptions::try_from(&options)
+                .unwrap()
+                .footer_initial_read_size_bytes
+        };
+        assert_eq!(read_size(None), 65536);
+        assert_eq!(read_size(Some(0)), 0);
+        assert_eq!(read_size(Some(12345)), 12345);
+    }
 
     #[test]
     fn constraint_requires_mode() {
