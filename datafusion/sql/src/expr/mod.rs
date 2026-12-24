@@ -1606,7 +1606,7 @@ fn plan_any_op(
 
 /// Plans `needle <compare_op> ALL(haystack)` with proper SQL NULL semantics.
 ///
-/// CASE/WHEN structure:
+/// CASE/WHEN structure, for other operators than `<>`:
 ///   WHEN arr IS NULL        → NULL
 ///   WHEN empty              → TRUE
 ///   WHEN lhs IS NULL        → NULL
@@ -1618,6 +1618,10 @@ fn plan_all_op(
     haystack: &Expr,
     compare_op: &BinaryOperator,
 ) -> Result<Expr> {
+    // `<> ALL` is the negation of `= ANY`, also for NULL and empty arrays.
+    if *compare_op == BinaryOperator::NotEq {
+        return Ok(!array_eq_any(haystack.clone(), needle.clone()));
+    }
     let null_arr_check = haystack.clone().is_null();
     let empty_check = cardinality(haystack.clone()).eq(lit(0u64));
     let null_lhs_check = needle.clone().is_null();
@@ -1627,7 +1631,6 @@ fn plan_all_op(
         array_position(haystack.clone(), lit(ScalarValue::Null), lit(1i64)).is_not_null();
 
     let decisive_condition = match compare_op {
-        BinaryOperator::NotEq => array_eq_any(haystack.clone(), needle.clone()),
         BinaryOperator::Eq => {
             let all_equal = array_min(haystack.clone())
                 .eq(needle.clone())

@@ -928,6 +928,13 @@ select 2 = any(a), count(*) from (values (make_array(1, NULL))) t(a) group by ar
 query error must match initial ORDER BY
 select distinct on (2 = any(a)) a from (values (make_array(1, NULL))) t(a) order by array_has(a, 2);
 
+# An empty array is an element like any other. DuckDB gives the same row.
+query BBBB
+select make_array(1) <> all(make_array(make_array()::bigint[])), make_array()::bigint[] <> all(make_array(make_array()::bigint[])),
+  make_array(1) <> all(make_array(make_array()::bigint[], NULL)), make_array(1) <> all(make_array()::bigint[][]);
+----
+true false NULL true
+
 # `<> ALL` over nested elements beside a NULL. DuckDB gives the same rows.
 query BBBBB
 select make_array(2) <> all(make_array(make_array(1), NULL)), make_array(1) <> all(make_array(make_array(1), NULL)), make_array(2) <> all(make_array(make_array(1), make_array(3))),
@@ -998,7 +1005,7 @@ physical_plan
 01)ProjectionExec: expr=[array_eq_any(range(0, column1@0), 2) as hit]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
-# Without a NULL the plan and the column name are those of `array_has`.
+# Without a NULL the plan is that of `array_has`.
 query TT
 explain select x = any(make_array(1, 2)::BIGINT[]) from (select column1 as x from (values (1), (2))) t;
 ----

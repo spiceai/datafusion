@@ -639,6 +639,11 @@ async fn any_and_all_over_dictionaries_with_a_null_value() -> Result<()> {
     let elements = dictionary(vec![1, 2, 0, 2, 0, 2, 1, 2]);
     let item = Arc::new(Field::new_list_field(elements.data_type().clone(), true));
     let a = ListArray::new(item, OffsetBuffer::from_lengths([2; 4]), elements, None);
+    // A field that is not nullable, although the dictionary has a NULL.
+    let not_nullable = RecordBatch::try_from_iter_with_nullable([
+        ("x", dictionary(vec![0, 1, 3, 3]), false),
+        ("a", Arc::new(a.clone()) as ArrayRef, false),
+    ])?;
     let batch = RecordBatch::try_from_iter_with_nullable([
         (
             "id",
@@ -683,5 +688,16 @@ async fn any_and_all_over_dictionaries_with_a_null_value() -> Result<()> {
         assert_eq!(rows(any.to_string()).await?, expected, "{any}");
         assert_eq!(rows(format!("NOT ({all})")).await?, expected, "{all}");
     }
+
+    let count = |table: &'static str| {
+        let ctx = &ctx;
+        async move {
+            let query = format!("SELECT count(*) FROM {table} WHERE x <> ALL(a)");
+            let batches = ctx.sql(&query).await?.collect().await?;
+            Ok::<_, datafusion_common::DataFusionError>(batches_to_sort_string(&batches))
+        }
+    };
+    ctx.register_batch("not_nullable", not_nullable)?;
+    assert_eq!(count("not_nullable").await?, count("t").await?);
     Ok(())
 }

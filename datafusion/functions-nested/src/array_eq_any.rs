@@ -8,10 +8,14 @@ use crate::array_has::{ArrayHas, ArrayWrapper};
 use arrow::array::{Array, AsArray, BooleanArray};
 use arrow::datatypes::DataType;
 use datafusion_common::float_semantics::normalize_floats;
-use datafusion_common::{Result, ScalarValue, utils::take_function_args};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{DFSchema, Result, ScalarValue, utils::take_function_args};
+use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
-    ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+    ColumnarValue, Documentation, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature,
 };
 use datafusion_macros::user_doc;
 use std::sync::Arc;
@@ -49,6 +53,8 @@ make_udf_expr_and_func!(ArrayEqAny,
 #[derive(Debug, Default, PartialEq, Eq, Hash)]
 pub struct ArrayEqAny {
     array_has: ArrayHas,
+    /// Whether `simplify` keeps the function.
+    is_kept: bool,
 }
 
 impl ArrayEqAny {
@@ -72,11 +78,33 @@ impl ScalarUDFImpl for ArrayEqAny {
 
     /// `array_has` becomes `IN` only for an array without a NULL, where both functions
     /// have the same result.
+    ///
+    /// The function is kept when an element is computed from another array, as in
+    /// `x = ANY (ARRAY[array_length(array_distinct(a))])`. SQL for another engine refuses
+    /// that when the engine makes the other array differently, and finds it by this function.
+    /// `is_kept` holds for the next passes of the optimizer, when the other array can be in
+    /// another node.
     fn simplify(
         &self,
         args: Vec<Expr>,
         info: &SimplifyContext,
     ) -> Result<ExprSimplifyResult> {
+        if self.is_kept {
+            return Ok(ExprSimplifyResult::Original(args));
+        }
+        if let Some(Expr::ScalarFunction(array)) = args.first()
+            && array.name() == "make_array"
+        {
+            for element in &array.args {
+                if makes_array(element, info.schema())? {
+                    let kept = ScalarUDF::from(Self {
+                        is_kept: true,
+                        ..Self::default()
+                    });
+                    return Ok(ExprSimplifyResult::Simplified(kept.call(args)));
+                }
+            }
+        }
         self.array_has.simplify(args, info)
     }
 
@@ -155,6 +183,33 @@ impl ScalarUDFImpl for ArrayEqAny {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+}
+
+/// Whether a function in `expr`, or in a subquery of it, returns an array that is not just
+/// its arguments.
+fn makes_array(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    expr.exists(|e| match e {
+        Expr::ScalarFunction(ScalarFunction { func, .. })
+            if matches!(func.name(), "make_array" | "coalesce") =>
+        {
+            Ok(false)
+        }
+        Expr::ScalarFunction(_) | Expr::HigherOrderFunction(_) => {
+            Ok(e.get_type(schema)?.is_list())
+        }
+        Expr::ScalarSubquery(subquery) => {
+            let mut found = false;
+            subquery.subquery.apply_with_subqueries(|node| {
+                let schema = merge_schema(&node.inputs());
+                node.apply_expressions(|e| {
+                    found |= makes_array(e, &schema)?;
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })?;
+            Ok(found)
+        }
+        _ => Ok(false),
+    })
 }
 
 #[cfg(test)]
