@@ -50,7 +50,6 @@ use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
     Expr, Partitioning as LogicalPartitioning, TableProviderFilterPushDown, TableType,
 };
-use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{create_lex_ordering, create_physical_partitioning};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -611,19 +610,10 @@ impl TableProvider for ListingTable {
             state.execution_props(),
             &partitioned_file_lists,
         )?;
-        // Files that are grouped by partition are declared as partitioned below. Those
-        // with NULL in a sort key stay so, because NULL in a partition column would put
-        // the files of that partition into several groups.
-        let keep_groups = partitioned_by_file_group
-            && output_ordering.first().is_some_and(|ordering| {
-                sort_key_may_be_null(
-                    ordering,
-                    &self.table_schema,
-                    &partitioned_file_lists,
-                )
-            });
+        // Files that are grouped by partition stay so: the partitioning declared below
+        // needs all files of a partition value in one group.
         let split_file_groups_by_statistics = declared_output_partitioning.is_none()
-            && !keep_groups
+            && !partitioned_by_file_group
             && state
                 .config_options()
                 .execution
@@ -1265,26 +1255,6 @@ async fn get_files_with_limit(
     // files in a different order.
     let inexact_stats = all_files.next().await.is_some();
     Ok((file_group, inexact_stats))
-}
-
-/// Whether a file may contain NULL in a column of `ordering`.
-fn sort_key_may_be_null(
-    ordering: &LexOrdering,
-    table_schema: &SchemaRef,
-    file_groups: &[FileGroup],
-) -> bool {
-    ordering
-        .iter()
-        .filter_map(|sort_expr| sort_expr.expr.downcast_ref::<Column>())
-        .filter(|column| table_schema.field(column.index()).is_nullable())
-        .any(|column| {
-            file_groups.iter().flat_map(FileGroup::iter).any(|file| {
-                file.statistics
-                    .as_ref()
-                    .and_then(|s| s.column_statistics.get(column.index()))
-                    .is_none_or(|s| s.null_count != Precision::Exact(0))
-            })
-        })
 }
 
 #[cfg(test)]
