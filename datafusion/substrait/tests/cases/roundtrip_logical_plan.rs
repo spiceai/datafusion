@@ -3493,3 +3493,55 @@ async fn create_all_type_context() -> Result<SessionContext> {
 
     Ok(ctx)
 }
+
+/// The producer's plan before any optimization still holds `grouping`, and the
+/// consumer reorders the aggregate's output with a projection that reads the
+/// grouping id, so the analyzer has to keep that column.
+#[tokio::test]
+async fn unoptimized_grouping_function_keeps_its_rows() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE g AS VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30)")
+        .await?
+        .collect()
+        .await?;
+    for sql in [
+        "SELECT column1, count(*), grouping(column1) FROM g GROUP BY ROLLUP (column1)",
+        "SELECT grouping(column1, column2), sum(column3), grouping(column2), column2 \
+         FROM g GROUP BY CUBE (column1, column2)",
+        "SELECT column1, sum(column3) AS s FROM g GROUP BY ROLLUP (column1) \
+         HAVING grouping(column1) = 1 OR sum(column3) = 30",
+        "SELECT column1 FROM g GROUP BY GROUPING SETS ((column1), (column2)) \
+         ORDER BY grouping(column1), column1",
+        "SELECT x.k, count(*) FROM (SELECT grouping(column1) AS k FROM g \
+         GROUP BY ROLLUP (column1)) x GROUP BY x.k",
+        "SELECT column3 FROM g WHERE column3 IN (SELECT sum(column3) + grouping(column1) \
+         FROM g GROUP BY GROUPING SETS ((column1), (column1, column2)))",
+        "SELECT column1, count(*), grouping(column1) FROM g GROUP BY column1",
+    ] {
+        let expected = ctx.sql(sql).await?.collect().await?;
+        let plan = ctx.state().create_logical_plan(sql).await?;
+        let proto = to_substrait_plan(&plan, &ctx.state())?;
+        let decoded = from_substrait_plan(&ctx.state(), &proto).await?;
+        let actual = DataFrame::new(ctx.state(), decoded).collect().await?;
+
+        let rows =
+            |batches: &[datafusion::arrow::array::RecordBatch]| -> Result<Vec<String>> {
+                let text =
+                    datafusion::arrow::util::pretty::pretty_format_batches(batches)?
+                        .to_string();
+                // The names of the columns may differ, their values may not.
+                let mut rows: Vec<_> = text
+                    .lines()
+                    .filter(|line| line.starts_with('|'))
+                    .skip(1)
+                    .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .collect();
+                rows.sort();
+                Ok(rows)
+            };
+        let expected = rows(&expected)?;
+        assert!(!expected.is_empty(), "{sql}");
+        assert_eq!(rows(&actual)?, expected, "{sql}");
+    }
+    Ok(())
+}
