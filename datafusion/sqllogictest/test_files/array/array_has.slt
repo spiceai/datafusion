@@ -935,6 +935,44 @@ select make_array(1) <> all(make_array(make_array()::bigint[])), make_array()::b
 ----
 true false NULL true
 
+# `<> ALL` does not evaluate the left side for an empty or NULL array
+query BB
+select 1 / x <> all(a), cast(s as bigint) <> all(a) from (values (1, '1', [1]), (0, 'q', []::bigint[]), (0, 'q', null)) t(x, s, a);
+----
+false false
+true true
+NULL NULL
+
+query I
+select x from (values (0, []::bigint[]), (0, null), (1, [1]), (2, [1])) t(x, a) where 1 / x <> all(a) order by x;
+----
+0
+2
+
+query error Divide by zero
+select 1 / x <> all(a) from (values (0, [1])) t(x, a);
+
+# Nothing is in an empty array, also for a NULL. DuckDB gives the same rows.
+query IBBBB
+select x, x <> all([1, 2]) or x <> all([]), x <> all([1]) and x = any([]), x = any([1]) and x = any([]), x <> all([1]) or x = any([])
+from (values (null::bigint), (1)) t(x) order by x;
+----
+1 true false false false
+NULL true false false NULL
+
+query I
+select x from (values (null::bigint), (1)) t(x) where x <> all([1, 2]) or x <> all([]) order by x;
+----
+1
+NULL
+
+# An array that is not read is not evaluated
+query B
+select null::bigint = any([coalesce(array_length(array_reverse([1 / x]))::bigint, 0)]) from (values (0), (1)) t(x);
+----
+NULL
+NULL
+
 # `<> ALL` over nested elements beside a NULL. DuckDB gives the same rows.
 query BBBBB
 select make_array(2) <> all(make_array(make_array(1), NULL)), make_array(1) <> all(make_array(make_array(1), NULL)), make_array(2) <> all(make_array(make_array(1), make_array(3))),

@@ -35,7 +35,7 @@ use datafusion_expr::{
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_functions_nested::expr_fn::{
-    array_eq_any, array_max, array_min, array_position, cardinality,
+    array_eq_any, array_length, array_max, array_min, array_position, cardinality,
 };
 
 mod binary_op;
@@ -1618,9 +1618,12 @@ fn plan_all_op(
     haystack: &Expr,
     compare_op: &BinaryOperator,
 ) -> Result<Expr> {
-    // `<> ALL` is the negation of `= ANY`, also for NULL and empty arrays.
+    // `<> ALL` is the negation of `= ANY`. The CASE does not evaluate the left side for an
+    // empty or NULL array, as the one below. `cardinality` would take `[[]]` for empty.
     if *compare_op == BinaryOperator::NotEq {
-        return Ok(!array_eq_any(haystack.clone(), needle.clone()));
+        return when(haystack.clone().is_null(), lit(ScalarValue::Boolean(None)))
+            .when(array_length(haystack.clone()).eq(lit(0u64)), lit(true))
+            .otherwise(!array_eq_any(haystack.clone(), needle.clone()));
     }
     let null_arr_check = haystack.clone().is_null();
     let empty_check = cardinality(haystack.clone()).eq(lit(0u64));
