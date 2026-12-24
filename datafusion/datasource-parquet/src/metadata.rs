@@ -946,17 +946,16 @@ fn summarize_column_statistics(
     Ok(())
 }
 
-/// Whether a cast between the two types changes the stored value of a timestamp
-/// by the UTC offset of a time zone. The accumulators ignore time zones, so they
-/// would take the unchanged value.
+/// Whether a cast from `from` to `to` changes the stored value of a timestamp by
+/// the UTC offset of a time zone: a timestamp without a zone is local time in the
+/// zone it is cast to. The accumulators ignore time zones, so they would take the
+/// unchanged value.
 fn cast_adds_utc_offset(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
+    matches!(
+        (from, to),
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(tz)))
-        | (DataType::Timestamp(_, Some(tz)), DataType::Timestamp(_, None)) => {
-            !matches!(tz.as_ref(), "UTC" | "+00:00")
-        }
-        _ => false,
-    }
+            if !matches!(tz.as_ref(), "UTC" | "+00:00")
+    )
 }
 
 /// Feed a column's per-row-group min or max `values` into `acc` and decide

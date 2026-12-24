@@ -473,6 +473,40 @@ DROP TABLE other_zone_dictionary;
 statement ok
 RESET datafusion.execution.time_zone;
 
+# A file with a time zone and a table without one: the stored value does not
+# change, so the bounds of the file stay exact
+query I
+COPY (SELECT arrow_cast(column1, 'Timestamp(Microsecond, Some("+02:00"))') AS b FROM VALUES ('2025-01-01T10:00:00+02:00'), ('2025-01-01T12:00:00+02:00')) TO 'test_files/scratch/parquet_statistics/file_zone/0.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE file_zone (b TIMESTAMP(6)) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/file_zone/';
+
+query P rowsort
+SELECT b FROM file_zone;
+----
+2025-01-01T08:00:00
+2025-01-01T10:00:00
+
+query PP
+SELECT max(b), min(b) FROM file_zone;
+----
+2025-01-01T10:00:00 2025-01-01T08:00:00
+
+query TT
+EXPLAIN SELECT max(b) FROM file_zone;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(file_zone.b)]]
+02)--TableScan: file_zone projection=[b]
+physical_plan
+01)ProjectionExec: expr=[1735725600000000 as max(file_zone.b)]
+02)--PlaceholderRowExec
+
+statement ok
+DROP TABLE file_zone;
+
 # Sorted files whose names are in the reverse order of their rows
 
 statement ok
