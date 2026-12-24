@@ -6,6 +6,7 @@
 //! `> ALL`) into boolean expressions built from `EXISTS` subqueries
 //! that capture SQL three-valued logic.
 
+use crate::replace_distinct_aggregate::refuse_volatile_copies;
 use crate::utils::{NamePreserver, merge_into_schema};
 use crate::{OptimizerConfig, OptimizerRule};
 use arrow::datatypes::DataType;
@@ -25,7 +26,7 @@ use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::logical_plan::{Filter, Projection, Subquery, SubqueryAlias};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    Cast, Expr, ExprSchemable, LogicalPlan, Operator, binary_expr, lit,
+    Cast, Distinct, Expr, ExprSchemable, LogicalPlan, Operator, binary_expr, lit,
 };
 use std::sync::Arc;
 
@@ -50,6 +51,11 @@ impl RewriteSetComparison {
         alias_generator: &Arc<AliasGenerator>,
     ) -> Result<Transformed<LogicalPlan>> {
         refuse_volatile_comparisons(&plan)?;
+        // `ReplaceDistinctWithAggregate` checks this too, but `f() AND NOT f()` is
+        // simplified to false before it.
+        if let LogicalPlan::Distinct(Distinct::On(on)) = &plan {
+            refuse_volatile_copies(on)?;
+        }
         let mut schema = merge_schema(&plan.inputs());
         if let Some(merge_schema) = merge_into_schema(&plan)? {
             schema = merge_schema;

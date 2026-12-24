@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DataFusionError, Dependency, Result, not_impl_err};
-use datafusion_expr::expr::Sort as SortExpr;
 use datafusion_expr::expr_rewriter::normalize_cols;
 use datafusion_expr::utils::{expand_wildcard, is_volatile_over};
 use datafusion_expr::{Aggregate, Distinct, DistinctOn, Expr, LogicalPlan};
@@ -113,15 +112,16 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
                 )?);
                 Ok(Transformed::yes(aggr_plan))
             }
-            LogicalPlan::Distinct(Distinct::On(DistinctOn {
-                select_expr,
-                on_expr,
-                sort_expr,
-                input,
-                schema,
-            })) => {
+            LogicalPlan::Distinct(Distinct::On(on)) => {
+                refuse_volatile_copies(&on)?;
+                let DistinctOn {
+                    select_expr,
+                    on_expr,
+                    sort_expr,
+                    input,
+                    schema,
+                } = on;
                 let expr_cnt = on_expr.len();
-                refuse_volatile_copies(&select_expr, &on_expr, sort_expr.as_deref())?;
 
                 // Construct the aggregation expression to be used to fetch the selected expressions.
                 let first_value_udaf: Arc<datafusion_expr::AggregateUDF> =
@@ -204,11 +204,7 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
 /// aggregate. A volatile call that is in two of them, as with the alias `b` in
 /// `SELECT DISTINCT ON (b) random() < 0.5 AS b`, would have two values. Two selected values
 /// do not read each other, so they can have the same call.
-fn refuse_volatile_copies(
-    select_expr: &[Expr],
-    on_expr: &[Expr],
-    sort_expr: Option<&[SortExpr]>,
-) -> Result<()> {
+pub(crate) fn refuse_volatile_copies(on: &DistinctOn) -> Result<()> {
     let volatile_calls = |expr: &Expr| {
         let mut calls = vec![];
         expr.apply(|e| {
@@ -226,7 +222,7 @@ fn refuse_volatile_copies(
         })?;
         Ok::<_, DataFusionError>(calls)
     };
-    let sort_expr = sort_expr.unwrap_or_default().iter().map(|s| &s.expr);
+    let sort_expr = on.sort_expr.iter().flatten().map(|s| &s.expr);
     for expr in sort_expr.clone() {
         if is_volatile_over(expr, &[])? {
             return not_impl_err!(
@@ -235,11 +231,12 @@ fn refuse_volatile_copies(
         }
     }
     let mut read = vec![];
-    for (expr, is_selected) in on_expr
+    for (expr, is_selected) in on
+        .on_expr
         .iter()
         .chain(sort_expr)
         .map(|e| (e, false))
-        .chain(select_expr.iter().map(|e| (e, true)))
+        .chain(on.select_expr.iter().map(|e| (e, true)))
     {
         let calls = volatile_calls(expr)?;
         if calls.iter().any(|call| read.contains(call)) {

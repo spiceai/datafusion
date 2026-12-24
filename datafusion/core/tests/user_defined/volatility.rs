@@ -517,6 +517,11 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         // These would be simplified to a constant.
         ("SELECT DISTINCT ON (k) v AS r FROM (VALUES (1, 2)) t(k, v) ORDER BY k, coalesce(tick() = 1, false) AND NOT coalesce(tick() = 1, false), v", Err(DISTINCT_ON_SORT)),
         ("SELECT DISTINCT ON (k) v AS r FROM (VALUES (1, 2)) t(k, v) ORDER BY k, coalesce(tick() = 1, false) OR NOT coalesce(tick() = 1, false), v", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (k) v AS r FROM (VALUES (1, 1), (1, 2)) t(k, v) ORDER BY k, CASE WHEN (SELECT coalesce(tick() = 1, false) AND NOT coalesce(tick() = 1, false)) THEN -v ELSE v END", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (k) v AS r FROM (VALUES (1, 1), (1, 2)) t(k, v) ORDER BY k, CASE WHEN (SELECT (SELECT coalesce(tick() = 1, false) AND NOT coalesce(tick() = 1, false))) THEN -v ELSE v END", Err(DISTINCT_ON_SORT)),
+        ("SELECT (SELECT DISTINCT ON (k) v FROM (VALUES (1, 1), (1, 2)) t(k, v) ORDER BY k, (SELECT coalesce(tick() = 1, false) AND NOT coalesce(tick() = 1, false)), v) AS r", Err(DISTINCT_ON_SORT)),
+        // The function is never called, and refused all the same.
+        ("SELECT DISTINCT ON (k) v AS r FROM (VALUES (1, 2)) t(k, v) ORDER BY k, CASE WHEN false THEN tick() ELSE v END", Err(DISTINCT_ON_SORT)),
         ("SELECT DISTINCT ON (k) v AS r, w FROM (SELECT *, tick() AS s FROM (VALUES (1, 2, 3)) t(k, v, w)) u ORDER BY k, s", Ok(("2", 1))),
         ("SELECT DISTINCT ON (k) tick() AS r, tick() AS s FROM (VALUES (1)) t(k)", Ok(("1", 2))),
         ("SELECT tick() <> ANY (ARRAY[1]) AS r", Err(ARRAY)),
