@@ -196,8 +196,12 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
     }
 }
 
-/// The keys, the sort and the selected values of `DISTINCT ON` become separate expressions
-/// of the aggregate. A volatile call that is in two of them, as with the alias `b` in
+/// Each selected value of `DISTINCT ON` becomes a `first_value` with its own copy of the
+/// sort. With a volatile sort they would take the values of different rows, so at most one
+/// value can be selected that is not made from the keys alone.
+///
+/// The keys, the sort and the selected values also become separate expressions of the
+/// aggregate. A volatile call that is in two of them, as with the alias `b` in
 /// `SELECT DISTINCT ON (b) random() < 0.5 AS b`, would have two values. Two selected values
 /// do not read each other, so they can have the same call.
 fn refuse_volatile_copies(
@@ -223,6 +227,19 @@ fn refuse_volatile_copies(
         Ok::<_, DataFusionError>(calls)
     };
     let sort_expr = sort_expr.unwrap_or_default().iter().map(|s| &s.expr);
+    for expr in sort_expr.clone() {
+        if is_volatile_over(expr, &[])?
+            && select_expr
+                .iter()
+                .filter(|e| reads_beside_keys(e, on_expr))
+                .count()
+                > 1
+        {
+            return not_impl_err!(
+                "DISTINCT ON with a volatile function in its ORDER BY and more than one selected value beside its keys. Compute the function in a subquery in FROM and sort by its column"
+            );
+        }
+    }
     let mut read = vec![];
     for (expr, is_selected) in on_expr
         .iter()
@@ -241,6 +258,31 @@ fn refuse_volatile_copies(
         }
     }
     Ok(())
+}
+
+/// Whether rows with equal `keys` can have different values of `expr`.
+fn reads_beside_keys(expr: &Expr, keys: &[Expr]) -> bool {
+    let mut found = false;
+    expr.apply(|e| {
+        if keys.contains(e) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        found = matches!(
+            e,
+            Expr::Column(_)
+                | Expr::ScalarSubquery(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+        ) || e.is_volatile_node();
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })
+    .expect("the closure does not fail");
+    found
 }
 
 #[cfg(test)]

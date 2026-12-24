@@ -289,6 +289,7 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         "GROUP BY an expression that reads the alias of a volatile function";
     const ALIAS: &str = "that reads the alias of a subquery with a volatile function";
     const DISTINCT_ON: &str = "DISTINCT ON with the same volatile function in two";
+    const DISTINCT_ON_SORT: &str = "DISTINCT ON with a volatile function in its ORDER BY";
     const LIST: &str = "IN over a list of one subquery with a volatile function";
     const ARRAY: &str = "ANY or ALL over an array with a volatile function";
     let mut mismatches = Vec::new();
@@ -507,6 +508,11 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ("SELECT DISTINCT ON (b) b FROM (SELECT tick() AS b FROM (VALUES (1)) t(k)) s ORDER BY b", Ok(("1", 1))),
         ("SELECT DISTINCT ON (k) tick() AS r, k FROM (VALUES (1)) t(k) ORDER BY k", Ok(("1", 1))),
         ("SELECT DISTINCT ON (k) k AS r FROM (VALUES (1)) t(k) ORDER BY k, tick()", Ok(("1", 1))),
+        // Each selected value would sort with calls of its own.
+        ("SELECT DISTINCT ON (k) k AS r, v, v + 1 FROM (VALUES (1, 2)) t(k, v) ORDER BY k, tick()", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (k) v AS r, k + v FROM (VALUES (1, 2)) t(k, v) ORDER BY k, 1 + abs(tick())", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (k) v AS r, w FROM (VALUES (1, 2, 3)) t(k, v, w) ORDER BY k, (SELECT tick()), v", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (k) v AS r, w FROM (SELECT *, tick() AS s FROM (VALUES (1, 2, 3)) t(k, v, w)) u ORDER BY k, s", Ok(("2", 1))),
         ("SELECT DISTINCT ON (k) tick() AS r, tick() AS s FROM (VALUES (1)) t(k)", Ok(("1", 2))),
         ("SELECT tick() <> ANY (ARRAY[1]) AS r", Err(ARRAY)),
         ("SELECT 1 < ANY (ARRAY[tick()]) AS r", Err(ARRAY)),
