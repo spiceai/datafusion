@@ -197,8 +197,8 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
 }
 
 /// Each selected value of `DISTINCT ON` becomes a `first_value` with its own copy of the
-/// sort. With a volatile sort they would take the values of different rows, so at most one
-/// value can be selected that is not made from the keys alone.
+/// sort, and the plan sorts the groups again. So a volatile sort would be evaluated more
+/// than once for a row.
 ///
 /// The keys, the sort and the selected values also become separate expressions of the
 /// aggregate. A volatile call that is in two of them, as with the alias `b` in
@@ -228,15 +228,9 @@ fn refuse_volatile_copies(
     };
     let sort_expr = sort_expr.unwrap_or_default().iter().map(|s| &s.expr);
     for expr in sort_expr.clone() {
-        if is_volatile_over(expr, &[])?
-            && select_expr
-                .iter()
-                .filter(|e| reads_beside_keys(e, on_expr))
-                .count()
-                > 1
-        {
+        if is_volatile_over(expr, &[])? {
             return not_impl_err!(
-                "DISTINCT ON with a volatile function in its ORDER BY and more than one selected value beside its keys. Compute the function in a subquery in FROM and sort by its column"
+                "DISTINCT ON with a volatile function in its ORDER BY. Compute the function in a subquery in FROM and sort by its column"
             );
         }
     }
@@ -258,31 +252,6 @@ fn refuse_volatile_copies(
         }
     }
     Ok(())
-}
-
-/// Whether rows with equal `keys` can have different values of `expr`.
-fn reads_beside_keys(expr: &Expr, keys: &[Expr]) -> bool {
-    let mut found = false;
-    expr.apply(|e| {
-        if keys.contains(e) {
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        found = matches!(
-            e,
-            Expr::Column(_)
-                | Expr::ScalarSubquery(_)
-                | Expr::Exists(_)
-                | Expr::InSubquery(_)
-                | Expr::SetComparison(_)
-        ) || e.is_volatile_node();
-        Ok(if found {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    })
-    .expect("the closure does not fail");
-    found
 }
 
 #[cfg(test)]

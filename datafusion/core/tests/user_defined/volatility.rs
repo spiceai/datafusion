@@ -503,12 +503,14 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
             "SELECT DISTINCT ON (b) (tick() = 1 AND k = 1) AS b FROM (VALUES (1), (2)) t(k)",
             Err(DISTINCT_ON),
         ),
-        ("SELECT DISTINCT ON (k) tick() AS r, k FROM (VALUES (1)) t(k) ORDER BY k, r", Err(DISTINCT_ON)),
-        ("SELECT DISTINCT ON (tick() > 0) k AS r FROM (VALUES (1)) t(k) ORDER BY tick() > 0", Err(DISTINCT_ON)),
+        ("SELECT DISTINCT ON (k) tick() AS r, k FROM (VALUES (1)) t(k) ORDER BY k, r", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (tick() > 0) k AS r FROM (VALUES (1)) t(k) ORDER BY tick() > 0", Err(DISTINCT_ON_SORT)),
         ("SELECT DISTINCT ON (b) b FROM (SELECT tick() AS b FROM (VALUES (1)) t(k)) s ORDER BY b", Ok(("1", 1))),
         ("SELECT DISTINCT ON (k) tick() AS r, k FROM (VALUES (1)) t(k) ORDER BY k", Ok(("1", 1))),
-        ("SELECT DISTINCT ON (k) k AS r FROM (VALUES (1)) t(k) ORDER BY k, tick()", Ok(("1", 1))),
-        // Each selected value would sort with calls of its own.
+        // Each key and selected value would sort with calls of its own.
+        ("SELECT DISTINCT ON (k) k AS r FROM (VALUES (1)) t(k) ORDER BY k, tick()", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (k) v AS r FROM (VALUES (1, 2)) t(k, v) ORDER BY k, tick()", Err(DISTINCT_ON_SORT)),
+        ("SELECT DISTINCT ON (k) v AS r, (SELECT 42) FROM (VALUES (1, 2)) t(k, v) ORDER BY k, v", Ok(("2", 0))),
         ("SELECT DISTINCT ON (k) k AS r, v, v + 1 FROM (VALUES (1, 2)) t(k, v) ORDER BY k, tick()", Err(DISTINCT_ON_SORT)),
         ("SELECT DISTINCT ON (k) v AS r, k + v FROM (VALUES (1, 2)) t(k, v) ORDER BY k, 1 + abs(tick())", Err(DISTINCT_ON_SORT)),
         ("SELECT DISTINCT ON (k) v AS r, w FROM (VALUES (1, 2, 3)) t(k, v, w) ORDER BY k, (SELECT tick()), v", Err(DISTINCT_ON_SORT)),
