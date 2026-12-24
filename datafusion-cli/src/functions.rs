@@ -692,8 +692,9 @@ impl MetadataCacheFunc {
 }
 
 impl TableFunctionImpl for MetadataCacheFunc {
+    /// `hits` grows while other queries run.
     fn volatility(&self) -> Volatility {
-        Volatility::Stable
+        Volatility::Volatile
     }
 
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
@@ -816,8 +817,9 @@ impl StatisticsCacheFunc {
 }
 
 impl TableFunctionImpl for StatisticsCacheFunc {
+    /// `hits` grows while other queries run.
     fn volatility(&self) -> Volatility {
-        Volatility::Stable
+        Volatility::Volatile
     }
 
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {

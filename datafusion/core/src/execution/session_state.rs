@@ -2120,6 +2120,19 @@ struct SessionContextProvider<'a> {
 }
 
 #[cfg(feature = "sql")]
+/// The volatility of a call: that of the function, or volatile if an argument is.
+fn table_function_volatility(
+    function: &TableFunction,
+    args: &[Expr],
+) -> datafusion_common::Result<datafusion_expr::Volatility> {
+    for arg in args {
+        if datafusion_expr::utils::is_volatile_over(arg, &[])? {
+            return Ok(datafusion_expr::Volatility::Volatile);
+        }
+    }
+    Ok(function.function().volatility())
+}
+
 impl ContextProvider for SessionContextProvider<'_> {
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
         self.state.expr_planners()
@@ -2164,7 +2177,7 @@ impl ContextProvider for SessionContextProvider<'_> {
             datafusion_catalog::TableFunctionArgs::new(args, self.state),
             input,
         )?;
-        let volatility = function.function().volatility();
+        let volatility = table_function_volatility(function, args)?;
         Ok(binding.map(|binding| binding.into_logical(volatility)))
     }
 
@@ -2182,6 +2195,9 @@ impl ContextProvider for SessionContextProvider<'_> {
             .get(name)
             .cloned()
             .ok_or_else(|| plan_datafusion_err!("table function '{name}' not found"))?;
+        // Simplification can remove a volatile call.
+        let is_volatile = table_function_volatility(&tbl_func, &args)?
+            == datafusion_expr::Volatility::Volatile;
         let simplify_context = SimplifyContext::builder()
             .with_config_options(Arc::clone(self.state.config_options()))
             .with_query_execution_start_time(
@@ -2205,11 +2221,6 @@ impl ContextProvider for SessionContextProvider<'_> {
                 }
             })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
-        let mut is_volatile =
-            tbl_func.function().volatility() == datafusion_expr::Volatility::Volatile;
-        for arg in &args {
-            is_volatile |= datafusion_expr::utils::is_volatile_over(arg, &[])?;
-        }
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 

@@ -841,10 +841,10 @@ mod tests {
         Ok(())
     }
 
-    /// `expires_in` is computed at each call, so two calls in one query can differ, and
-    /// `IN` has to refuse the function. The other caches only change with the files.
-    #[tokio::test]
-    async fn test_list_files_cache_is_volatile() -> Result<(), DataFusionError> {
+    /// Two calls of a cache function in one query can differ: `expires_in` is computed at
+    /// each call, and other queries change `hits`. So `IN` has to refuse all three.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cache_functions_are_volatile() -> Result<(), DataFusionError> {
         let list_files_cache = Arc::new(DefaultCache::new_with_ttl(
             1024 * 1024,
             Some(Duration::from_secs(600)),
@@ -865,7 +865,14 @@ mod tests {
             "list_files_cache",
             Arc::new(ListFilesCacheFunc::new(Arc::clone(&caches))),
         );
-        ctx.register_udtf("metadata_cache", Arc::new(MetadataCacheFunc::new(caches)));
+        ctx.register_udtf(
+            "metadata_cache",
+            Arc::new(MetadataCacheFunc::new(Arc::clone(&caches))),
+        );
+        ctx.register_udtf(
+            "statistics_cache",
+            Arc::new(StatisticsCacheFunc::new(caches)),
+        );
         for sql in [
             "COPY (SELECT 1 AS a) TO 'mem://listed/0.parquet' STORED AS PARQUET",
             "CREATE EXTERNAL TABLE listed STORED AS PARQUET LOCATION 'mem://listed/'",
@@ -874,36 +881,43 @@ mod tests {
             ctx.sql(sql).await?.collect().await?;
         }
 
-        let differ = "SELECT a.expires_in FROM list_files_cache() a CROSS JOIN list_files_cache() b
-                      WHERE a.expires_in <> b.expires_in";
-        let start = datafusion::common::instant::Instant::now();
-        while ctx.sql(differ).await?.count().await? == 0 {
-            assert!(start.elapsed() < Duration::from_secs(60));
+        let reader = ctx.clone();
+        let reads = tokio::spawn(async move {
+            loop {
+                let frame = reader.sql("SELECT * FROM listed").await.expect("a plan");
+                frame.collect().await.expect("rows");
+            }
+        });
+        for (function, column) in [
+            ("list_files_cache", "expires_in"),
+            ("metadata_cache", "hits"),
+            ("statistics_cache", "hits"),
+        ] {
+            let differ = format!(
+                "SELECT a.{column} FROM {function}() a CROSS JOIN {function}() b
+                 WHERE a.{column} <> b.{column}"
+            );
+            let start = datafusion::common::instant::Instant::now();
+            while ctx.sql(&differ).await?.count().await? == 0 {
+                assert!(start.elapsed() < Duration::from_secs(60), "{function}");
+            }
+
+            let error = ctx
+                .sql(&format!(
+                    "SELECT 'x' IN (SELECT path FROM {function}()) AS hit"
+                ))
+                .await?
+                .collect()
+                .await
+                .expect_err("refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("with a volatile function or table function"),
+                "{function}: {error}"
+            );
         }
-
-        let error = ctx
-            .sql(
-                "WITH a AS (SELECT cast(expires_in AS bigint) e FROM list_files_cache()),
-                      b AS (SELECT cast(expires_in AS bigint) e FROM list_files_cache())
-                 SELECT a.e, b.e, a.e IN (SELECT e FROM b) AS hit FROM a CROSS JOIN b",
-            )
-            .await?
-            .collect()
-            .await
-            .expect_err("refused");
-        assert!(
-            error
-                .to_string()
-                .contains("with a volatile function or table function"),
-            "{error}"
-        );
-
-        let batches = ctx
-            .sql("SELECT 'x' IN (SELECT path FROM metadata_cache()) AS hit")
-            .await?
-            .collect()
-            .await?;
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        reads.abort();
         Ok(())
     }
 
