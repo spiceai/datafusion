@@ -1411,7 +1411,7 @@ fn nest_each_operand(operators: &[&str], operands: &[String]) -> Vec<String> {
 }
 
 /// `= ANY` over an array that can hold a NULL.
-const EQ_ANY_QUERIES: [&str; 18] = [
+const EQ_ANY_QUERIES: [&str; 24] = [
     "SELECT x = ANY(ARRAY[x, NULL]) AS r FROM t",
     "SELECT y = ANY(ARRAY[x, NULL]) AS r FROM t",
     "SELECT id AS r FROM t WHERE NOT (y = ANY(ARRAY[x, 2]))",
@@ -1431,6 +1431,13 @@ const EQ_ANY_QUERIES: [&str; 18] = [
     "SELECT id, (3 = ANY(a)) = (x = 1) AS r, (y = 1) = ANY(ARRAY[4 = ANY(a), NULL]) AS s FROM t",
     "SELECT id, CASE WHEN x = ANY(a) THEN 1 ELSE 2 END AS r, x > 1 OR 3 = ANY(a) AND id = 2 AS s FROM t",
     "SELECT count(*) FILTER (WHERE NOT (3 = ANY(a))) AS r, max(1 = ANY(a)) AS s FROM t",
+    "SELECT id, (NULL::BIGINT = ANY(a)) AS r FROM t",
+    // DuckDB has no subquery in the condition of these joins, and plans `= ANY` as one.
+    "SELECT l.id AS l, r.id AS r FROM t l LEFT JOIN t r ON l.x = ANY(r.a)",
+    "SELECT l.id AS l, r.id AS r FROM t l FULL JOIN t r ON l.id = r.id AND l.x = ANY(r.a)",
+    "SELECT l.id AS l, r.id AS r FROM t l RIGHT JOIN t r ON NOT (l.x = ANY(ARRAY[r.x, 3]))",
+    "SELECT l.id AS l FROM t l LEFT SEMI JOIN t r ON l.x = ANY(r.a)",
+    "SELECT l.id AS l FROM t l LEFT ANTI JOIN t r ON l.x = ANY(r.a)",
 ];
 
 /// The SQL of each query in [`EQ_ANY_QUERIES`], from its plan before and after the
@@ -1475,23 +1482,24 @@ async fn eq_any_with_a_null_round_trips() -> Result<()> {
     Ok(())
 }
 
-/// Each dialect writes the operator, as `array_has` is false beside a NULL.
+/// `array_has` alone is false beside a NULL. DuckDB plans `= ANY` as a subquery, which it
+/// does not have in every place of an expression, so it gets functions.
 #[tokio::test]
-async fn eq_any_is_the_operator_in_each_dialect() -> Result<()> {
-    let dialects: [Box<dyn Dialect>; 6] = [
-        Box::new(DefaultDialect {}),
-        Box::new(DuckDBDialect::new()),
-        Box::new(PostgreSqlDialect {}),
-        Box::new(MySqlDialect {}),
-        Box::new(SqliteDialect {}),
-        Box::new(SnowflakeDialect::new()),
+async fn eq_any_is_the_operator_except_in_duckdb() -> Result<()> {
+    let dialects: [(Box<dyn Dialect>, &str); 6] = [
+        (Box::new(DefaultDialect {}), "array_has"),
+        (Box::new(DuckDBDialect::new()), "ANY("),
+        (Box::new(PostgreSqlDialect {}), "array_has"),
+        (Box::new(MySqlDialect {}), "array_has"),
+        (Box::new(SqliteDialect {}), "array_has"),
+        (Box::new(SnowflakeDialect::new()), "array_has"),
     ];
-    for dialect in dialects {
+    for (dialect, other_form) in dialects {
         let ctx = SessionContext::new();
         for (query, unparsed, _) in unparse_eq_any(&ctx, dialect.as_ref()).await? {
             for sql in unparsed {
                 assert!(
-                    !sql.contains("array_eq_any") && !sql.contains("array_has"),
+                    !sql.contains("array_eq_any") && !sql.contains(other_form),
                     "{query}\n{sql}"
                 );
             }
@@ -1551,14 +1559,30 @@ async fn eq_any_with_a_null_runs_in_duckdb() -> Result<()> {
     for (query, unparsed, rows) in unparse_eq_any(&ctx, &dialect).await? {
         let rows: Vec<_> = rows.iter().map(|row| row.replace('"', "")).collect();
         // DuckDB has false for the NULL array in `a`, and PostgreSQL has NULL.
-        // Its `array_distinct` drops a NULL.
-        if !query.contains("ANY(a)") && !query.contains("array_distinct(") {
+        // Its `array_distinct` drops a NULL, and it refuses `= ANY` in the joins.
+        if !["ANY(a)", "array_distinct(", " JOIN "]
+            .iter()
+            .any(|text| query.contains(text))
+        {
             assert_eq!(rows, duckdb(query), "{query}");
         }
         for sql in unparsed {
             assert_eq!(rows, duckdb(&sql), "{query}\n{sql}");
         }
     }
+    Ok(())
+}
+
+/// The SQL for DuckDB reads the array more than once, so a volatile one could be searched
+/// for the element in one value and for a NULL in another.
+#[tokio::test]
+async fn eq_any_over_a_volatile_array_is_refused_for_duckdb() -> Result<()> {
+    let ctx = SessionContext::new();
+    let query = "SELECT array_eq_any(CASE WHEN random() < 0.5 THEN ARRAY[1] END, 1) AS r";
+    let plan = ctx.sql(query).await?.into_unoptimized_plan();
+    let sql = Unparser::new(&DuckDBDialect::new()).plan_to_sql(&plan);
+    let error = sql.expect_err("a volatile array").strip_backtrace();
+    assert!(error.contains("volatile array"), "{error}");
     Ok(())
 }
 

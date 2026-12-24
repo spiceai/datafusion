@@ -21,13 +21,17 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, TimeUnit};
 use chrono::DateTime;
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
-use datafusion_expr::{Expr, Operator, SortExpr};
+use datafusion_expr::utils::is_volatile_over;
+use datafusion_expr::{Expr, Operator, SortExpr, lit, when};
+use datafusion_functions_nested::{
+    expr_fn::{array_has, array_length},
+    position::array_position_udf,
+};
 use regex::Regex;
 use sqlparser::tokenizer::Span;
 use sqlparser::{
     ast::{
-        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo,
-        WindowFrameBound, helpers::attached_token::AttachedToken,
+        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo, WindowFrameBound,
     },
     keywords::ALL_KEYWORDS,
 };
@@ -1118,32 +1122,10 @@ impl Dialect for DuckDBDialect {
 
         if func_name == "array_eq_any"
             && let [array, element] = args
-            && !matches!(array, Expr::ScalarSubquery(_))
         {
-            // `array_distinct` drops a NULL in DuckDB. It does not change what `= ANY` finds.
-            let array = match array {
-                Expr::ScalarFunction(function)
-                    if function.func.name() == "array_distinct"
-                        && function.args.len() == 1 =>
-                {
-                    &function.args[0]
-                }
-                _ => array,
-            };
-            if !can_be_null_array(array) {
-                return unparser.eq_any_to_sql(array, element).map(Some);
-            }
-            // `= ANY` over a NULL array is false in DuckDB, and NULL in PostgreSQL and here.
-            return Ok(Some(ast::Expr::Case {
-                case_token: AttachedToken::empty(),
-                end_token: AttachedToken::empty(),
-                operand: None,
-                conditions: vec![ast::CaseWhen {
-                    condition: unparser.expr_to_sql(&array.clone().is_not_null())?,
-                    result: unparser.eq_any_to_sql(array, element)?,
-                }],
-                else_result: None,
-            }));
+            return duckdb_eq_any(array, element)
+                .and_then(|expr| unparser.expr_to_sql(&expr))
+                .map(Some);
         }
 
         Ok(None)
@@ -1185,14 +1167,32 @@ impl Dialect for DuckDBDialect {
     }
 }
 
-fn can_be_null_array(array: &Expr) -> bool {
-    match array {
-        Expr::Cast(cast) => can_be_null_array(&cast.expr),
-        Expr::Alias(alias) => can_be_null_array(&alias.expr),
-        Expr::Literal(value, _) => value.is_null(),
-        Expr::ScalarFunction(function) => function.func.name() != "make_array",
-        _ => true,
+/// `element = ANY(array)` for DuckDB, which has the operator but plans it as a subquery.
+/// That fails in the condition of an outer, semi or anti join and in a lambda, and is
+/// false for a NULL array.
+fn duckdb_eq_any(array: &Expr, element: &Expr) -> Result<Expr> {
+    if is_volatile_over(array, &[])? {
+        return not_impl_err!(
+            "= ANY over a volatile array in DuckDB, which would read the array more than once"
+        );
     }
+    // `array_distinct` drops a NULL in DuckDB. It does not change what `= ANY` finds.
+    let array = match array {
+        Expr::ScalarFunction(function)
+            if function.func.name() == "array_distinct" && function.args.len() == 1 =>
+        {
+            &function.args[0]
+        }
+        _ => array,
+    };
+    let has_null = array_position_udf()
+        .call(vec![array.clone(), lit(ScalarValue::Null)])
+        .is_not_null();
+    let not_found =
+        when(has_null, lit(ScalarValue::Boolean(None))).otherwise(lit(false))?;
+    Ok(array_length(array.clone())
+        .not_eq(lit(0))
+        .and(array_has(array.clone(), element.clone()).or(not_found)))
 }
 
 pub struct MySqlDialect {}
