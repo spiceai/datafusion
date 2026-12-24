@@ -5411,8 +5411,15 @@ select random() <> any (make_array(2, 3));
 query error ANY or ALL over an array with a volatile function
 select 2 < all (make_array(random(), 3));
 
-query B
+# Equal scalar subqueries on the two sides would share one evaluation.
+query error ANY or ALL over an array with a volatile function
+select (select random()) = any (make_array((select random())));
+
+query error ANY or ALL over an array with a volatile function
 select random() = any (make_array(2, 3));
+
+query B
+select random() in (2, 3);
 ----
 false
 
