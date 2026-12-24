@@ -21,7 +21,7 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, TimeUnit};
 use chrono::DateTime;
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
-use datafusion_expr::{Expr, SortExpr};
+use datafusion_expr::{Expr, Operator, SortExpr};
 use regex::Regex;
 use sqlparser::tokenizer::Span;
 use sqlparser::{
@@ -426,6 +426,20 @@ pub trait Dialect: Send + Sync {
     fn string_concat_to_sql(
         &self,
         _lhs: ast::Expr,
+        _rhs: ast::Expr,
+    ) -> Option<ast::Expr> {
+        None
+    }
+
+    /// How the dialect spells `lhs op rhs` when it does not have DataFusion's `op`, or
+    /// reads the symbol as another operation.
+    ///
+    /// `lhs` and `rhs` are the already-unparsed operands. Returning `None` (the
+    /// default) keeps the operator.
+    fn binary_operator_to_sql(
+        &self,
+        _lhs: ast::Expr,
+        _op: Operator,
         _rhs: ast::Expr,
     ) -> Option<ast::Expr> {
         None
@@ -1000,6 +1014,26 @@ fn wrap_in_numeric(expr: &mut ast::Expr) {
     };
 }
 
+fn function_call(name: &str, args: impl IntoIterator<Item = ast::Expr>) -> ast::Expr {
+    ast::Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|arg| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg)))
+                .collect(),
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+        parameters: ast::FunctionArguments::None,
+        uses_odbc_syntax: false,
+    })
+}
+
 #[derive(Default)]
 pub struct DuckDBDialect {
     custom_scalar_fn_overrides: HashMap<String, ScalarFnToSqlHandler>,
@@ -1025,6 +1059,38 @@ impl Dialect for DuckDBDialect {
 
     fn division_operator(&self) -> BinaryOperator {
         BinaryOperator::DuckIntegerDivide
+    }
+
+    /// DuckDB reads `^` as a power, and its `~` has to match the whole string. It has
+    /// no `~*` or `!~*`.
+    fn binary_operator_to_sql(
+        &self,
+        lhs: ast::Expr,
+        op: Operator,
+        rhs: ast::Expr,
+    ) -> Option<ast::Expr> {
+        let matches = |options: Option<&str>| {
+            let options = options
+                .map(|o| ast::Expr::value(ast::Value::SingleQuotedString(o.to_string())));
+            function_call(
+                "regexp_matches",
+                [lhs.clone(), rhs.clone()].into_iter().chain(options),
+            )
+        };
+        let not = |expr| {
+            ast::Expr::Nested(Box::new(ast::Expr::UnaryOp {
+                op: ast::UnaryOperator::Not,
+                expr: Box::new(expr),
+            }))
+        };
+        match op {
+            Operator::BitwiseXor => Some(function_call("xor", [lhs, rhs])),
+            Operator::RegexMatch => Some(matches(None)),
+            Operator::RegexIMatch => Some(matches(Some("i"))),
+            Operator::RegexNotMatch => Some(not(matches(None))),
+            Operator::RegexNotIMatch => Some(not(matches(Some("i")))),
+            _ => None,
+        }
     }
 
     fn with_custom_scalar_overrides(
@@ -1228,23 +1294,7 @@ impl Dialect for MySqlDialect {
     /// `CONCAT` concatenates under every `sql_mode`, and like `||` it is `NULL`
     /// when any argument is `NULL`.
     fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
-        Some(ast::Expr::Function(Function {
-            name: ObjectName::from(vec![Ident::new("CONCAT")]),
-            args: ast::FunctionArguments::List(ast::FunctionArgumentList {
-                duplicate_treatment: None,
-                args: vec![
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(lhs)),
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(rhs)),
-                ],
-                clauses: vec![],
-            }),
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: vec![],
-            parameters: ast::FunctionArguments::None,
-            uses_odbc_syntax: false,
-        }))
+        Some(function_call("CONCAT", [lhs, rhs]))
     }
 
     fn scalar_function_to_sql_overrides(

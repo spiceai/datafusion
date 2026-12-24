@@ -296,6 +296,13 @@ impl Unparser<'_> {
                     return Ok(concatenated);
                 }
 
+                if let Some(rewritten) =
+                    self.dialect
+                        .binary_operator_to_sql(l.clone(), *op, r.clone())
+                {
+                    return Ok(rewritten);
+                }
+
                 // A comparison whose two sides the dialect will not coerce itself
                 // has to be made to agree.
                 if let Some(agreed) = self.agree_on_comparison(left, op, right)? {
@@ -5247,6 +5254,63 @@ mod tests {
         assert_eq!(sql, "(c1 IS NOT DISTINCT FROM true)");
         let sql = mysql_unparser.expr_to_sql(&expr).unwrap().to_string();
         assert_eq!(sql, "(`c1` <=> true)");
+    }
+
+    /// In DuckDB `2 ^ 3` is 8.0 and `'abc' ~ 'ab'` is false. DataFusion gives 1 and
+    /// true, which are DuckDB's `xor(2, 3)` and `regexp_matches('abc', 'ab')`.
+    #[test]
+    fn test_duckdb_xor_and_regex_operators() -> Result<()> {
+        let binary = |op| datafusion_expr::binary_expr(col("a"), op, col("b"));
+        let duckdb = DuckDBDialect::new();
+        for (op, in_duckdb, by_default) in [
+            (Operator::BitwiseXor, r#"xor("a", "b")"#, "(a ^ b)"),
+            (
+                Operator::RegexMatch,
+                r#"regexp_matches("a", "b")"#,
+                "(a ~ b)",
+            ),
+            (
+                Operator::RegexIMatch,
+                r#"regexp_matches("a", "b", 'i')"#,
+                "(a ~* b)",
+            ),
+            (
+                Operator::RegexNotMatch,
+                r#"(NOT regexp_matches("a", "b"))"#,
+                "(a !~ b)",
+            ),
+            (
+                Operator::RegexNotIMatch,
+                r#"(NOT regexp_matches("a", "b", 'i'))"#,
+                "(a !~* b)",
+            ),
+        ] {
+            let sql = Unparser::new(&duckdb).expr_to_sql(&binary(op))?;
+            assert_eq!(sql.to_string(), in_duckdb);
+            assert_eq!(expr_to_sql(&binary(op))?.to_string(), by_default);
+        }
+
+        // Pretty SQL keeps the grouping of the operands and of the negation.
+        let unparser = Unparser::new(&duckdb).with_pretty(true);
+        let nested = datafusion_expr::binary_expr(
+            datafusion_expr::binary_expr(
+                col("a"),
+                Operator::BitwiseXor,
+                col("b") + col("c"),
+            ),
+            Operator::Multiply,
+            col("d"),
+        );
+        assert_eq!(
+            unparser.expr_to_sql(&nested)?.to_string(),
+            r#"xor("a", ("b" + "c")) * "d""#
+        );
+        let negated = binary(Operator::RegexNotMatch).eq(col("c"));
+        assert_eq!(
+            unparser.expr_to_sql(&negated)?.to_string(),
+            r#"(NOT regexp_matches("a", "b")) = "c""#
+        );
+        Ok(())
     }
 
     /// MySQL reads `||` as logical `OR` under its default `sql_mode`, so `||`
