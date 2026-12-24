@@ -8,10 +8,13 @@
 use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
-use arrow::array::{Array, ArrayRef, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{and, sum};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Field,
+    Schema, SchemaRef, TimeUnit,
+};
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
@@ -930,6 +933,7 @@ fn summarize_column_statistics(
         if !cast {
             return Ok(bounds);
         }
+        check_decimal_precision(&bounds)?;
         ColumnarValue::Array(bounds)
             .cast_to(table_type, None)?
             .into_array(row_groups_metadata.len())
@@ -977,6 +981,27 @@ fn summarize_column_statistics(
         num_rows,
     );
 
+    Ok(())
+}
+
+/// Fails if a decimal has more digits than its type allows. The cast to a wider decimal
+/// does not check for overflow, so such a value can wrap around or panic.
+fn check_decimal_precision(values: &ArrayRef) -> Result<()> {
+    match values.data_type() {
+        DataType::Decimal32(precision, _) => values
+            .as_primitive::<Decimal32Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal64(precision, _) => values
+            .as_primitive::<Decimal64Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal128(precision, _) => values
+            .as_primitive::<Decimal128Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal256(precision, _) => values
+            .as_primitive::<Decimal256Type>()
+            .validate_decimal_precision(*precision)?,
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1939,8 +1964,16 @@ mod tests {
         #[test]
         fn test_cast_statistics() {
             let statistics = |logical_type: Option<LogicalType>, table, min, max| {
+                let (scale, precision) = match &logical_type {
+                    Some(LogicalType::Decimal(decimal)) => {
+                        (decimal.scale, decimal.precision)
+                    }
+                    _ => (-1, -1),
+                };
                 let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
                     .with_logical_type(logical_type)
+                    .with_scale(scale)
+                    .with_precision(precision)
                     .build()
                     .unwrap();
                 let schema = SchemaType::group_type_builder("schema")
@@ -1980,6 +2013,26 @@ mod tests {
             // The scan fails on a value that the type of the table cannot hold
             let stats = statistics(millis(), nanos, Some(1), Some(i64::MAX));
             assert_eq!(stats, ColumnStatistics::new_unknown());
+
+            // A decimal is cast unless a value has more digits than the file declares
+            let decimal = |precision| Some(LogicalType::decimal(2, precision));
+            let table = DataType::Decimal64(18, 4);
+            let stats = statistics(decimal(16), table.clone(), Some(-1), Some(100));
+            assert_eq!(
+                (stats.min_value, stats.max_value),
+                (
+                    Precision::Exact(ScalarValue::Decimal64(Some(-100), 18, 4)),
+                    Precision::Exact(ScalarValue::Decimal64(Some(10_000), 18, 4))
+                )
+            );
+            let too_long = 1_000_000_000_000_000_000;
+            for (min, max) in [(1, too_long), (-too_long, 1)] {
+                let stats = statistics(decimal(16), table.clone(), Some(min), Some(max));
+                assert_eq!(stats, ColumnStatistics::new_unknown());
+                let table = DataType::Decimal32(9, 2);
+                let stats = statistics(decimal(9), table, Some(min), Some(max));
+                assert_eq!(stats, ColumnStatistics::new_unknown());
+            }
 
             // Two integers that round to the same float
             let two_pow_53 = 9_007_199_254_740_992;
