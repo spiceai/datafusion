@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
-use crate::metadata::{has_untrusted_byte_array_stats, has_untrusted_min_max_order};
+use crate::metadata::{
+    has_untrusted_byte_array_stats, has_untrusted_min_max_order,
+    missing_null_counts_are_zero,
+};
 use crate::pruning::build_inverted_predicate;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::nullif;
@@ -282,7 +285,8 @@ impl RowGroupAccessPlanFilter {
     /// This method has no file footer, so it cannot establish the sort order
     /// of string or binary min/max statistics. Such bounds are ignored. Use
     /// [`Self::prune_by_statistics_with_metadata`] when the full metadata is
-    /// available. Null counts and other columns' statistics remain usable.
+    /// available. Null counts and other columns' statistics remain usable. A
+    /// missing null count is unknown here.
     ///
     /// # Panics
     /// if `groups.len() != self.len()`
@@ -299,6 +303,7 @@ impl RowGroupAccessPlanFilter {
             parquet_schema,
             groups,
             None,
+            false,
             predicate,
             metrics,
         );
@@ -308,7 +313,9 @@ impl RowGroupAccessPlanFilter {
     /// in the Parquet file footer.
     ///
     /// Unlike [`Self::prune_by_statistics`], this method can use string and
-    /// binary bounds when their ordering is known to match Arrow's ordering.
+    /// binary bounds when their ordering is known to match Arrow's ordering, and
+    /// a missing null count is zero when the writer of the file leaves out zero
+    /// counts.
     ///
     /// # Panics
     /// if `metadata.num_row_groups() != self.len()`
@@ -325,6 +332,7 @@ impl RowGroupAccessPlanFilter {
             file_metadata.schema_descr(),
             metadata.row_groups(),
             file_metadata.column_orders().map(Vec::as_slice),
+            missing_null_counts_are_zero(file_metadata),
             predicate,
             metrics,
         );
@@ -336,6 +344,7 @@ impl RowGroupAccessPlanFilter {
         parquet_schema: &SchemaDescriptor,
         groups: &[RowGroupMetaData],
         column_orders: Option<&[ColumnOrder]>,
+        missing_null_counts_as_zero: bool,
         predicate: &PruningPredicate,
         metrics: &ParquetFileMetrics,
     ) {
@@ -355,6 +364,7 @@ impl RowGroupAccessPlanFilter {
             column_orders,
             row_group_metadatas,
             arrow_schema,
+            missing_null_counts_as_zero,
         };
 
         // try to prune the row groups in a single call
@@ -423,6 +433,9 @@ impl RowGroupAccessPlanFilter {
                 .map(|&i| &groups[i])
                 .collect::<Vec<_>>(),
             arrow_schema,
+            // A group that is marked as fully matched is not filtered again, so a
+            // missing null count proves nothing here, whoever wrote the file.
+            missing_null_counts_as_zero: false,
         };
 
         let Ok(inverted_values) = inverted_predicate.prune(&inverted_pruning_stats)
@@ -511,6 +524,8 @@ pub(crate) struct RowGroupPruningStatistics<'a> {
     pub(crate) column_orders: Option<&'a [ColumnOrder]>,
     pub(crate) row_group_metadatas: Vec<&'a RowGroupMetaData>,
     pub(crate) arrow_schema: &'a Schema,
+    /// Whether a missing null count is zero, see [`missing_null_counts_are_zero`]
+    pub(crate) missing_null_counts_as_zero: bool,
 }
 
 impl<'a> RowGroupPruningStatistics<'a> {
@@ -525,9 +540,9 @@ impl<'a> RowGroupPruningStatistics<'a> {
             self.arrow_schema,
             self.parquet_schema,
         )?
-        // Missing counts cannot rule out nulls, either when pruning groups or
-        // when proving that every row matches the predicate.
-        .with_missing_null_counts_as_zero(false))
+        // Unless the writer omits zero counts, a missing count cannot rule out nulls:
+        // when pruning groups or when proving that every row matches the predicate.
+        .with_missing_null_counts_as_zero(self.missing_null_counts_as_zero))
     }
 
     fn min_max_statistics_converter(
