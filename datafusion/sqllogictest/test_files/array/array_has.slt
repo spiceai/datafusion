@@ -733,6 +733,50 @@ select 5 = any(make_array());
 ----
 false
 
+# A NULL element makes a value that is not found NULL and not false. DuckDB gives the
+# same rows. `array_has` itself is false there.
+query BBBBBB
+select 5 = any(make_array(1, NULL)), 5 = any(make_array(5, NULL)), 5 = any(make_array(NULL::INT)), NULL = any(make_array(1, NULL)), 5 = any(make_array(1, 2)), array_has(make_array(1, NULL), 5) as has;
+----
+NULL true NULL NULL false false
+
+query I
+select x from (values (1), (2), (NULL)) t(x) where not (x = any(make_array(NULL, 2)));
+----
+
+query I
+select x from (values (1), (2), (NULL)) t(x) where not (x = any(make_array(3, 2)));
+----
+1
+
+# An element of a column, a cast, and a CASE that reads the result.
+query IBBI rowsort
+select x, x = any(make_array(y, 2)), x = any(make_array(1, NULL)::BIGINT[]), case when not (x = any(make_array(y, 2))) then 1 else 0 end
+from (values (1, NULL), (2, NULL), (3, 4)) t(x, y);
+----
+1 NULL true 0
+2 true NULL 0
+3 false NULL 1
+
+# An array of structs keeps the plan of `array_has`, which is false beside a NULL.
+query B
+select named_struct('a', 1) = any(make_array(named_struct('a', 1), NULL));
+----
+true
+
+# Without a NULL the plan and the column name are those of `array_has`.
+query TT
+explain select x = any(make_array(1, 2)::BIGINT[]) from (select column1 as x from (values (1), (2))) t;
+----
+logical_plan
+01)Projection: t.x IN ([Int64(1), Int64(2)]) AS array_has(make_array(Int64(1),Int64(2)),t.x)
+02)--SubqueryAlias: t
+03)----Projection: column1 AS x
+04)------Values: (Int64(1)), (Int64(2))
+physical_plan
+01)ProjectionExec: expr=[column1@0 IN (SET) ([1, 2]) as array_has(make_array(Int64(1),Int64(2)),t.x)]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
 query B
 select 5 <> any(make_array());
 ----

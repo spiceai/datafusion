@@ -784,6 +784,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     let left_expr = self.sql_to_expr(*left, schema, planner_context)?;
                     let right_expr = self.sql_to_expr(*right, schema, planner_context)?;
                     refuse_volatile_array_comparison(&left_expr, &right_expr)?;
+                    if compare_op == BinaryOperator::Eq
+                        && constant_array_may_hold_null(&right_expr, schema)
+                    {
+                        return plan_eq_any_with_null_elements(left_expr, right_expr);
+                    }
                     plan_any_op(left_expr, right_expr, &compare_op)
                 }
             },
@@ -1563,6 +1568,47 @@ fn refuse_volatile_array_comparison(left: &Expr, right: &Expr) -> Result<()> {
         return not_impl_err!("ANY or ALL over an array with a volatile function");
     }
     Ok(())
+}
+
+/// Whether `array` can hold a NULL element that [`plan_eq_any_with_null_elements`] has
+/// to look for: an array constructor with a nullable element, or an array that reads no
+/// column, such as a cast constructor or a parameter. An array column is not included, and
+/// neither is an array of structs, lists or maps, in which `array_position` cannot look.
+fn constant_array_may_hold_null(array: &Expr, schema: &DFSchema) -> bool {
+    let is_flat = array.get_type(schema).is_ok_and(|t| match t {
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) => !element.data_type().is_nested(),
+        _ => false,
+    });
+    is_flat
+        && match array {
+            Expr::ScalarFunction(ScalarFunction { func, args })
+                if func.name() == "make_array" =>
+            {
+                args.iter().any(|arg| arg.nullable(schema).unwrap_or(true))
+            }
+            array => {
+                !array.any_column_refs()
+                    && !array.contains_outer()
+                    && !array.contains_scalar_subquery()
+            }
+        }
+}
+
+/// Plans `needle = ANY(array)` as `array_has(array, needle) OR <NULL if the array has a
+/// NULL element, else FALSE>`. `array_has` alone is false for a needle that is not found
+/// beside a NULL, where SQL asks for NULL. For an array without NULLs the second operand
+/// folds to FALSE, which leaves the plan of `array_has`.
+fn plan_eq_any_with_null_elements(needle: Expr, array: Expr) -> Result<Expr> {
+    let null = lit(ScalarValue::Null);
+    let has_null = array_position(array.clone(), null, lit(1i64)).is_not_null();
+    let not_found =
+        when(has_null, lit(ScalarValue::Boolean(None))).otherwise(lit(false))?;
+    let has = array_has(array, needle);
+    // The name of the result column stays that of the plain form.
+    let name = has.schema_name().to_string();
+    Ok(has.or(not_found).alias(name))
 }
 
 /// Plans a `<left> <op> ANY(<right>)` expression for non-subquery operands.
