@@ -456,76 +456,76 @@ pub fn aggregate_functional_dependencies(
     let target_indices = (0..aggr_schema.fields().len()).collect::<Vec<_>>();
     // Get functional dependencies of the schema:
     let func_dependencies = aggr_input_schema.functional_dependencies();
-    // The loop below only re-expresses input dependencies. Skip it when the
-    // input has none. The GROUP BY-key dependency below always runs.
-    if !func_dependencies.is_empty() {
-        // Compare the columns covered by every dependency, whatever its NULL
-        // semantics: leaving out the ones that do not hold across NULLs would
-        // hide GROUP BY expressions this determinant does not cover and
-        // upgrade its mode to `Single` wrongly.
-        let existing_target_indices = get_target_indices_from_dependencies(
-            func_dependencies.iter(),
-            group_by_input_indices,
-        );
-        for FunctionalDependence {
-            source_indices,
-            nullable,
-            null_equality,
-            mode,
-            ..
-        } in &func_dependencies.deps
-        {
-            // Indices into the GROUP BY list for this determinant:
-            let mut new_source_indices = vec![];
-            let mut new_source_input_indices = vec![];
-            for (idx, input_idx) in group_by_input_indices.iter().enumerate() {
-                // When one of the input determinant columns is a GROUP BY
-                // expression, add the index of the GROUP BY expression as a new
-                // determinant key:
-                if let Some(input_idx) = input_idx
-                    && source_indices.contains(input_idx)
-                    // A key column can be in the GROUP BY list more than one
-                    // time (`x, x AS k`). Count it one time.
-                    && !new_source_input_indices.contains(&Some(*input_idx))
-                {
-                    new_source_indices.push(idx);
-                    new_source_input_indices.push(Some(*input_idx));
-                }
-            }
-            let new_target_indices = get_target_indices_from_dependencies(
-                func_dependencies.iter(),
-                &new_source_input_indices,
-            );
-            let mode = if existing_target_indices == new_target_indices
-                && new_target_indices.is_some()
+    for FunctionalDependence {
+        source_indices,
+        target_indices: dependent_indices,
+        nullable,
+        null_equality,
+        mode,
+    } in &func_dependencies.deps
+    {
+        // Indices into the GROUP BY list for this determinant:
+        let mut new_source_indices = vec![];
+        let mut new_source_input_indices = vec![];
+        for (idx, input_idx) in group_by_input_indices.iter().enumerate() {
+            // When one of the input determinant columns is a GROUP BY
+            // expression, add the index of the GROUP BY expression as a new
+            // determinant key:
+            if let Some(input_idx) = input_idx
+                && source_indices.contains(input_idx)
+                // A key column can be in the GROUP BY list more than one
+                // time (`x, x AS k`). Count it one time.
+                && !new_source_input_indices.contains(input_idx)
             {
-                // If dependency covers all GROUP BY expressions, mode will be `Single`:
-                Dependency::Single
-            } else {
-                // Otherwise, existing mode is preserved:
-                *mode
-            };
-            // All of the composite indices occur in the GROUP BY expression:
-            if new_source_indices.len() == source_indices.len() {
-                // GROUP BY treats NULLs as equal: a determinant covering the
-                // complete grouping key gets at most one output row per NULL too.
-                let output_null_equality =
-                    if new_source_indices.len() == group_by_input_indices.len() {
-                        NullEquality::NullEqualsNull
-                    } else {
-                        *null_equality
-                    };
-                aggregate_func_dependencies.push(
-                    FunctionalDependence::new(
-                        new_source_indices,
-                        target_indices.clone(),
-                        *nullable,
-                    )
-                    .with_mode(mode)
-                    .with_null_equality(output_null_equality),
-                );
+                new_source_indices.push(idx);
+                new_source_input_indices.push(*input_idx);
             }
         }
+        // All of the composite indices must occur in the GROUP BY expression:
+        if new_source_indices.len() != source_indices.len() {
+            continue;
+        }
+        let dependent_groups = group_by_input_indices
+            .iter()
+            .enumerate()
+            .filter_map(|(output_idx, input_idx)| {
+                (*input_idx)
+                    .filter(|idx| {
+                        dependent_indices.contains(idx) || source_indices.contains(idx)
+                    })
+                    .map(|_| output_idx)
+            })
+            .collect::<Vec<_>>();
+        // Aggregates are fixed only by a key determining the complete grouping,
+        // which a key that is unique in the input does. A partial determinant
+        // retains only the group outputs it determines.
+        let covers_grouping = *mode == Dependency::Single
+            || dependent_groups.len() == group_by_input_indices.len();
+        // GROUP BY treats NULLs as equal: a determinant covering the
+        // complete grouping key gets at most one output row per NULL too.
+        let output_null_equality =
+            if new_source_indices.len() == group_by_input_indices.len() {
+                NullEquality::NullEqualsNull
+            } else {
+                *null_equality
+            };
+        aggregate_func_dependencies.push(
+            FunctionalDependence::new(
+                new_source_indices,
+                if covers_grouping {
+                    target_indices.clone()
+                } else {
+                    dependent_groups
+                },
+                *nullable,
+            )
+            .with_mode(if covers_grouping {
+                Dependency::Single
+            } else {
+                Dependency::Multi
+            })
+            .with_null_equality(output_null_equality),
+        );
     }
 
     // When we have a GROUP BY key, we can guarantee uniqueness after
@@ -543,7 +543,9 @@ pub fn aggregate_functional_dependencies(
 
             // The following simple comparison is working well because
             // GROUP BY expressions come here as a prefix.
-            item.source_indices.iter().all(|idx| idx < &count)
+            item.mode == Dependency::Single
+                && item.target_indices == target_indices
+                && item.source_indices.iter().all(|idx| idx < &count)
                 // A dependency that is not valid across NULLs cannot replace
                 // the whole GROUP BY key dependency:
                 && item.is_valid_across_nulls(aggr_schema)
@@ -723,6 +725,41 @@ fn add_offset_to_vec<T: Copy + std::ops::Add<Output = T>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_15538_aggregate_dependencies_do_not_invent_join_dependencies() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("label", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, true),
+        ]))
+        .expect("schema")
+        .with_functional_dependencies(FunctionalDependencies::new(vec![
+            FunctionalDependence::new(vec![1], vec![1, 2], false)
+                .with_mode(Dependency::Multi),
+        ]))
+        .expect("join-side dependency");
+        let grouping = [Some(0), Some(1)];
+        let output = DFSchema::try_from(Schema::new(vec![
+            Field::new("label", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+        ]))
+        .expect("group schema");
+        let dependencies = aggregate_functional_dependencies(&schema, &grouping, &output);
+        assert!(
+            dependencies
+                .iter()
+                .any(|dependency| dependency.source_indices == vec![0, 1]
+                    && dependency.mode == Dependency::Single)
+        );
+        assert!(
+            !dependencies
+                .iter()
+                .any(|dependency| dependency.source_indices == vec![1]
+                    && dependency.target_indices.contains(&0))
+        );
+    }
 
     #[test]
     fn constraints_iter() {

@@ -1715,6 +1715,35 @@ config_namespace! {
         /// predicate push down.
         pub filter_null_join_keys: bool, default = false
 
+        /// When set to true, a physical optimizer rule pushes partial aggregations
+        /// below joins ("eager aggregation"), so the join operates on
+        /// pre-aggregated, lower-cardinality inputs, and re-aggregates the partial
+        /// results above the join. This can dramatically reduce the number of rows
+        /// processed by the join for star/snowflake-style queries (e.g.
+        /// FK -> dimension joins).
+        ///
+        /// The rewrite is gated by a statistics-based cost model: it only fires
+        /// when the pre-aggregation is estimated to pay off (the join is not so
+        /// selective that the rows would be discarded anyway, and the reduction is
+        /// substantial — see the threshold options below). Defaults to false
+        /// while the optimization matures.
+        pub enable_eager_aggregation: bool, default = false
+
+        /// Cost-gate threshold for `enable_eager_aggregation`: the
+        /// pushed-down pre-aggregation must reduce its input by at least this
+        /// factor (estimated input rows >= estimated group count * factor) to be
+        /// applied. This guards against pushing an aggregation that barely
+        /// reduces rows yet still materializes a large, expensive hash table
+        /// (e.g. a 1.7x reduction producing millions of groups). A value of 1
+        /// accepts any reduction.
+        pub eager_aggregation_min_reduction_factor: usize, default = 4
+
+        /// Cost-gate cap for `enable_eager_aggregation`: if non-zero,
+        /// decline the push-down when the estimated pushed-down group count
+        /// exceeds this value (an absolute guard on the pre-aggregation's memory
+        /// footprint). 0 disables the cap.
+        pub eager_aggregation_max_pushed_groups: usize, default = 0
+
         /// Should DataFusion repartition data using the aggregate keys to execute aggregates
         /// in parallel using the provided `target_partitions` level
         pub repartition_aggregations: bool, default = true
@@ -1898,6 +1927,21 @@ config_namespace! {
         /// This is inspired by Trino's `max-filter-keys-per-column` setting.
         /// See: <https://trino.io/docs/current/admin/dynamic-filtering.html#dynamic-filter-collection-thresholds>
         pub hash_join_inlist_pushdown_max_distinct_values: usize, default = 150
+
+        /// Maximum size in bytes of the exact join filter (e.g. an exact `InList` of
+        /// build-side keys) that a custom build-side
+        /// [`CollectLeftAccumulator`](https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/joins/trait.CollectLeftAccumulator.html)
+        /// may materialize for dynamic filter pushdown.
+        ///
+        /// This is an additional budget consulted by pluggable exact-membership
+        /// accumulators (the accumulator seam); build sides whose exact filter would
+        /// exceed this size are expected to fall back to a coarser strategy. It does
+        /// not affect the native min/max accumulator, whose InList budget is governed
+        /// by `hash_join_inlist_pushdown_max_size`.
+        ///
+        /// The default (`usize::MAX`) imposes no additional limit, preserving existing
+        /// behavior.
+        pub exact_join_filter_max_bytes: usize, default = usize::MAX
 
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are
@@ -4313,6 +4357,18 @@ config_namespace! {
        /// ]
        /// ```
        pub newline_delimited: bool, default = true
+    }
+}
+
+config_namespace! {
+    /// Options controlling Vortex format
+    pub struct VortexOptions {
+        /// The size of the in-memory footer cache in megabytes.
+        pub footer_cache_size_mb: usize, default = 64
+        /// The size of the in-memory segment cache in megabytes.
+        pub segment_cache_size_mb: usize, default = 0
+
+        pub footer_initial_read_size_bytes: usize, default = 65536
     }
 }
 

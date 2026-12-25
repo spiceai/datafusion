@@ -63,8 +63,9 @@ impl CastPredicatePreimage {
 /// `col <op> try_cast_literal_to_type(literal, col_type)`. The rewrite requires
 /// an exact literal preimage and an accepted cast family; for integer or
 /// decimal sources with a decimal target of equal or greater scale, it may
-/// change cast overflow errors or NULLs to a boolean result for values outside
-/// the target range.
+/// change a cast overflow error to a boolean result for values outside the
+/// target range. A `TRY_CAST` that can overflow must not be rewritten, see
+/// [`admitted_cast_can_overflow`].
 ///
 /// # Supported Casts
 /// * numeric → numeric, including integers, decimals, `Date32`/`Date64` and
@@ -108,6 +109,9 @@ pub fn try_cast_literal_to_type(
 /// [`CastPredicatePreimage::Range`] for many-to-one casts with known preimages
 /// (timestamp precision narrowing) or for non-aligned timestamp widening
 /// literals.
+///
+/// Callers that also accept `TRY_CAST` must check
+/// [`admitted_cast_can_overflow`] first.
 pub fn cast_predicate_preimage(
     source_type: &DataType,
     target_type: &DataType,
@@ -136,6 +140,48 @@ pub fn cast_predicate_preimage(
 
     Ok(exact_preimage_cast(source_type, target_type, lit_value)
         .map(CastPredicatePreimage::Exact))
+}
+
+/// Whether a cast that [`cast_predicate_preimage`] admits can overflow. A
+/// `TRY_CAST` is NULL there, and a comparison without the cast is not.
+pub fn admitted_cast_can_overflow(
+    source_type: &DataType,
+    target_type: &DataType,
+) -> bool {
+    fn unwrap(data_type: &DataType) -> &DataType {
+        match data_type {
+            DataType::Dictionary(_, value_type) => value_type,
+            data_type => data_type,
+        }
+    }
+    let (source, target) = (unwrap(source_type), unwrap(target_type));
+
+    if let (DataType::Timestamp(source_unit, _), DataType::Timestamp(target_unit, _)) =
+        (source, target)
+    {
+        // A finer unit multiplies the value.
+        return timestamp_unit_scale(source_unit) < timestamp_unit_scale(target_unit);
+    }
+
+    if is_decimal_type(target) {
+        let source_digits = if is_decimal_type(source) {
+            let (precision, scale) = decimal_precision_scale(source);
+            i16::from(precision) - i16::from(scale)
+        } else {
+            match source {
+                DataType::Int8 | DataType::UInt8 => 3,
+                DataType::Int16 | DataType::UInt16 => 5,
+                DataType::Int32 | DataType::UInt32 => 10,
+                DataType::Int64 => 19,
+                DataType::UInt64 => 20,
+                _ => return true,
+            }
+        };
+        let (precision, scale) = decimal_precision_scale(target);
+        return i16::from(precision) - i16::from(scale) < source_digits;
+    }
+
+    false
 }
 
 /// Computes a singleton source-domain literal for exact cast-predicate rewrites.
@@ -209,10 +255,11 @@ fn timestamp_cast_types<'a>(
 /// decimal sources to a decimal target are admitted when the source scale is
 /// nonnegative and the target scale is at least the source scale: a successful
 /// cast only multiplies the unscaled value by an integral power of ten.
-/// Precision or width overflow is the explicit exception: `CAST` errors and
-/// `TRY_CAST` yields NULL for such source values, while the rewritten predicate
-/// compares the source value and returns TRUE/FALSE. This rule is type-based
-/// and does not distinguish implicit coercions from explicit casts.
+/// Precision or width overflow is the explicit exception: `CAST` errors for such
+/// source values, while the rewritten predicate compares the source value and
+/// returns TRUE/FALSE. A `TRY_CAST`, NULL there, is excluded by
+/// [`admitted_cast_can_overflow`]. This rule is type-based and does not
+/// distinguish implicit coercions from explicit casts.
 ///
 /// This is a conservative gate used by [`exact_preimage_cast`] for the non
 /// timestamp cast families; timestamp casts are handled by
@@ -400,8 +447,9 @@ fn exact_preimage_int_to_str_eq_like(
 /// target type leaks into the rewritten predicate. Rejected casts return `None`.
 ///
 /// Retained policy: at extreme source values where the cast itself overflows,
-/// `CAST` can error and `TRY_CAST` can return `NULL` while the rewritten
-/// source-unit comparison returns a Boolean.
+/// `CAST` can error while the rewritten source-unit comparison returns a
+/// Boolean. A `TRY_CAST` that can overflow is excluded by
+/// [`admitted_cast_can_overflow`].
 fn timestamp_preimage(
     source_type: &DataType,
     source: &DataType,
@@ -597,6 +645,11 @@ fn is_date_type(data_type: &DataType) -> bool {
 /// `Date64` carrying sub-day milliseconds would lose them. This is not a licence to
 /// drop them - [`try_cast_numeric_literal`] returns `None` for a `Date64` value not
 /// divisible by 86_400_000, so an inexact `Date64` -> `Date32` fold never happens.
+///
+/// A timestamp with a time zone -> a timestamp without one is lossy when the cast of
+/// the column adds a UTC offset, see [`cast_adds_utc_offset`]. The literal cannot get
+/// the offset back: a local time can occur twice or never when a zone changes its
+/// offset.
 fn is_lossy_temporal_cast(from_type: &DataType, to_type: &DataType) -> bool {
     if from_type == to_type {
         return false;
@@ -604,8 +657,34 @@ fn is_lossy_temporal_cast(from_type: &DataType, to_type: &DataType) -> bool {
     if is_date_type(from_type) && is_date_type(to_type) {
         return false;
     }
+    if cast_adds_utc_offset(to_type, from_type) {
+        return true;
+    }
     (is_date_type(from_type) && to_type.is_temporal())
         || (is_date_type(to_type) && from_type.is_temporal())
+}
+
+/// Returns true when a cast from `from_type` to `to_type` changes the stored value of
+/// a timestamp by the UTC offset of a time zone.
+///
+/// A timestamp without a time zone is local time in the zone it is cast to. Every
+/// other cast between timestamps keeps the instant, and the comparison of two
+/// [`ScalarValue`]s ignores the time zone.
+pub fn cast_adds_utc_offset(from_type: &DataType, to_type: &DataType) -> bool {
+    matches!(
+        (from_type, to_type),
+        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(tz)))
+            if !is_zero_offset(tz)
+    )
+}
+
+/// Returns true for a time zone that is always at UTC: a fixed offset of only zeros,
+/// or a name of UTC. A zone such as `Europe/London` has an offset in summer.
+fn is_zero_offset(tz: &str) -> bool {
+    match tz.strip_prefix(['+', '-']) {
+        Some(offset) => matches!(offset, "00:00" | "0:00" | "0000" | "00"),
+        None => matches!(tz, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT"),
+    }
 }
 
 /// Returns true when casting a date column from `from_type` to `to_type` narrows
@@ -989,6 +1068,42 @@ fn try_cast_binary(
 
 #[cfg(test)]
 mod tests {
+    use super::admitted_cast_can_overflow;
+
+    #[test]
+    fn test_admitted_cast_can_overflow() {
+        use arrow::datatypes::{DataType::*, TimeUnit::*};
+        let dict = |value| Dictionary(Box::new(Int8), Box::new(value));
+        for (source, target, expected) in [
+            // i32::MAX has 10 digits
+            (Int32, Decimal128(9, 0), true),
+            (Int32, Decimal128(10, 0), false),
+            (Int32, Decimal128(11, 2), true),
+            (Int32, Decimal128(12, 2), false),
+            (UInt64, Decimal128(19, 0), true),
+            (UInt64, Decimal128(20, 0), false),
+            (Int64, Decimal64(18, 0), true),
+            (Decimal128(5, 2), Decimal128(5, 2), false),
+            (Decimal128(5, 2), Decimal128(5, 3), true),
+            (Decimal128(5, 2), Decimal128(6, 3), false),
+            (dict(Int32), Decimal128(9, 0), true),
+            (Int32, dict(Decimal128(10, 0)), false),
+            (Timestamp(Second, None), Timestamp(Nanosecond, None), true),
+            (Timestamp(Second, None), Timestamp(Millisecond, None), true),
+            (Timestamp(Second, None), Timestamp(Second, None), false),
+            (Timestamp(Nanosecond, None), Timestamp(Second, None), false),
+            (Int32, Int64, false),
+            (Utf8, Utf8View, false),
+            (Date32, Date64, false),
+        ] {
+            assert_eq!(
+                admitted_cast_can_overflow(&source, &target),
+                expected,
+                "{source} -> {target}"
+            );
+        }
+    }
+
     use super::*;
     use arrow::compute::{CastOptions, cast_with_options};
     use arrow::datatypes::{Field, Fields};
@@ -1451,6 +1566,47 @@ mod tests {
         let ts = DataType::Timestamp(TimeUnit::Millisecond, None);
         assert!(is_lossy_temporal_cast(&DataType::Date32, &ts));
         assert!(is_lossy_temporal_cast(&ts, &DataType::Date32));
+    }
+
+    /// A comparison keeps such a cast in [`timestamp_preimage`]. Other callers have only this.
+    #[test]
+    fn test_try_cast_to_timestamp_without_time_zone() {
+        let ts = |tz: Option<&str>| {
+            ScalarValue::TimestampSecond(Some(1_735_729_200), tz.map(Into::into))
+        };
+        let naive = DataType::Timestamp(TimeUnit::Second, None);
+        for tz in ["+01:00", "Europe/Berlin"] {
+            assert_eq!(try_cast_literal_to_type(&ts(Some(tz)), &naive), None);
+        }
+        let utc = try_cast_literal_to_type(&ts(Some("UTC")), &naive);
+        assert_eq!(utc, Some(ts(None)));
+    }
+
+    #[test]
+    fn test_cast_adds_utc_offset() {
+        let ts = |tz: Option<&str>| {
+            DataType::Timestamp(TimeUnit::Millisecond, tz.map(Into::into))
+        };
+        for tz in [
+            "+02:00",
+            "-0500",
+            "+00:30",
+            "+",
+            "Europe/London",
+            "Etc/GMT-2",
+        ] {
+            assert!(cast_adds_utc_offset(&ts(None), &ts(Some(tz))), "{tz}");
+            assert!(!cast_adds_utc_offset(&ts(Some(tz)), &ts(None)), "{tz}");
+            assert!(
+                !cast_adds_utc_offset(&ts(Some("UTC")), &ts(Some(tz))),
+                "{tz}"
+            );
+        }
+        for tz in [
+            "UTC", "Etc/UTC", "GMT", "+00:00", "-00:00", "+0000", "+00", "+0:00",
+        ] {
+            assert!(!cast_adds_utc_offset(&ts(None), &ts(Some(tz))), "{tz}");
+        }
     }
 
     #[test]
