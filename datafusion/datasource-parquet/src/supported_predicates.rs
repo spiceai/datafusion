@@ -68,7 +68,10 @@ fn is_null_check(expr: &dyn PhysicalExpr) -> bool {
 fn is_supported_scalar_function(expr: &dyn PhysicalExpr) -> bool {
     scalar_function_name(expr).is_some_and(|name| {
         // Registry of verified array functions
-        matches!(name, "array_has" | "array_has_all" | "array_has_any")
+        matches!(
+            name,
+            "array_eq_any" | "array_has" | "array_has_all" | "array_has_any"
+        )
     })
 }
 
@@ -87,7 +90,7 @@ fn scalar_function_name(expr: &dyn PhysicalExpr) -> Option<&str> {
 /// # Supported predicates
 ///
 /// - `IS NULL` and `IS NOT NULL` checks on any column type
-/// - Array functions: `array_has`, `array_has_all`, `array_has_any`
+/// - Array functions: `array_eq_any`, `array_has`, `array_has_all`, `array_has_any`
 ///
 /// # Returns
 ///

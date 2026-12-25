@@ -185,6 +185,9 @@ impl TestContext {
             "parquet_missing_bounds.slt" => {
                 register_parquet_missing_bounds(&mut test_ctx).await;
             }
+            "parquet_missing_null_counts.slt" => {
+                register_parquet_missing_null_counts(&mut test_ctx).await;
+            }
             "cte.slt" => {
                 info!("Registering strict schema provider for CTE tests");
                 register_strict_schema_provider(test_ctx.session_ctx());
@@ -451,6 +454,76 @@ pub async fn register_partition_table(test_ctx: &mut TestContext) {
         )
         .await
         .unwrap();
+}
+
+/// Write files with NULLs and without null counts, as a writer does that omits statistics it
+/// does not have. Only parquet-rs before 53.1.0 omits the count to say that it is zero.
+async fn register_parquet_missing_null_counts(test_ctx: &mut TestContext) {
+    use datafusion::parquet::column::writer::ColumnWriterImpl;
+    use datafusion::parquet::data_type::Int64Type;
+    use datafusion::parquet::file::properties::WriterProperties;
+    use datafusion::parquet::file::statistics::Statistics;
+    use datafusion::parquet::file::writer::{
+        SerializedFileWriter, SerializedPageWriter, TrackedWrite,
+    };
+    use datafusion::parquet::schema::parser::parse_message_type;
+
+    test_ctx.enable_testdir();
+    let column_path = test_ctx.testdir_path().join("column.pages");
+    for (table, created_by) in [
+        ("missing_null_counts", "custom writer"),
+        ("missing_null_counts_53_1", "parquet-rs version 53.1.0"),
+    ] {
+        let path = test_ctx.testdir_path().join(format!("{table}.parquet"));
+        let schema = parse_message_type("message schema { OPTIONAL INT64 v; }").unwrap();
+        let properties = WriterProperties::builder()
+            .set_created_by(created_by.to_string())
+            .build();
+        let properties = Arc::new(properties);
+        let mut writer = SerializedFileWriter::new(
+            File::create(&path).unwrap(),
+            Arc::new(schema),
+            Arc::clone(&properties),
+        )
+        .unwrap();
+        for (values, levels) in [
+            (vec![1, 2], [1, 1]),
+            (vec![10], [0, 1]),
+            (vec![20, 21], [1, 1]),
+        ] {
+            let mut buffer = TrackedWrite::new(File::create(&column_path).unwrap());
+            let mut column = ColumnWriterImpl::<Int64Type>::new(
+                writer.schema_descr().column(0),
+                Arc::clone(&properties),
+                Box::new(SerializedPageWriter::new(&mut buffer)),
+            );
+            column.write_batch(&values, Some(&levels), None).unwrap();
+            let mut result = column.close().unwrap();
+            let (min, max) = (values.first().copied(), values.last().copied());
+            let builder = result.metadata.into_builder();
+            result.metadata = builder
+                .set_statistics(Statistics::int64(min, max, None, None, false))
+                .build()
+                .unwrap();
+            buffer.into_inner().unwrap();
+            let mut group = writer.next_row_group().unwrap();
+            group
+                .append_column(&File::open(&column_path).unwrap(), result)
+                .unwrap();
+            group.close().unwrap();
+        }
+        writer.close().unwrap();
+        test_ctx
+            .ctx
+            .register_parquet(
+                table,
+                path.to_str().unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    std::fs::remove_file(&column_path).unwrap();
 }
 
 /// Write row groups with different statistics settings using the public writer API.

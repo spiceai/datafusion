@@ -679,6 +679,21 @@ impl FileSource for ParquetSource {
         &self.table_schema
     }
 
+    fn with_metadata_cols(
+        &self,
+        metadata_cols: Vec<datafusion_datasource::metadata::MetadataColumn>,
+    ) -> Option<Arc<dyn FileSource>> {
+        let mut source = self.clone();
+        source.table_schema = source.table_schema.with_metadata_cols(metadata_cols);
+        // Recompute the default full-table projection so that an unprojected
+        // scan emits the newly appended metadata columns. A subsequent
+        // projection pushdown (via `try_pushdown_projection`) will override this.
+        let full_schema = source.table_schema.table_schema();
+        let indices: Vec<usize> = (0..full_schema.fields().len()).collect();
+        source.projection = ProjectionExprs::from_indices(&indices, full_schema);
+        Some(Arc::new(source))
+    }
+
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.predicate.clone()
     }
@@ -1311,8 +1326,14 @@ impl ParquetSource {
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache();
-        let reader_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let reader_factory = Arc::new(
+            CachedParquetFileReaderFactory::new(store, metadata_cache)
+                .with_object_versioning_type(
+                    FileScanConfig::parse_object_versioning_type_from_proto(
+                        base_conf.object_versioning_type,
+                    )?,
+                ),
+        );
 
         let mut source = ParquetSource::new(table_schema)
             .with_parquet_file_reader_factory(reader_factory)
@@ -1350,8 +1371,11 @@ fn table_schema_with_row_index_col(table_schema: &TableSchema) -> (TableSchema, 
                     .is_some_and(|name| name == RowNumber::NAME)
             })
     {
+        // Virtual columns follow the file, partition and (Spice extension)
+        // metadata columns in the table schema.
         let virtual_offset = table_schema.file_schema().fields().len()
-            + table_schema.table_partition_cols().len();
+            + table_schema.table_partition_cols().len()
+            + table_schema.metadata_cols().len();
 
         return (
             table_schema.clone(),
@@ -1381,6 +1405,9 @@ fn table_schema_with_row_index_col(table_schema: &TableSchema) -> (TableSchema, 
     (
         TableSchema::builder(Arc::clone(table_schema.file_schema()))
             .with_table_partition_cols(table_schema.table_partition_cols().clone())
+            // Preserve metadata columns (Spice extension) so their table-schema
+            // indices stay stable ahead of the appended virtual column.
+            .with_metadata_cols(table_schema.metadata_cols().clone())
             .with_virtual_columns(
                 table_schema
                     .virtual_columns()

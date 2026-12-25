@@ -4,9 +4,11 @@
 
 //! File-level pruning based on partition values and file-level statistics
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::datatypes::{FieldRef, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, SchemaRef};
+use datafusion_common::stats::{Precision, Statistics};
 use datafusion_common::{Result, internal_datafusion_err, pruning::PrunableStatistics};
 use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::DynamicFilterTracking;
@@ -15,6 +17,7 @@ use datafusion_physical_plan::metrics::Count;
 use log::debug;
 
 use crate::build_pruning_predicate;
+use crate::pruning_predicate::dynamic_filter_columns;
 
 /// Prune based on file-level statistics.
 ///
@@ -90,8 +93,13 @@ impl FilePruner {
         if !partitioned_file.has_statistics() && !tracking.contains_dynamic_filter() {
             return None;
         }
+        let file_stats = without_float_bounds(
+            file_stats,
+            file_schema,
+            &dynamic_filter_columns(&predicate),
+        );
         let file_stats_pruning =
-            PrunableStatistics::new(vec![file_stats.clone()], Arc::clone(file_schema));
+            PrunableStatistics::new(vec![file_stats], Arc::clone(file_schema));
         Some(Self {
             predicate,
             tracking,
@@ -155,4 +163,33 @@ impl FilePruner {
 
         Ok(false)
     }
+}
+
+/// `statistics` without the min and max of the float columns in `columns`.
+///
+/// The bounds of a file leave out NaN values without saying so, but a dynamic
+/// filter can accept them, see [`PruningPredicate::dynamic_filter_columns`].
+///
+/// [`PruningPredicate::dynamic_filter_columns`]: crate::PruningPredicate::dynamic_filter_columns
+fn without_float_bounds(
+    statistics: &Arc<Statistics>,
+    schema: &SchemaRef,
+    columns: &HashSet<String>,
+) -> Arc<Statistics> {
+    let mut statistics = Arc::clone(statistics);
+    for (index, field) in schema.fields().iter().enumerate() {
+        let value_type = match field.data_type() {
+            DataType::Dictionary(_, value_type) => value_type,
+            data_type => data_type,
+        };
+        if value_type.is_floating()
+            && columns.contains(field.name())
+            && index < statistics.column_statistics.len()
+        {
+            let column = &mut Arc::make_mut(&mut statistics).column_statistics[index];
+            column.min_value = Precision::Absent;
+            column.max_value = Precision::Absent;
+        }
+    }
+    statistics
 }

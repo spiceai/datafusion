@@ -13,6 +13,7 @@ mod string_in_list;
 
 pub use file_pruner::FilePruner;
 pub use pruning_predicate::{
-    MAX_IN_LIST_SIZE, PredicateRewriter, PruningPredicate, PruningPredicateBuilder,
-    PruningStatistics, RequiredColumns, UnhandledPredicateHook, build_pruning_predicate,
+    BoolVecBuilder, MAX_IN_LIST_SIZE, PredicateRewriter, PruningPredicate,
+    PruningPredicateBuilder, PruningStatistics, RequiredColumns, StatisticsType,
+    UnhandledPredicateHook, build_pruning_predicate, build_statistics_record_batch,
 };

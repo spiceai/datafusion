@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# The test context writes the row groups [1, 2], [NULL, 10] and [20, 21] with a minimum and a
+# maximum but no null count. For these writers a missing count is unknown. It is zero only for
+# the older one of parquet_legacy_null_counts.slt.
+
+query I
+SELECT v FROM missing_null_counts WHERE v IS NULL;
+----
+NULL
+
+query II
+SELECT count(v), count(*) FROM missing_null_counts;
+----
+5 6
+
+query I
+SELECT v FROM missing_null_counts ORDER BY v NULLS FIRST LIMIT 1;
+----
+NULL
+
+query I
+SELECT count(*) FROM missing_null_counts WHERE (v < 5) IS NOT TRUE;
+----
+4
+
+# The first version that writes a count of zero
+query I
+SELECT v FROM missing_null_counts_53_1 WHERE v IS NULL;
+----
+NULL
+
+query II
+SELECT count(v), count(*) FROM missing_null_counts_53_1;
+----
+5 6
+
+query I
+SELECT v FROM missing_null_counts_53_1 ORDER BY v NULLS FIRST LIMIT 1;
+----
+NULL
+
+statement ok
+DROP TABLE missing_null_counts;
+
+statement ok
+DROP TABLE missing_null_counts_53_1;

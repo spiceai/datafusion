@@ -7,8 +7,11 @@
 use std::sync::Arc;
 
 use arrow::datatypes::Schema;
+use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::Operator;
-use datafusion_physical_expr::expressions::{BinaryExpr, IsNullExpr, NotExpr};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, IsNullExpr, NotExpr, TryCastExpr,
+};
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprSimplifier};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
@@ -25,6 +28,15 @@ pub(crate) fn build_inverted_predicate(
     // Some pruning rewrites preserve only whether rows can be TRUE, while
     // full-match inference must distinguish FALSE from UNKNOWN.
     if !predicate.can_be_inverted_for_full_match() {
+        return None;
+    }
+    // A TRY_CAST returns NULL for a non-NULL value it cannot convert. Such a row
+    // does not pass, but the column statistics do not show it.
+    if predicate
+        .orig_expr()
+        .exists(|expr| Ok(expr.is::<TryCastExpr>()))
+        .unwrap_or(true)
+    {
         return None;
     }
     let mut inverted_expr: Arc<dyn PhysicalExpr> =

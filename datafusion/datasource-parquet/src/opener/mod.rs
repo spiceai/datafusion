@@ -928,6 +928,16 @@ impl ParquetMorselizer {
             false => Vec::new(),
         };
         literal_columns.extend(stats_constants);
+        // Add metadata columns (Spice extension), derived from the file's
+        // ObjectMeta (e.g. `_location`, `_size`, `_last_modified`). These are
+        // appended to the table schema after the partition columns and are
+        // substituted into the projection as literals here.
+        literal_columns.extend(self.table_schema.metadata_cols().iter().map(|c| {
+            (
+                c.name().to_string(),
+                c.to_scalar_value(&partitioned_file.object_meta),
+            )
+        }));
 
         let mut projection = self.projection.clone();
         let mut predicate = self.predicate.clone();
@@ -1534,8 +1544,10 @@ impl RowGroupsPrunedParquetOpen {
                 .row_group_indexes()
                 .any(|idx| !self.row_groups.access_plan().is_fully_matched(idx))
         {
-            // Use the existing reader for bloom filter I/O;
-            // replace with a fresh reader for decoding below.
+            // Use the existing reader for bloom filter I/O; replace with a
+            // fresh reader for decoding below. CachedParquetFileReaderFactory
+            // reapplies the version discovered during metadata load so the
+            // replacement keeps the same generation pin.
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
             let replacement_reader = {
                 let prepared = &self.prepared.loaded.prepared;

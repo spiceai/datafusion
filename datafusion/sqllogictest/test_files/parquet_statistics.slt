@@ -397,3 +397,197 @@ RESET datafusion.explain.physical_plan_only;
 
 statement ok
 RESET datafusion.explain.show_statistics;
+
+# A file that stores a column as another type than the table: its minimum and maximum
+# are cast like its values when the cast keeps their order, and are unknown otherwise.
+
+statement ok
+set datafusion.execution.collect_statistics = true;
+
+statement ok
+COPY (SELECT column1::BIGINT AS b FROM VALUES (10), (20)) TO 'test_files/scratch/parquet_statistics/other_type/0.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT column1::INT AS b FROM VALUES (5), (200)) TO 'test_files/scratch/parquet_statistics/other_type/1.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE other_type (b BIGINT) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/other_type/';
+
+query I
+SELECT max(b) FROM other_type;
+----
+200
+
+query TT
+EXPLAIN SELECT max(b) FROM other_type;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(other_type.b)]]
+02)--TableScan: other_type projection=[b]
+physical_plan
+01)ProjectionExec: expr=[200 as max(other_type.b)]
+02)--PlaceholderRowExec
+
+statement ok
+DROP TABLE other_type;
+
+# The bounds of floats leave NaN out, so they are not cast
+statement ok
+COPY (SELECT column1::FLOAT AS b FROM VALUES (1.5), ('NaN')) TO 'test_files/scratch/parquet_statistics/other_float/0.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE other_float (b DOUBLE) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/other_float/';
+
+query R
+SELECT max(b) FROM other_float;
+----
+NaN
+
+statement ok
+DROP TABLE other_float;
+
+# The table has a time zone and the file has none
+
+statement ok
+set datafusion.execution.time_zone = '+02:00';
+
+statement ok
+COPY (SELECT column1::TIMESTAMP AS b FROM VALUES ('2025-01-01T10:00:00'), ('2025-01-01T12:00:00')) TO 'test_files/scratch/parquet_statistics/other_zone/0.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE other_zone (b TIMESTAMP WITH TIME ZONE) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/other_zone/';
+
+query P
+SELECT max(b) FROM other_zone;
+----
+2025-01-01T12:00:00+02:00
+
+query P
+SELECT min(b) FROM other_zone;
+----
+2025-01-01T10:00:00+02:00
+
+# The null count of the file still answers a count
+query TT
+EXPLAIN SELECT count(b) FROM other_zone;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[count(other_zone.b)]]
+02)--TableScan: other_zone projection=[b]
+physical_plan
+01)ProjectionExec: expr=[2 as count(other_zone.b)]
+02)--PlaceholderRowExec
+
+# A filter counts the offset too
+query P
+SELECT b FROM other_zone WHERE b < '2025-01-01T11:00:00+02:00';
+----
+2025-01-01T10:00:00+02:00
+
+statement ok
+DROP TABLE other_zone;
+
+statement ok
+COPY (SELECT arrow_cast(column1::TIMESTAMP, 'Dictionary(Int32, Timestamp(Nanosecond, None))') AS b FROM VALUES ('2025-01-01T10:00:00'), ('2025-01-01T12:00:00')) TO 'test_files/scratch/parquet_statistics/other_zone_dictionary/0.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE other_zone_dictionary (b TIMESTAMP WITH TIME ZONE) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/other_zone_dictionary/';
+
+query P
+SELECT max(b) FROM other_zone_dictionary;
+----
+2025-01-01T12:00:00+02:00
+
+statement ok
+DROP TABLE other_zone_dictionary;
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+# A file with a time zone and a table without one: the stored value does not
+# change, so the bounds of the file stay exact
+query I
+COPY (SELECT arrow_cast(column1, 'Timestamp(Microsecond, Some("+02:00"))') AS b FROM VALUES ('2025-01-01T10:00:00+02:00'), ('2025-01-01T12:00:00+02:00')) TO 'test_files/scratch/parquet_statistics/file_zone/0.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE file_zone (b TIMESTAMP(6)) STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/file_zone/';
+
+query P rowsort
+SELECT b FROM file_zone;
+----
+2025-01-01T08:00:00
+2025-01-01T10:00:00
+
+query PP
+SELECT max(b), min(b) FROM file_zone;
+----
+2025-01-01T10:00:00 2025-01-01T08:00:00
+
+query TT
+EXPLAIN SELECT max(b) FROM file_zone;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(file_zone.b)]]
+02)--TableScan: file_zone projection=[b]
+physical_plan
+01)ProjectionExec: expr=[1735725600000000 as max(file_zone.b)]
+02)--PlaceholderRowExec
+
+statement ok
+DROP TABLE file_zone;
+
+# Sorted files whose names are in the reverse order of their rows
+
+statement ok
+COPY (SELECT column1::INT AS b FROM VALUES (3), (4)) TO 'test_files/scratch/parquet_statistics/other_type_sorted/0.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT column1::INT AS b FROM VALUES (1), (2)) TO 'test_files/scratch/parquet_statistics/other_type_sorted/1.parquet' STORED AS PARQUET;
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE EXTERNAL TABLE other_type_sorted (b BIGINT) STORED AS PARQUET WITH ORDER (b ASC) LOCATION 'test_files/scratch/parquet_statistics/other_type_sorted/';
+
+query I
+SELECT b FROM other_type_sorted ORDER BY b;
+----
+1
+2
+3
+4
+
+statement ok
+DROP TABLE other_type_sorted;
+
+# A file with NULL and a file of another type
+statement ok
+COPY (SELECT column1::BIGINT AS b FROM VALUES (1), (2), (NULL)) TO 'test_files/scratch/parquet_statistics/other_type_sorted_nulls/0.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT column1::INT AS b FROM VALUES (3), (4)) TO 'test_files/scratch/parquet_statistics/other_type_sorted_nulls/1.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE other_type_sorted_nulls (b BIGINT) STORED AS PARQUET WITH ORDER (b ASC NULLS LAST) LOCATION 'test_files/scratch/parquet_statistics/other_type_sorted_nulls/';
+
+query I
+SELECT b FROM other_type_sorted_nulls ORDER BY b;
+----
+1
+2
+3
+4
+NULL
+
+statement ok
+DROP TABLE other_type_sorted_nulls;
+
+# The SLT runner sets `target_partitions` to 4 instead of using the default
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+RESET datafusion.execution.collect_statistics;

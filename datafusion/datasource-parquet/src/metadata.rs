@@ -8,38 +8,86 @@
 use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
-use arrow::array::{Array, ArrayRef, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch};
 use arrow::compute::kernels::cmp::eq;
-use arrow::compute::{and, sum};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::compute::{SortOptions, and, nullif, sum};
+use arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Field,
+    Schema, SchemaRef, TimeUnit,
+};
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, HashSet, Result, ScalarValue, Statistics,
-    internal_datafusion_err,
+    exec_err, internal_datafusion_err,
 };
+use datafusion_datasource::MinMaxStatistics;
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
 };
+use datafusion_expr::ColumnarValue;
+use datafusion_expr_common::casts::cast_adds_utc_offset;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_plan::Accumulator;
 use log::debug;
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore};
+use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use parquet::arrow::async_reader::ObjectVersionType;
 use parquet::arrow::parquet_to_arrow_schema;
-use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
+use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-    RowGroupMetaData, SortingColumn,
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+    ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
+
+/// `(if_match, version)` for a `GetOptions` pin.
+///
+/// A `Version` pin with no version id uses the listed ETag. Listings from
+/// unversioned buckets never carry a version id; without this fallback those
+/// reads are unpinned and a replacement mid-scan is decoded as a mixture.
+pub(crate) fn object_store_pin(
+    object_versioning_type: Option<&ObjectVersionType>,
+    meta: &ObjectMeta,
+) -> (Option<String>, Option<String>) {
+    match object_versioning_type {
+        Some(ObjectVersionType::ETag) => (meta.e_tag.clone(), None),
+        Some(ObjectVersionType::Version) => match meta.version.clone() {
+            Some(version) => (None, Some(version)),
+            None => (meta.e_tag.clone(), None),
+        },
+        None => (None, None),
+    }
+}
+
+/// Promote a LIST-omitted version id from HEAD only when HEAD is still the
+/// listed generation.
+///
+/// ListObjectsV2 omits version ids. HEAD can supply one, but if the key was
+/// replaced after listing, `head.version` names the replacement while
+/// `listed.size` / `listed.e_tag` still describe the listed object. Footer
+/// ranges computed from one generation and fetched from another are the
+/// mixed-read this pin exists to prevent. Matching ETags keeps the HEAD
+/// version; a mismatch leaves version unset so the listed-ETag `If-Match`
+/// fails cleanly.
+pub(crate) fn version_from_head_if_same_generation(
+    listed: &ObjectMeta,
+    head: &ObjectMeta,
+) -> Option<String> {
+    if listed.e_tag.is_some() && listed.e_tag == head.e_tag {
+        head.version.clone()
+    } else {
+        None
+    }
+}
 
 /// Minimum fraction of row groups that must report NDV statistics for the
 /// merged result to be `Inexact` rather than `Absent`, as the estimate
@@ -85,17 +133,20 @@ pub(crate) fn has_untrusted_min_max_order(
                 != Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)))
 }
 
-/// Whether any row group provides byte-array bounds in the deprecated signed
-/// order, or the column's logical order is undefined.
-pub(crate) fn has_untrusted_byte_array_stats<'a>(
+/// Whether any row group provides bounds in the deprecated signed order for a
+/// column with an unsigned order, or the logical order of a byte array is
+/// undefined. Unsigned integers have the same problem as byte arrays: the
+/// deprecated bounds compare 4294967295 as -1.
+pub(crate) fn has_untrusted_unsigned_stats<'a>(
     parquet_schema: &SchemaDescriptor,
     parquet_column_index: Option<usize>,
     row_groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
 ) -> bool {
     parquet_column_index.is_some_and(|index| {
         let column = parquet_schema.column(index);
-        requires_unsigned_byte_array_order(&column)
-            && (column.sort_order() != SortOrder::UNSIGNED
+        let is_unsigned = column.sort_order() == SortOrder::UNSIGNED;
+        (is_unsigned || requires_unsigned_byte_array_order(&column))
+            && (!is_unsigned
                 || row_groups.into_iter().any(|group| {
                     group.column(index).statistics().is_some_and(|stats| {
                         stats.is_min_max_deprecated()
@@ -104,6 +155,32 @@ pub(crate) fn has_untrusted_byte_array_stats<'a>(
                     })
                 }))
     })
+}
+
+fn is_float(column: &ColumnDescriptor) -> bool {
+    matches!(
+        column.physical_type(),
+        PhysicalType::FLOAT | PhysicalType::DOUBLE
+    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+}
+
+/// Whether the bounds of a float column in `row_group` leave out a NaN, which is
+/// before or after all numbers in Arrow's order.
+///
+/// Most writers do not record how many NaN values they left out. For their files
+/// the answer is `if_unknown`.
+pub(crate) fn bounds_leave_out_nan(
+    parquet_schema: &SchemaDescriptor,
+    parquet_column_index: usize,
+    row_group: &RowGroupMetaData,
+    if_unknown: bool,
+) -> bool {
+    is_float(&parquet_schema.column(parquet_column_index))
+        && row_group
+            .column(parquet_column_index)
+            .statistics()
+            .and_then(|statistics| statistics.nan_count_opt())
+            .map_or(if_unknown, |nan_count| nan_count > 0)
 }
 
 /// Handles fetching Parquet file schema, metadata and statistics
@@ -140,6 +217,8 @@ pub struct DFParquetMetadata<'a> {
     pub coerce_int96: Option<TimeUnit>,
     /// Optional timezone applied to INT96-coerced timestamps.
     pub coerce_int96_tz: Option<Arc<str>>,
+    /// Pin every metadata fetch to the listed object generation.
+    object_versioning_type: Option<ObjectVersionType>,
     /// If true, promote string/binary columns with dictionary pages to `Dictionary(Int32, ...)`.
     enable_rle_to_dictionary: bool,
 }
@@ -159,6 +238,7 @@ impl<'a> DFParquetMetadata<'a> {
             page_index_policy: None,
             coerce_int96: None,
             coerce_int96_tz: None,
+            object_versioning_type: None,
             enable_rle_to_dictionary: false,
         }
     }
@@ -238,6 +318,58 @@ impl<'a> DFParquetMetadata<'a> {
         self
     }
 
+    /// Pin metadata fetches to the listed object generation.
+    ///
+    /// Must be forwarded from the same `object_versioning_type` the file
+    /// reader uses for page reads. `get_metadata` on [`crate::ParquetFileReader`]
+    /// fetches the footer through this path, so omitting it leaves the footer
+    /// unpinned while the pages are pinned.
+    pub fn with_object_versioning_type(
+        mut self,
+        object_versioning_type: Option<ObjectVersionType>,
+    ) -> Self {
+        self.object_versioning_type = object_versioning_type;
+        self
+    }
+
+    /// Fetch `ranges` of this file, pinned to the listed object generation
+    /// when an object versioning type is configured.
+    async fn get_ranges_pinned(
+        &self,
+        ranges: &[Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
+        let (if_match, version) =
+            object_store_pin(self.object_versioning_type.as_ref(), self.object_meta);
+        if if_match.is_none() && version.is_none() {
+            return self
+                .store
+                .get_ranges(&self.object_meta.location, ranges)
+                .await
+                .map_err(DataFusionError::from);
+        }
+        object_store::coalesce_ranges(
+            ranges,
+            |range| {
+                let opts = GetOptions {
+                    range: Some(GetRange::Bounded(range)),
+                    if_match: if_match.clone(),
+                    version: version.clone(),
+                    ..Default::default()
+                };
+                async {
+                    self.store
+                        .get_opts(&self.object_meta.location, opts)
+                        .await?
+                        .bytes()
+                        .await
+                }
+            },
+            object_store::OBJECT_STORE_COALESCE_DEFAULT,
+        )
+        .await
+        .map_err(DataFusionError::from)
+    }
+
     /// Fetch the [`ParquetMetaData`] for this file.
     ///
     /// Consults the [`FileMetadataCache`] first when one is configured and
@@ -283,9 +415,7 @@ impl<'a> DFParquetMetadata<'a> {
             {
                 return Ok(cached_metadata);
             }
-            let metadata =
-                Self::load_page_index(self.store, self.object_meta, cached_metadata)
-                    .await?;
+            let metadata = self.load_page_index(cached_metadata).await?;
             if cache_metadata {
                 self.cache_metadata(Arc::clone(&metadata))?;
             }
@@ -365,13 +495,8 @@ impl<'a> DFParquetMetadata<'a> {
             let prefetch_start = file_size.saturating_sub(hint as u64);
             let prefetch_range = prefetch_start..file_size;
             let data = self
-                .store
-                .get_ranges(
-                    &self.object_meta.location,
-                    std::slice::from_ref(&prefetch_range),
-                )
-                .await
-                .map_err(DataFusionError::from)?;
+                .get_ranges_pinned(std::slice::from_ref(&prefetch_range))
+                .await?;
             decoder
                 .push_ranges(vec![prefetch_range], data)
                 .map_err(DataFusionError::from)?;
@@ -381,11 +506,7 @@ impl<'a> DFParquetMetadata<'a> {
             match decoder.try_decode().map_err(DataFusionError::from)? {
                 DecodeResult::Data(metadata) => break metadata,
                 DecodeResult::NeedsData(ranges) => {
-                    let buffers = self
-                        .store
-                        .get_ranges(&self.object_meta.location, &ranges)
-                        .await
-                        .map_err(DataFusionError::from)?;
+                    let buffers = self.get_ranges_pinned(&ranges).await?;
                     decoder
                         .push_ranges(ranges, buffers)
                         .map_err(DataFusionError::from)?;
@@ -405,8 +526,7 @@ impl<'a> DFParquetMetadata<'a> {
     /// If `metadata` does not already have a page index, fetch and attach the
     /// column and offset indexes.
     async fn load_page_index(
-        store: &dyn ObjectStore,
-        object_meta: &ObjectMeta,
+        &self,
         metadata: Arc<ParquetMetaData>,
     ) -> Result<Arc<ParquetMetaData>> {
         if metadata
@@ -419,7 +539,8 @@ impl<'a> DFParquetMetadata<'a> {
             Arc::try_unwrap(metadata).unwrap_or_else(|shared| (*shared).clone());
         let mut reader = ParquetMetaDataReader::new_with_metadata(metadata)
             .with_page_index_policy(PageIndexPolicy::Optional);
-        let fetch = ObjectStoreFetch::new(store, object_meta);
+        let fetch = ObjectStoreFetch::new(self.store, self.object_meta)
+            .with_object_versioning_type(self.object_versioning_type.clone());
         reader
             .load_page_index(fetch)
             .await
@@ -588,6 +709,7 @@ impl<'a> DFParquetMetadata<'a> {
         statistics.num_rows = Precision::Exact(num_rows);
 
         let file_metadata = metadata.file_metadata();
+        let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
         let mut physical_file_schema = parquet_to_arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
@@ -621,10 +743,13 @@ impl<'a> DFParquetMetadata<'a> {
                 .for_each(|(idx, field)| {
                     match leaf_resolver.converter(field.name()) {
                         Ok(stats_converter) => {
-                            // An omitted count must not become an exact zero in
-                            // file statistics used for pruning and aggregates.
-                            let stats_converter =
-                                stats_converter.with_missing_null_counts_as_zero(false);
+                            // A missing count is zero only for writers that omitted
+                            // zero counts; otherwise it stays unknown, so file
+                            // statistics never report a guessed exact zero.
+                            let stats_converter = stats_converter
+                                .with_missing_null_counts_as_zero(
+                                    missing_null_counts_as_zero,
+                                );
                             let parquet_index = stats_converter.parquet_column_index();
                             if parquet_index.is_some_and(|index| {
                                 has_untrusted_min_max_order(
@@ -632,7 +757,7 @@ impl<'a> DFParquetMetadata<'a> {
                                     file_metadata.column_orders().map(Vec::as_slice),
                                     index,
                                 )
-                            }) || has_untrusted_byte_array_stats(
+                            }) || has_untrusted_unsigned_stats(
                                 file_metadata.schema_descr(),
                                 parquet_index,
                                 row_groups_metadata,
@@ -651,15 +776,21 @@ impl<'a> DFParquetMetadata<'a> {
                                 column_byte_sizes: &mut column_byte_sizes,
                                 distinct_counts_array: &mut distinct_counts_array,
                             };
-                            summarize_column_statistics(
+                            if let Err(e) = summarize_column_statistics(
                                 logical_file_schema,
                                 &mut accumulators,
                                 idx,
                                 &stats_converter,
                                 row_groups_metadata,
                                 num_rows,
-                            )
-                            .ok();
+                            ) {
+                                // The file can store the column as another type than
+                                // the table. Nothing is known about it then: the NULL
+                                // that the accumulators start with is not a bound.
+                                debug!("Failed to summarize column statistics: {e}");
+                                min_accs[idx] = None;
+                                max_accs[idx] = None;
+                            }
                         }
                         Err(e) => {
                             debug!("Failed to create statistics converter: {e}");
@@ -807,11 +938,46 @@ fn summarize_column_statistics(
     num_rows: usize,
 ) -> Result<()> {
     let parquet_index = stats_converter.parquet_column_index();
+    let arrow_field = logical_file_schema.field(logical_schema_index);
+    let file_type =
+        min_max_aggregate_data_type(stats_converter.arrow_field().data_type());
+    let table_type = min_max_aggregate_data_type(arrow_field.data_type());
+    let same_values = match (file_type, table_type) {
+        (DataType::Timestamp(file_unit, _), DataType::Timestamp(table_unit, _)) => {
+            file_unit == table_unit
+        }
+        _ => file_type == table_type,
+    };
+    // The scan casts the values of the file to the type of the table. A cast that keeps
+    // their order casts the bounds of the file to the bounds of the column.
+    let cast = !same_values;
+    if cast
+        && !cast_keeps_order(
+            stats_converter.arrow_field().data_type(),
+            arrow_field.data_type(),
+        )
+    {
+        return exec_err!("the file stores {table_type} as {file_type}");
+    }
+    let table_bounds = |bounds: ArrayRef| -> Result<ArrayRef> {
+        if !cast {
+            return Ok(bounds);
+        }
+        check_decimal_precision(&bounds)?;
+        ColumnarValue::Array(bounds)
+            .cast_to(table_type, None)?
+            .into_array(row_groups_metadata.len())
+    };
+    // The accumulators ignore time zones, so they would take the value without the offset.
+    if cast_adds_utc_offset(file_type, table_type) {
+        accumulators.max_accs[logical_schema_index] = None;
+        accumulators.min_accs[logical_schema_index] = None;
+    }
 
     if accumulators.max_accs[logical_schema_index].is_some() {
         accumulators.is_max_value_exact[logical_schema_index] = summarize_bound(
             &mut accumulators.max_accs[logical_schema_index],
-            &stats_converter.row_group_maxes(row_groups_metadata)?,
+            &table_bounds(stats_converter.row_group_maxes(row_groups_metadata)?)?,
             parquet_index,
             row_groups_metadata,
             ParquetStatistics::max_is_exact,
@@ -822,7 +988,7 @@ fn summarize_column_statistics(
     if accumulators.min_accs[logical_schema_index].is_some() {
         accumulators.is_min_value_exact[logical_schema_index] = summarize_bound(
             &mut accumulators.min_accs[logical_schema_index],
-            &stats_converter.row_group_mins(row_groups_metadata)?,
+            &table_bounds(stats_converter.row_group_mins(row_groups_metadata)?)?,
             parquet_index,
             row_groups_metadata,
             ParquetStatistics::min_is_exact,
@@ -833,10 +999,11 @@ fn summarize_column_statistics(
     accumulators.null_counts_array[logical_schema_index] =
         summarize_null_counts(stats_converter, row_groups_metadata)?;
 
-    accumulators.distinct_counts_array[logical_schema_index] =
-        summarize_distinct_counts(stats_converter, row_groups_metadata)?;
+    if !cast || cast_keeps_values_apart(file_type, table_type) {
+        accumulators.distinct_counts_array[logical_schema_index] =
+            summarize_distinct_counts(stats_converter, row_groups_metadata)?;
+    }
 
-    let arrow_field = logical_file_schema.field(logical_schema_index);
     accumulators.column_byte_sizes[logical_schema_index] = compute_arrow_column_size(
         arrow_field.data_type(),
         row_groups_metadata,
@@ -845,6 +1012,98 @@ fn summarize_column_statistics(
     );
 
     Ok(())
+}
+
+/// Fails if a decimal has more digits than its type allows. The cast to a wider decimal
+/// does not check for overflow, so such a value can wrap around or panic.
+fn check_decimal_precision(values: &ArrayRef) -> Result<()> {
+    match values.data_type() {
+        DataType::Decimal32(precision, _) => values
+            .as_primitive::<Decimal32Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal64(precision, _) => values
+            .as_primitive::<Decimal64Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal128(precision, _) => values
+            .as_primitive::<Decimal128Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal256(precision, _) => values
+            .as_primitive::<Decimal256Type>()
+            .validate_decimal_precision(*precision)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether a cast from `from` to `to` keeps the order of all values, so that the cast
+/// of a minimum or maximum is the minimum or maximum of the cast values.
+fn cast_keeps_order(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    match (from, to) {
+        (from, to) if from.is_integer() && to.is_integer() => {
+            from.primitive_width() < to.primitive_width()
+                && (from.is_unsigned_integer() || to.is_signed_integer())
+        }
+        (from, Float32 | Float64) if from.is_integer() => true,
+        (Date32, Timestamp(_, None)) => true,
+        (Timestamp(from_unit, from_tz), Timestamp(to_unit, to_tz)) => {
+            from_unit < to_unit && from_tz == to_tz
+        }
+        (
+            Decimal32(from_precision, from_scale)
+            | Decimal64(from_precision, from_scale)
+            | Decimal128(from_precision, from_scale)
+            | Decimal256(from_precision, from_scale),
+            Decimal32(to_precision, to_scale)
+            | Decimal64(to_precision, to_scale)
+            | Decimal128(to_precision, to_scale)
+            | Decimal256(to_precision, to_scale),
+        ) => {
+            let integer_digits =
+                |precision: u8, scale: i8| precision as i16 - scale as i16;
+            from_scale <= to_scale
+                && integer_digits(*from_precision, *from_scale)
+                    <= integer_digits(*to_precision, *to_scale)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a cast from `from` to `to` that keeps the order also keeps different values
+/// different. An integer with more bits than the mantissa of a float is rounded.
+fn cast_keeps_values_apart(from: &DataType, to: &DataType) -> bool {
+    match to {
+        DataType::Float32 => from.primitive_width() <= Some(2),
+        DataType::Float64 => from.primitive_width() <= Some(4),
+        _ => true,
+    }
+}
+
+/// Whether a row group statistics entry without a `null_count` means zero.
+///
+/// parquet-rs before 53.1.0 left out `null_count` when it was zero
+/// (<https://github.com/apache/arrow-rs/pull/6490>), so for those writers a
+/// missing count is zero. For any other writer, or an unparsable `created_by`,
+/// it is unknown.
+pub(crate) fn missing_null_counts_are_zero(file_metadata: &FileMetaData) -> bool {
+    let Some((writer, version)) = file_metadata
+        .created_by()
+        .and_then(|created_by| created_by.split_once(" version "))
+    else {
+        return false;
+    };
+    let mut parts = version.split(['.', ' ', '-']).map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match writer {
+        "parquet-rs" => (major, minor) < (53, 1),
+        // DataFusion 42.1.0 was the first release to require parquet >= 53.1.0.
+        // A 42.0.x build may have resolved a newer parquet, but such a writer
+        // never omits a count, so a missing count still means zero.
+        "datafusion" => (major, minor) < (42, 1),
+        _ => false,
+    }
 }
 
 /// Feed a column's per-row-group min or max `values` into `acc` and decide
@@ -1183,8 +1442,14 @@ pub(crate) fn lex_ordering_to_sorting_columns(
 
 /// Extracts ordering information from Parquet metadata.
 ///
-/// This function reads the sorting_columns from the first row group's metadata
+/// This function reads the sorting_columns from the row group metadata
 /// and converts them into a [`LexOrdering`] that can be used by the query engine.
+///
+/// Parquet declares sorting_columns per row group, so they only describe the
+/// order of rows within one row group. The ordering is returned for the file
+/// only if all row groups declare the same sorting_columns. It is limited to
+/// the leading columns that the row group statistics show to be ordered from
+/// one row group to the next.
 ///
 /// # Arguments
 /// * `metadata` - The Parquet metadata containing sorting_columns information
@@ -1199,8 +1464,8 @@ pub fn ordering_from_parquet_metadata(
 ) -> Result<Option<LexOrdering>> {
     // Get the sorting columns from the first row group metadata.
     // If no row groups exist or no sorting columns are specified, return None.
-    let sorting_columns = metadata
-        .row_groups()
+    let row_groups = metadata.row_groups();
+    let sorting_columns = row_groups
         .first()
         .and_then(|rg| rg.sorting_columns())
         .filter(|cols| !cols.is_empty());
@@ -1208,6 +1473,19 @@ pub fn ordering_from_parquet_metadata(
     let Some(sorting_columns) = sorting_columns else {
         return Ok(None);
     };
+
+    // In case sorting_columns differ across row_groups, we return early
+    // Typically, writers add the same sorting_column to all row_groups
+    // Could be improved by finding a shared prefix across all sorting_columns
+    if row_groups
+        .iter()
+        .any(|rg| rg.sorting_columns() != Some(sorting_columns))
+    {
+        return Ok(None);
+    }
+
+    let num_ordered = num_columns_ordered_across_row_groups(metadata, sorting_columns);
+    let sorting_columns = &sorting_columns[..num_ordered];
 
     let parquet_schema = metadata.file_metadata().schema_descr();
 
@@ -1227,8 +1505,6 @@ fn sorting_columns_to_physical_exprs(
     parquet_schema: &SchemaDescriptor,
     arrow_schema: &SchemaRef,
 ) -> Vec<PhysicalSortExpr> {
-    use arrow::compute::SortOptions;
-
     sorting_columns
         .iter()
         .filter_map(|sc| {
@@ -1248,10 +1524,187 @@ fn sorting_columns_to_physical_exprs(
         .collect()
 }
 
+/// Returns how many leading `sorting_columns` are ordered across the whole
+/// file, given that every row group is sorted by all of them.
+///
+/// The row group statistics give the values that sort first and last in each
+/// row group. The file is ordered if the value that sorts last in each row
+/// group is not after the value that sorts first in the next row group. For
+/// `a ASC`:
+///
+/// ```text
+/// row groups [1, 2] [3, 4]: ordered, because 2 <= 3
+/// row groups [1, 4] [2, 3]: not ordered, because 4 > 2
+/// ```
+///
+/// A later column must be ordered only where all earlier columns are equal.
+/// For `a ASC, b ASC`:
+///
+/// ```text
+/// row groups [(1, 8), (1, 9)] [(2, 0), (2, 1)]: ordered by (a, b), because a increases
+/// row groups [(1, 8), (1, 9)] [(1, 0), (1, 1)]: ordered by (a) only, because a is equal and 9 > 0
+/// ```
+///
+/// A column whose order cannot be proved, for example because it has no
+/// usable statistics, counts as not ordered. Ordering is optional information,
+/// so this never fails the query.
+///
+/// A float column counts as not ordered, because the statistics exclude NaN: a
+/// row group can end with a NaN that its max does not show, see
+/// <https://github.com/apache/datafusion/issues/15812>.
+fn num_columns_ordered_across_row_groups(
+    metadata: &ParquetMetaData,
+    sorting_columns: &[SortingColumn],
+) -> usize {
+    let row_groups = metadata.row_groups();
+    if row_groups.len() < 2 {
+        return sorting_columns.len();
+    }
+    let file_metadata = metadata.file_metadata();
+    let parquet_schema = file_metadata.schema_descr();
+    let Ok(arrow_schema) =
+        parquet_to_arrow_schema(parquet_schema, file_metadata.key_value_metadata())
+    else {
+        return 0;
+    };
+    let resolver = LeafResolver::new(parquet_schema, &arrow_schema);
+
+    let mut sort_exprs = vec![];
+    let mut fields = vec![];
+    let mut mins = vec![];
+    let mut maxes = vec![];
+    for (num_ordered, sorting_column) in sorting_columns.iter().enumerate() {
+        let Some((min, max)) = row_group_min_max(metadata, &resolver, sorting_column)
+        else {
+            return num_ordered;
+        };
+        // `MinMaxStatistics` finds a column by name, so name it by its position
+        let name = num_ordered.to_string();
+        sort_exprs.push(PhysicalSortExpr::new(
+            Arc::new(Column::new(&name, num_ordered)),
+            SortOptions::new(sorting_column.descending, sorting_column.nulls_first),
+        ));
+        fields.push(Field::new(name, min.data_type().clone(), true));
+        mins.push(min);
+        maxes.push(max);
+
+        let statistics = || {
+            let schema = Arc::new(Schema::new(fields.clone()));
+            let mins = RecordBatch::try_new(Arc::clone(&schema), mins.clone()).ok()?;
+            let maxes = RecordBatch::try_new(Arc::clone(&schema), maxes.clone()).ok()?;
+            let sort_order = LexOrdering::new(sort_exprs.iter().cloned())?;
+            MinMaxStatistics::new(&sort_order, &schema, mins, maxes).ok()
+        };
+        let Some(statistics) = statistics().filter(|statistics| statistics.is_sorted())
+        else {
+            return num_ordered;
+        };
+        // Each row group ends before the next one starts, so the later sorting
+        // columns cannot change the order
+        if (1..row_groups.len()).all(|i| statistics.max(i - 1) < statistics.min(i)) {
+            break;
+        }
+    }
+    sorting_columns.len()
+}
+
+/// Returns the min and the max of `sorting_column` in each row group, as two
+/// arrays with one entry per row group. Where a row group has NULLs, the entry
+/// on the side where NULLs sort is NULL. Returns `None` if the statistics do
+/// not provide the values.
+fn row_group_min_max(
+    metadata: &ParquetMetaData,
+    resolver: &LeafResolver,
+    sorting_column: &SortingColumn,
+) -> Option<(ArrayRef, ArrayRef)> {
+    let row_groups = metadata.row_groups();
+    let file_metadata = metadata.file_metadata();
+    let parquet_schema = file_metadata.schema_descr();
+    let column_orders = file_metadata.column_orders().map(Vec::as_slice);
+    let column_index = usize::try_from(sorting_column.column_idx).ok()?;
+    let name = parquet_schema.columns().get(column_index)?.name();
+    // The statistics must belong to the sorting column
+    if resolver.leaf_index(name) != Some(column_index) {
+        return None;
+    }
+    if is_float(&parquet_schema.column(column_index)) {
+        return None;
+    }
+    // Bounds written in another order than Arrow's, such as the deprecated
+    // signed byte order, do not bound the rows
+    if has_untrusted_min_max_order(parquet_schema, column_orders, column_index)
+        || has_untrusted_unsigned_stats(parquet_schema, Some(column_index), row_groups)
+    {
+        return None;
+    }
+    let converter = resolver
+        .converter(name)
+        .ok()?
+        .with_missing_null_counts_as_zero(false);
+    let mins = converter.row_group_mins(row_groups).ok()?;
+    let maxes = converter.row_group_maxes(row_groups).ok()?;
+    let null_counts = converter.row_group_null_counts(row_groups).ok()?;
+
+    let bounds_are_known = null_counts.null_count() == 0
+        && row_groups.iter().enumerate().all(|(i, row_group)| {
+            // A row group with only NULLs has no min and max
+            null_counts.value(i) == row_group.num_rows() as u64
+                || (mins.is_valid(i) && maxes.is_valid(i))
+        });
+    if !bounds_are_known {
+        return None;
+    }
+
+    // Statistics exclude nulls, which sort before or after all values. In a
+    // descending column the values that sort first are the maxes.
+    let has_nulls = BooleanArray::from_unary(&null_counts, |count| count > 0);
+    let nulls_on_min = sorting_column.nulls_first != sorting_column.descending;
+    if nulls_on_min {
+        Some((nullif(&mins, &has_nulls).ok()?, maxes))
+    } else {
+        Some((mins, nullif(&maxes, &has_nulls).ok()?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::Int32Array;
+
+    fn object_meta(e_tag: Option<&str>, version: Option<&str>) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from("listing/data.parquet"),
+            last_modified: chrono::DateTime::from(std::time::SystemTime::now()),
+            size: 100,
+            e_tag: e_tag.map(str::to_string),
+            version: version.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn head_version_is_used_only_when_etag_matches_the_listing() {
+        let listed = object_meta(Some("etag-a"), None);
+        let same = object_meta(Some("etag-a"), Some("v-listed"));
+        assert_eq!(
+            version_from_head_if_same_generation(&listed, &same).as_deref(),
+            Some("v-listed")
+        );
+
+        let replaced = object_meta(Some("etag-b"), Some("v-new"));
+        assert_eq!(
+            version_from_head_if_same_generation(&listed, &replaced),
+            None,
+            "a replacement between LIST and HEAD must not pin the new version"
+        );
+
+        let no_listed_etag = object_meta(None, None);
+        let head_with_version = object_meta(Some("etag-a"), Some("v-listed"));
+        assert_eq!(
+            version_from_head_if_same_generation(&no_listed_etag, &head_with_version),
+            None,
+            "without a listed ETag there is no proof HEAD is the same generation"
+        );
+    }
     use arrow::compute::SortOptions;
     use arrow::datatypes::Field;
 
@@ -1378,7 +1831,9 @@ mod tests {
     mod statistics_tests {
         use super::*;
         use arrow::datatypes::Field;
-        use parquet::basic::Type as PhysicalType;
+        use parquet::basic::{
+            LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
+        };
         use parquet::file::metadata::ColumnChunkMetaData;
         use parquet::file::reader::{FileReader, SerializedFileReader};
         use parquet::file::statistics::Statistics as ParquetStatistics;
@@ -1461,6 +1916,196 @@ mod tests {
         }
 
         #[test]
+        fn test_ordering_across_row_groups() -> Result<()> {
+            let descriptor = create_schema_descr(1);
+            let schema = create_arrow_schema(1);
+            let sorted = Some(vec![SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: false,
+            }]);
+            let stats = |min, max| {
+                Some(ParquetStatistics::int32(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    false,
+                ))
+            };
+            let stats_without_null_count = |min, max| {
+                Some(ParquetStatistics::int32(
+                    Some(min),
+                    Some(max),
+                    None,
+                    None,
+                    false,
+                ))
+            };
+            let row_group = |stats, sorting_columns: &Option<Vec<SortingColumn>>| {
+                create_row_group_with_stats(&descriptor, vec![stats], 2)
+                    .into_builder()
+                    .set_sorting_columns(sorting_columns.clone())
+                    .build()
+                    .unwrap()
+            };
+            let cases = [
+                (
+                    "ordered",
+                    vec![
+                        row_group(stats(1, 2), &sorted),
+                        row_group(stats(3, 4), &sorted),
+                    ],
+                    true,
+                ),
+                (
+                    "not ordered",
+                    vec![
+                        row_group(stats(1, 4), &sorted),
+                        row_group(stats(2, 3), &sorted),
+                    ],
+                    false,
+                ),
+                (
+                    "sorting columns differ",
+                    vec![
+                        row_group(stats(1, 2), &sorted),
+                        row_group(stats(3, 4), &None),
+                    ],
+                    false,
+                ),
+                (
+                    "statistics missing",
+                    vec![row_group(None, &sorted), row_group(None, &sorted)],
+                    false,
+                ),
+                (
+                    "null counts missing",
+                    vec![
+                        row_group(stats_without_null_count(1, 2), &sorted),
+                        row_group(stats_without_null_count(3, 4), &sorted),
+                    ],
+                    false,
+                ),
+                (
+                    "one row group without statistics",
+                    vec![row_group(None, &sorted)],
+                    true,
+                ),
+            ];
+
+            for (name, row_groups, expected) in cases {
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&descriptor), row_groups);
+
+                let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+
+                assert_eq!(ordering.is_some(), expected, "{name}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn test_ordering_across_row_groups_with_nulls_first() -> Result<()> {
+            let descriptor = create_schema_descr(1);
+            let schema = create_arrow_schema(1);
+            for (descending, first, second) in
+                [(false, (1, 2), (3, 4)), (true, (3, 4), (1, 2))]
+            {
+                let row_group = |(min, max), null_count| {
+                    let stats = ParquetStatistics::int32(
+                        Some(min),
+                        Some(max),
+                        None,
+                        Some(null_count),
+                        false,
+                    );
+                    create_row_group_with_stats(&descriptor, vec![Some(stats)], 3)
+                        .into_builder()
+                        .set_sorting_columns(Some(vec![SortingColumn {
+                            column_idx: 0,
+                            descending,
+                            nulls_first: true,
+                        }]))
+                        .build()
+                        .unwrap()
+                };
+                for (null_count, expected) in [(0, true), (1, false)] {
+                    let metadata = create_parquet_metadata(
+                        Arc::clone(&descriptor),
+                        vec![row_group(first, 0), row_group(second, null_count)],
+                    );
+                    let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+                    assert_eq!(
+                        ordering.is_some(),
+                        expected,
+                        "descending: {descending}, null_count: {null_count}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// String bounds prove the order of rows only when the footer
+        /// declares the unsigned byte order and the bounds use it.
+        #[test]
+        fn test_ordering_across_row_groups_needs_trusted_byte_order() -> Result<()> {
+            use parquet::file::metadata::FileMetaData;
+            use parquet::schema::parser::parse_message_type;
+
+            let descriptor = Arc::new(SchemaDescriptor::new(Arc::new(
+                parse_message_type("message schema { optional binary s (STRING); }")?,
+            )));
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+            let row_group = |min: &str, max: &str, deprecated| {
+                let stats = ParquetStatistics::byte_array(
+                    Some(min.into()),
+                    Some(max.into()),
+                    None,
+                    Some(0),
+                    deprecated,
+                );
+                create_row_group_with_stats(&descriptor, vec![Some(stats)], 2)
+                    .into_builder()
+                    .set_sorting_columns(Some(vec![SortingColumn {
+                        column_idx: 0,
+                        descending: false,
+                        nulls_first: false,
+                    }]))
+                    .build()
+                    .unwrap()
+            };
+            let unsigned = ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED);
+
+            for (name, column_order, deprecated, expected) in [
+                ("unsigned order", Some(unsigned), false, true),
+                ("deprecated signed bounds", Some(unsigned), true, false),
+                ("column order missing", None, false, false),
+            ] {
+                let metadata = ParquetMetaData::new(
+                    FileMetaData::new(
+                        1,
+                        4,
+                        None,
+                        None,
+                        Arc::clone(&descriptor),
+                        column_order.map(|order| vec![order]),
+                    ),
+                    vec![
+                        row_group("a", "b", deprecated),
+                        row_group("c", "d", deprecated),
+                    ],
+                );
+
+                let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+
+                assert_eq!(ordering.is_some(), expected, "{name}");
+            }
+            Ok(())
+        }
+
+        #[test]
         fn test_statistics_preserve_missing_null_counts() {
             let schema_descr = create_schema_descr(1);
             let arrow_schema = create_arrow_schema(1);
@@ -1494,6 +2139,43 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(statistics.column_statistics[0].null_count, expected);
+            }
+        }
+
+        #[test]
+        fn test_missing_null_counts_are_zero_by_writer() {
+            for (created_by, expected) in [
+                (Some("parquet-rs version 53.0.0"), true),
+                (Some("parquet-rs version 52.2.0"), true),
+                (Some("parquet-rs version 53.0.0-SNAPSHOT"), true),
+                (Some("parquet-rs version 53.1.0"), false),
+                (Some("parquet-rs version 54.0.0"), false),
+                (Some("datafusion version 42.0.0"), true),
+                (Some("datafusion version 42.1.0"), false),
+                (Some("datafusion version 56.0.0"), false),
+                (Some("parquet-mr version 1.13.1 (build abc)"), false),
+                (Some("parquet-cpp-arrow version 53.0.0"), false),
+                (Some("impala version 4.0.0"), false),
+                (Some("parquet-rs 53.0.0"), false),
+                (Some("parquet-rs version unknown"), false),
+                (Some("parquet-rs version 53"), false),
+                (Some("custom writer"), false),
+                (Some(""), false),
+                (None, false),
+            ] {
+                let file_metadata = FileMetaData::new(
+                    1,
+                    0,
+                    created_by.map(str::to_owned),
+                    None,
+                    create_schema_descr(1),
+                    None,
+                );
+                assert_eq!(
+                    missing_null_counts_are_zero(&file_metadata),
+                    expected,
+                    "created_by: {created_by:?}"
+                );
             }
         }
 
@@ -1612,6 +2294,140 @@ mod tests {
                 result.column_statistics[0].distinct_count,
                 Precision::Inexact(42)
             );
+        }
+
+        #[test]
+        fn test_column_of_another_type() {
+            // Two microseconds of the same millisecond
+            let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
+                .with_logical_type(Some(LogicalType::timestamp(
+                    false,
+                    ParquetTimeUnit::MICROS,
+                )))
+                .build()
+                .unwrap();
+            let schema = SchemaType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(column)])
+                .build()
+                .unwrap();
+            let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+            let statistics = |unit, zone: Option<&str>, min, max| {
+                let stats = ParquetStatistics::int64(min, max, Some(2), Some(0), false);
+                let row_group =
+                    create_row_group_with_stats(&schema_descr, vec![Some(stats)], 2);
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), vec![row_group]);
+                let table_type = DataType::Timestamp(unit, zone.map(Into::into));
+                let table = Schema::new(vec![Field::new("b", table_type, true)]);
+                DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(table),
+                )
+                .unwrap()
+                .column_statistics
+                .remove(0)
+            };
+
+            for zone in [None, Some("UTC"), Some("+02:00")] {
+                for (min, max) in [(Some(1), Some(2)), (None, None)] {
+                    let same = statistics(TimeUnit::Microsecond, zone, min, max);
+                    assert_eq!(same.null_count, Precision::Exact(0));
+                    assert_eq!(same.distinct_count, Precision::Inexact(2));
+
+                    let other = statistics(TimeUnit::Millisecond, zone, min, max);
+                    assert_eq!(other, ColumnStatistics::new_unknown());
+                }
+            }
+        }
+
+        #[test]
+        fn test_cast_statistics() {
+            let statistics = |logical_type: Option<LogicalType>, table, min, max| {
+                let (scale, precision) = match &logical_type {
+                    Some(LogicalType::Decimal(decimal)) => {
+                        (decimal.scale, decimal.precision)
+                    }
+                    _ => (-1, -1),
+                };
+                let column = SchemaType::primitive_type_builder("b", PhysicalType::INT64)
+                    .with_logical_type(logical_type)
+                    .with_scale(scale)
+                    .with_precision(precision)
+                    .build()
+                    .unwrap();
+                let schema = SchemaType::group_type_builder("schema")
+                    .with_fields(vec![Arc::new(column)])
+                    .build()
+                    .unwrap();
+                let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+                let stats = ParquetStatistics::int64(min, max, Some(2), Some(1), false);
+                let row_group =
+                    create_row_group_with_stats(&schema_descr, vec![Some(stats)], 3);
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), vec![row_group]);
+                let table = Schema::new(vec![Field::new("b", table, true)]);
+                DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(table),
+                )
+                .unwrap()
+                .column_statistics
+                .remove(0)
+            };
+            let millis = || Some(LogicalType::timestamp(false, ParquetTimeUnit::MILLIS));
+            let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+
+            let stats = statistics(millis(), nanos.clone(), Some(1), Some(2));
+            assert_eq!(
+                stats.min_value,
+                Precision::Exact(ScalarValue::TimestampNanosecond(Some(1_000_000), None))
+            );
+            assert_eq!(
+                stats.max_value,
+                Precision::Exact(ScalarValue::TimestampNanosecond(Some(2_000_000), None))
+            );
+            assert_eq!(stats.null_count, Precision::Exact(1));
+            assert_eq!(stats.distinct_count, Precision::Inexact(2));
+
+            // The scan fails on a value that the type of the table cannot hold
+            let stats = statistics(millis(), nanos, Some(1), Some(i64::MAX));
+            assert_eq!(stats, ColumnStatistics::new_unknown());
+
+            // A decimal is cast unless a value has more digits than the file declares
+            let decimal = |precision| Some(LogicalType::decimal(2, precision));
+            let table = DataType::Decimal64(18, 4);
+            let stats = statistics(decimal(16), table.clone(), Some(-1), Some(100));
+            assert_eq!(
+                (stats.min_value, stats.max_value),
+                (
+                    Precision::Exact(ScalarValue::Decimal64(Some(-100), 18, 4)),
+                    Precision::Exact(ScalarValue::Decimal64(Some(10_000), 18, 4))
+                )
+            );
+            let too_long = 1_000_000_000_000_000_000;
+            for (min, max) in [(1, too_long), (-too_long, 1)] {
+                let stats = statistics(decimal(16), table.clone(), Some(min), Some(max));
+                assert_eq!(stats, ColumnStatistics::new_unknown());
+                let table = DataType::Decimal32(9, 2);
+                let stats = statistics(decimal(9), table, Some(min), Some(max));
+                assert_eq!(stats, ColumnStatistics::new_unknown());
+            }
+
+            // Two integers that round to the same float
+            let two_pow_53 = 9_007_199_254_740_992;
+            let stats = statistics(
+                None,
+                DataType::Float64,
+                Some(two_pow_53),
+                Some(two_pow_53 + 1),
+            );
+            let bound = Precision::Exact(ScalarValue::Float64(Some(two_pow_53 as f64)));
+            assert_eq!(stats.min_value, bound);
+            assert_eq!(stats.max_value, bound);
+            assert_eq!(stats.distinct_count, Precision::Absent);
+
+            let stats = statistics(None, DataType::Int32, Some(1), Some(2));
+            assert_eq!(stats, ColumnStatistics::new_unknown());
         }
 
         #[test]

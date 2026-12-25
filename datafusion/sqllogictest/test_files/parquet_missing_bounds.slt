@@ -21,5 +21,11 @@ SELECT LENGTH(MIN(a)), LENGTH(MAX(a)) FROM missing_bounds;
 ----
 1 8192
 
+# On its own, so that an unknown minimum cannot hide a wrong maximum.
+query I
+SELECT LENGTH(MAX(a)) FROM missing_bounds;
+----
+8192
+
 statement ok
 DROP TABLE missing_bounds;
