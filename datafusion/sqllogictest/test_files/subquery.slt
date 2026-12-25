@@ -1255,7 +1255,7 @@ query TT
 explain SELECT t1_id, (SELECT count(*) + 2 as cnt_plus_2 FROM t2 WHERE t2.t2_int = t1.t1_int having count(*) = 0) from t1
 ----
 logical_plan
-01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(2) WHEN __scalar_sq_1.count(Int64(1)) != Int64(0) THEN Int64(NULL) ELSE __scalar_sq_1.cnt_plus_2 END AS cnt_plus_2
+01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(2) WHEN __scalar_sq_1.count(Int64(1)) = Int64(0) IS NOT TRUE THEN Int64(NULL) ELSE __scalar_sq_1.cnt_plus_2 END AS cnt_plus_2
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
 04)----SubqueryAlias: __scalar_sq_1
@@ -1329,7 +1329,7 @@ select t1.t1_int from t1 where (
 ----
 logical_plan
 01)Projection: t1.t1_int
-02)--Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(2) WHEN __scalar_sq_1.count(Int64(1)) != Int64(0) THEN Int64(NULL) ELSE __scalar_sq_1.cnt_plus_two END = Int64(2)
+02)--Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(2) WHEN __scalar_sq_1.count(Int64(1)) = Int64(0) IS NOT TRUE THEN Int64(NULL) ELSE __scalar_sq_1.cnt_plus_two END = Int64(2)
 03)----Projection: t1.t1_int, __scalar_sq_1.cnt_plus_two, __scalar_sq_1.count(Int64(1)), __scalar_sq_1.__always_true
 04)------Left Join: t1.t1_int = __scalar_sq_1.t2_int
 05)--------TableScan: t1 projection=[t1_int]
@@ -1971,13 +1971,12 @@ SELECT t1_id, t1_int FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t1.t1_id =
 22 2
 44 4
 
-# correlated_exists_groupless_having_reads_outer_column_falls_back
-query I
+# correlated_exists_groupless_having_reads_outer_column: for an outer row with no
+# group the HAVING needs the count over no rows, which the join does not have.
+query error Unsupported correlated EXISTS subquery
 SELECT t1_id FROM t1 WHERE EXISTS (
   SELECT count(*) FROM t2 WHERE t2.t2_id = t1.t1_id HAVING count(*) = t1.t1_int
 )
-----
-11
 
 # correlated_exists_groupless_having_with_stacked_filter_via_cte
 query II
@@ -2094,24 +2093,20 @@ CREATE TABLE dedup_outer(k INT) AS VALUES (1), (2);
 statement ok
 CREATE TABLE dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('1', 20), ('01', 30), ('01', 40);
 
-# TODO(#26014): should match DuckDB (1, 2), not main's answer.
+# TODO(#26014): should match DuckDB (1, 2). A lossy cast splits the aggregate into
+# several groups, so the subquery stays correlated.
 # correlated_exists_groupless_count_agg_duplicate_match_dedup
-query I rowsort
+query error Physical plan does not support logical expression Exists
 SELECT o.k FROM dedup_outer o WHERE EXISTS (
   SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k
 )
-----
-1
 
-# TODO(#26014): should match DuckDB, not main's answer.
+# TODO(#26014): should match DuckDB (1).
 # correlated_not_exists_groupless_count_agg_duplicate_match_dedup
-query I rowsort
+query error Physical plan does not support logical expression Exists
 SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
   SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k HAVING count(*) = 0
 )
-----
-1
-2
 
 statement ok
 DROP TABLE dedup_outer;
@@ -2125,26 +2120,21 @@ CREATE TABLE cte_dedup_outer(k INT) AS VALUES (1), (2), (3);
 statement ok
 CREATE TABLE cte_dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20), ('2', 30);
 
-# TODO(#26014): should match DuckDB, not main's answer.
+# TODO(#26014): should match DuckDB (1).
 # correlated_exists_groupless_count_agg_duplicate_match_dedup_via_cte
-query I
+query error Physical plan does not support logical expression Exists
 SELECT o.k FROM cte_dedup_outer o WHERE EXISTS (
   WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
   SELECT c FROM agg WHERE c = 2
 )
-----
 
-# TODO(#26014): should match DuckDB, not main's answer.
+# TODO(#26014): should match DuckDB (2, 3).
 # correlated_not_exists_groupless_count_agg_duplicate_match_dedup_via_cte
-query I rowsort
+query error Physical plan does not support logical expression Exists
 SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
   WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
   SELECT c FROM agg WHERE c = 2
 )
-----
-1
-2
-3
 
 statement ok
 DROP TABLE cte_dedup_outer;
@@ -2318,21 +2308,23 @@ explain select v from (values (1), (6), (10)) set_cmp_t(v) where v > any(select 
 ----
 logical_plan
 01)Projection: set_cmp_t.v
-02)--LeftMark Join:  Filter: set_cmp_t.v > __correlated_sq_2.v IS NULL
+02)--LeftMark Join:  Filter: set_cmp_t.v > __correlated_sq_3.__set_comparison_value_1 IS NULL
 03)----Projection: set_cmp_t.v
-04)------Filter: __correlated_sq_1.mark IS NOT DISTINCT FROM Boolean(true)
-05)--------LeftMark Join:  Filter: set_cmp_t.v > __correlated_sq_1.v IS TRUE
+04)------Filter: __correlated_sq_2.mark IS NOT DISTINCT FROM Boolean(true)
+05)--------LeftMark Join:  Filter: set_cmp_t.v > __correlated_sq_2.__set_comparison_value_1 IS TRUE
 06)----------SubqueryAlias: set_cmp_t
 07)------------Projection: column1 AS v
 08)--------------Values: (Int64(1)), (Int64(6)), (Int64(10))
-09)----------SubqueryAlias: __correlated_sq_1
-10)------------SubqueryAlias: set_cmp_s
-11)--------------Projection: column1 AS v
-12)----------------Values: (Int64(5)), (Int64(NULL))
-13)----SubqueryAlias: __correlated_sq_2
-14)------SubqueryAlias: set_cmp_s
-15)--------Projection: column1 AS v
-16)----------Values: (Int64(5)), (Int64(NULL))
+09)----------SubqueryAlias: __correlated_sq_2
+10)------------Projection: set_cmp_s.v AS __set_comparison_value_1
+11)--------------SubqueryAlias: set_cmp_s
+12)----------------Projection: column1 AS v
+13)------------------Values: (Int64(5)), (Int64(NULL))
+14)----SubqueryAlias: __correlated_sq_3
+15)------Projection: set_cmp_s.v AS __set_comparison_value_1
+16)--------SubqueryAlias: set_cmp_s
+17)----------Projection: column1 AS v
+18)------------Values: (Int64(5)), (Int64(NULL))
 
 # same-table `= ANY` / `<> ALL` must plan without
 # "duplicate unqualified field name mark".
@@ -2349,6 +2341,48 @@ select id from set_cmp_self where age = any(select age from set_cmp_self);
 query I
 select id from set_cmp_self where age <> all(select age from set_cmp_self);
 ----
+
+# A subquery over the outer query's table, with a filter of its own.
+query I rowsort
+select id from set_cmp_self where age = any(select age from set_cmp_self where id < 3);
+----
+1
+2
+
+query I rowsort
+select id from set_cmp_self where age > any(select age from set_cmp_self where id < 3);
+----
+2
+3
+
+query I
+select id from set_cmp_self where age <> all(select age from set_cmp_self where id < 3);
+----
+3
+
+statement ok
+create table set_cmp_null(id int, age int) as values (1, 20), (2, NULL), (3, 40);
+
+query I rowsort
+select id from set_cmp_null where (age = any(select age from set_cmp_null where id < 3)) is null;
+----
+2
+3
+
+statement count 0
+drop table set_cmp_null;
+
+query I rowsort
+select column1 from (values (1), (2), (3)) where column1 = any(select column1 from (values (1), (2), (3)) where column1 < 3);
+----
+1
+2
+
+query I rowsort
+select id from set_cmp_self o where o.age > any(select i.age from set_cmp_self i where i.id < o.id);
+----
+2
+3
 
 statement count 0
 drop table set_cmp_self;
@@ -2645,14 +2679,14 @@ ORDER BY i;
 logical_plan
 01)Sort: t.i ASC NULLS LAST
 02)--SubqueryAlias: t
-03)----Projection: generate_series().value AS i
-04)------Filter: CAST(generate_series().value AS Float64) > (<subquery>)
+03)----Projection: generate_series(Int64(1), Int64(10)).value AS i
+04)------Filter: CAST(generate_series(Int64(1), Int64(10)).value AS Float64) > (<subquery>)
 05)--------Subquery:
 06)----------Aggregate: groupBy=[[]], aggr=[[avg(CAST(u.j AS Float64))]]
 07)------------SubqueryAlias: u
-08)--------------Projection: generate_series().value AS j
-09)----------------TableScan: generate_series() projection=[value]
-10)--------TableScan: generate_series() projection=[value]
+08)--------------Projection: generate_series(Int64(1), Int64(10)).value AS j
+09)----------------TableScan: generate_series(Int64(1), Int64(10)) projection=[value]
+10)--------TableScan: generate_series(Int64(1), Int64(10)) projection=[value]
 physical_plan
 01)ScalarSubqueryExec: subqueries=1
 02)--SortPreservingMergeExec: [i@0 ASC NULLS LAST]
@@ -3219,7 +3253,7 @@ logical_plan
 03)--SubqueryAlias: __correlated_sq_1
 04)----TableScan: nia_right_with_null projection=[y]
 physical_plan
-01)HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(x@0, y@0)], null_aware
+01)HashJoinExec: mode=CollectLeft, join_type=LeftAnti, accumulator=MinMaxLeftAccumulator, on=[(x@0, y@0)], null_aware
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
 
@@ -4239,17 +4273,17 @@ WHERE salary > ANY (SELECT salary FROM emp WHERE id <= 3);
 ----
 logical_plan
 01)Projection: emp.id
-02)--LeftMark Join:  Filter: emp.salary > __correlated_sq_2.salary IS NULL
+02)--LeftMark Join:  Filter: emp.salary > __correlated_sq_3.__set_comparison_value_1 IS NULL
 03)----Projection: emp.id, emp.salary
-04)------Filter: __correlated_sq_1.mark IS NOT DISTINCT FROM Boolean(true)
-05)--------LeftMark Join:  Filter: emp.salary > __correlated_sq_1.salary IS TRUE
+04)------Filter: __correlated_sq_2.mark IS NOT DISTINCT FROM Boolean(true)
+05)--------LeftMark Join:  Filter: emp.salary > __correlated_sq_2.__set_comparison_value_1 IS TRUE
 06)----------TableScan: emp projection=[id, salary]
-07)----------SubqueryAlias: __correlated_sq_1
-08)------------Projection: emp.salary
+07)----------SubqueryAlias: __correlated_sq_2
+08)------------Projection: emp.salary AS __set_comparison_value_1
 09)--------------Filter: emp.id <= Int32(3)
 10)----------------TableScan: emp projection=[id, salary]
-11)----SubqueryAlias: __correlated_sq_2
-12)------Projection: emp.salary
+11)----SubqueryAlias: __correlated_sq_3
+12)------Projection: emp.salary AS __set_comparison_value_1
 13)--------Filter: emp.id <= Int32(3)
 14)----------TableScan: emp projection=[id, salary]
 
@@ -4270,19 +4304,19 @@ WHERE salary > ALL (SELECT salary FROM emp WHERE id <= 2);
 ----
 logical_plan
 01)Projection: emp.id
-02)--Filter: __correlated_sq_2.mark IS DISTINCT FROM Boolean(true)
-03)----Projection: emp.id, __correlated_sq_2.mark
-04)------LeftMark Join:  Filter: emp.salary > __correlated_sq_2.salary IS NULL
+02)--Filter: __correlated_sq_3.mark IS DISTINCT FROM Boolean(true)
+03)----Projection: emp.id, __correlated_sq_3.mark
+04)------LeftMark Join:  Filter: emp.salary > __correlated_sq_3.__set_comparison_value_1 IS NULL
 05)--------Projection: emp.id, emp.salary
-06)----------Filter: __correlated_sq_1.mark IS DISTINCT FROM Boolean(true)
-07)------------LeftMark Join:  Filter: emp.salary > __correlated_sq_1.salary IS FALSE
+06)----------Filter: __correlated_sq_2.mark IS DISTINCT FROM Boolean(true)
+07)------------LeftMark Join:  Filter: emp.salary > __correlated_sq_2.__set_comparison_value_1 IS FALSE
 08)--------------TableScan: emp projection=[id, salary]
-09)--------------SubqueryAlias: __correlated_sq_1
-10)----------------Projection: emp.salary
+09)--------------SubqueryAlias: __correlated_sq_2
+10)----------------Projection: emp.salary AS __set_comparison_value_1
 11)------------------Filter: emp.id <= Int32(2)
 12)--------------------TableScan: emp projection=[id, salary]
-13)--------SubqueryAlias: __correlated_sq_2
-14)----------Projection: emp.salary
+13)--------SubqueryAlias: __correlated_sq_3
+14)----------Projection: emp.salary AS __set_comparison_value_1
 15)------------Filter: emp.id <= Int32(2)
 16)--------------TableScan: emp projection=[id, salary]
 
@@ -4301,17 +4335,17 @@ WHERE salary = ANY (SELECT salary FROM emp WHERE id <= 2);
 ----
 logical_plan
 01)Projection: emp.id
-02)--LeftMark Join:  Filter: emp.salary = __correlated_sq_2.salary IS NULL
+02)--LeftMark Join:  Filter: emp.salary = __correlated_sq_3.__set_comparison_value_1 IS NULL
 03)----Projection: emp.id, emp.salary
-04)------Filter: __correlated_sq_1.mark IS NOT DISTINCT FROM Boolean(true)
-05)--------LeftMark Join:  Filter: emp.salary = __correlated_sq_1.salary IS TRUE
+04)------Filter: __correlated_sq_2.mark IS NOT DISTINCT FROM Boolean(true)
+05)--------LeftMark Join:  Filter: emp.salary = __correlated_sq_2.__set_comparison_value_1 IS TRUE
 06)----------TableScan: emp projection=[id, salary]
-07)----------SubqueryAlias: __correlated_sq_1
-08)------------Projection: emp.salary
+07)----------SubqueryAlias: __correlated_sq_2
+08)------------Projection: emp.salary AS __set_comparison_value_1
 09)--------------Filter: emp.id <= Int32(2)
 10)----------------TableScan: emp projection=[id, salary]
-11)----SubqueryAlias: __correlated_sq_2
-12)------Projection: emp.salary
+11)----SubqueryAlias: __correlated_sq_3
+12)------Projection: emp.salary AS __set_comparison_value_1
 13)--------Filter: emp.id <= Int32(2)
 14)----------TableScan: emp projection=[id, salary]
 
@@ -4470,3 +4504,1044 @@ DROP TABLE p26572;
 
 statement ok
 RESET datafusion.execution.batch_size;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+# A correlated ANY/ALL or IN over a groupless aggregate: an outer row with no
+# subquery row compares with the aggregate over no rows (count 0, max NULL).
+statement ok
+create table set_cmp_agg_outer(k int, v int) as values (1, 10), (2, 20), (3, 40);
+
+statement ok
+create table set_cmp_agg_inner(k int, v int) as values (1, 5), (1, 10), (2, 30);
+
+query I
+select o.k from set_cmp_agg_outer o where 0 = any (select count(*) from set_cmp_agg_inner i where i.k = o.k) order by o.k;
+----
+3
+
+query I
+select o.k from set_cmp_agg_outer o where not (1 <> all (select count(*) from set_cmp_agg_inner i where i.k = o.k)) order by o.k;
+----
+2
+
+query I
+select o.k from set_cmp_agg_outer o where o.v < any (select max(i.v) from set_cmp_agg_inner i where i.k = o.k) order by o.k;
+----
+2
+
+# Row 3 has no inner row: its max is NULL, so the comparison is NULL, not true
+# for ALL or false for ANY.
+query I
+select o.k from set_cmp_agg_outer o where o.v > all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k) order by o.k;
+----
+
+query I
+select o.k from set_cmp_agg_outer o where not (o.v < any (select max(i.v) from set_cmp_agg_inner i where i.k = o.k)) order by o.k;
+----
+1
+
+query IB
+select o.k, o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 false
+3 NULL
+
+# Row 3's count is 0, compared with an expression over the outer row.
+query I
+select o.k from set_cmp_agg_outer o where o.v - 40 = any (select count(*) from set_cmp_agg_inner i where i.k = o.k) order by o.k;
+----
+3
+
+# A HAVING can drop the aggregate's row: ALL over no rows is true.
+query I
+select o.k from set_cmp_agg_outer o where o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) order by o.k;
+----
+1
+3
+
+# A HAVING over the aggregate leaves zero rows or one. For row 3, with no inner
+# row, it sees count 0 and max NULL, so it can keep the aggregate's row there:
+# row 3 then compares with NULL, or with count 0.
+query I
+select o.k from set_cmp_agg_outer o where o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) order by o.k;
+----
+1
+2
+
+query IB
+select o.k, o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 NULL
+
+query I
+select o.k from set_cmp_agg_outer o where not (o.v < any (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) < 2)) order by o.k;
+----
+1
+
+query IB
+select o.k, o.v > any (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) <= 1) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 false
+3 NULL
+
+query I
+select o.k from set_cmp_agg_outer o where o.v - 40 = any (select count(*) from set_cmp_agg_inner i where i.k = o.k having max(i.v) is null) order by o.k;
+----
+3
+
+# A NULL HAVING drops the row: row 2's comparison is false, and row 3 has none.
+query I
+select o.k from set_cmp_agg_outer o where o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having max(i.v) > 0) order by o.k;
+----
+1
+3
+
+# The HAVING guards the SELECT list: count(*) is never 0 where it is divided by.
+query I
+select o.k from set_cmp_agg_outer o where o.v > all (select 100 / count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) order by o.k;
+----
+3
+
+# Uncorrelated: the HAVING drops the only row, and ALL over no rows is true.
+query I
+select o.k from set_cmp_agg_outer o where o.v > all (select max(i.v) from set_cmp_agg_inner i having count(*) > 100) order by o.k;
+----
+1
+2
+3
+
+# A constant compared value, and a HAVING that holds a subquery.
+query I
+select o.k from set_cmp_agg_outer o where o.v >= all (select 40 from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) order by o.k;
+----
+1
+2
+3
+
+query I
+select o.k from set_cmp_agg_outer o where o.v > all (select max(i.v) from set_cmp_agg_inner i having max(i.v) in (select v from set_cmp_agg_inner)) order by o.k;
+----
+3
+
+# A HAVING that reads an outer column, and a constant or a value that can fail.
+# Row 3 matches no subquery row, so the aggregate runs over no input.
+query I
+select o.k from set_cmp_agg_outer o where o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) < o.k) order by o.k;
+----
+1
+
+query IB
+select o.k, o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) < o.k) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 false
+3 NULL
+
+query IB
+select o.k, o.v = any (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) < o.k) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 false
+3 NULL
+
+query IB
+select o.k, o.v < all (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) < o.k) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 false
+3 false
+
+query IB
+select o.k, o.v < all (select count(*) from set_cmp_agg_inner i where i.k = o.k having o.k > 1) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 false
+3 false
+
+query IB
+select o.k, o.v < all (select 40 from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 false
+
+query IB
+select o.k, o.v < all (select 40 / (count(*) + 1) from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 false
+
+query IB
+select o.k, o.v < any (select 60 / count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 false
+
+query error ANY or ALL over a correlated aggregate whose HAVING or SELECT list holds a subquery
+select o.k, o.v < all (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) in (select 0)) from set_cmp_agg_outer o order by o.k;
+
+# A HAVING or a SELECT list that can fail, here by dividing, is evaluated only
+# where the HAVING keeps the row.
+query I
+select o.k from set_cmp_agg_outer o where o.k < 3 and o.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having 100 * count(i.v) / count(*) >= 50) order by o.k;
+----
+1
+
+query I
+select o.k from set_cmp_agg_outer o where o.v > all (select 100 / (count(*) - 2) from set_cmp_agg_inner i where i.k = o.k having count(*) <> 2) order by o.k;
+----
+1
+2
+3
+
+query IB
+select o.k, 1 > all (select count(*) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 false
+3 true
+
+query I
+select o.k from set_cmp_agg_outer o where o.v > all (select max(i.v) from set_cmp_agg_inner i) order by o.k;
+----
+3
+
+# Uncorrelated, over no rows: max is NULL.
+query I
+select o.k from set_cmp_agg_outer o where o.v > all (select max(i.v) from set_cmp_agg_inner i where i.k > 5) order by o.k;
+----
+
+# A join condition may not hold a correlated scalar subquery, so a correlated
+# comparison there keeps the EXISTS form, which spiceai-55 cannot plan in a
+# join condition. Expected `(1, 5) (1, 10)`.
+query error Unsupported correlated EXISTS subquery
+select a.k, b.v from set_cmp_agg_outer a join set_cmp_agg_inner b on a.k = b.k and a.v >= all (select max(i.v) from set_cmp_agg_inner i where i.k = a.k) order by a.k, b.v;
+
+# An uncorrelated comparison takes the scalar form in a join condition too.
+query II
+select a.k, b.v from set_cmp_agg_outer a join set_cmp_agg_inner b on a.k = b.k and a.v > all (select max(i.v) from set_cmp_agg_inner i where i.k = 1) order by a.k, b.v;
+----
+2 30
+
+query error Physical plan does not support logical expression InSubquery
+select o.k from set_cmp_agg_outer o where 0 in (select count(*) from set_cmp_agg_inner i where i.k = o.k) order by o.k;
+
+query I
+select o.k from set_cmp_agg_outer o where exists (select count(*) from set_cmp_agg_inner i where i.k = o.k) order by o.k;
+----
+1
+2
+3
+
+query I
+select o.k from set_cmp_agg_outer o where not exists (select max(i.v) from set_cmp_agg_inner i where i.k = o.k) order by o.k;
+----
+
+# A HAVING that reads only an outer column can reject the aggregate's row. The
+# join drops an outer row with no match before that is known.
+statement ok
+create table set_cmp_agg_flag(k int, flag boolean) as values (1, true), (2, false), (3, null), (4, true);
+
+# Expected `1 4`.
+query error Unsupported correlated EXISTS subquery
+select o.k from set_cmp_agg_flag o where exists (select count(*) from set_cmp_agg_inner i where i.k = o.k having o.flag) order by o.k;
+
+# Expected `2 3`.
+query error Unsupported correlated EXISTS subquery
+select o.k from set_cmp_agg_flag o where not exists (select count(*) from set_cmp_agg_inner i where i.k = o.k having o.flag) order by o.k;
+
+# LIMIT 0 drops the aggregate's row.
+query I
+select o.k from set_cmp_agg_outer o where exists (select count(*) from set_cmp_agg_inner i where i.k = o.k limit 0) order by o.k;
+----
+
+query I
+select o.k from set_cmp_agg_outer o where not exists (select count(*) from set_cmp_agg_inner i where i.k = o.k limit 0) order by o.k;
+----
+1
+2
+3
+
+# OFFSET 1 drops the aggregate's only row (expected no rows for EXISTS, and every
+# row for NOT EXISTS), and it drops the first match of a plain EXISTS (expected
+# `1`). These stay correlated.
+query error Physical plan does not support logical expression Exists
+select o.k from set_cmp_agg_outer o where exists (select count(*) from set_cmp_agg_inner i where i.k = o.k offset 1) order by o.k;
+
+query error Physical plan does not support logical expression Exists
+select o.k from set_cmp_agg_outer o where not exists (select count(*) from set_cmp_agg_inner i where i.k = o.k offset 1) order by o.k;
+
+query error Physical plan does not support logical expression Exists
+select o.k from set_cmp_agg_outer o where exists (select 1 from set_cmp_agg_inner i where i.k = o.k offset 1) order by o.k;
+
+# IN over a groupless max inside OR.
+query I
+select o.k from set_cmp_agg_outer o where o.v in (select max(i.v) from set_cmp_agg_inner i where i.k = o.k) or o.k = 3 order by o.k;
+----
+1
+3
+
+# NOT IN over a groupless max inside OR: an outer row with no inner row
+# compares with NULL, so NOT IN is NULL and drops it (expected `2`). It stays
+# correlated, which the physical planner does not support.
+query error Physical plan does not support logical expression InSubquery
+select o.k from set_cmp_agg_outer o where o.v not in (select max(i.v) as m from set_cmp_agg_inner i where i.k = o.k) or o.k = 0 order by o.k;
+
+# The same IN once through AND/OR and once under IS FALSE: the second copy
+# keeps NULL apart from false (expected `1, 2`), so the subquery stays correlated.
+query error Physical plan does not support logical expression InSubquery
+select o.k from set_cmp_agg_outer o where (o.k = 1 and o.v in (select max(i.v) as m from set_cmp_agg_inner i where i.k = o.k)) or (o.k > 1 and (o.v in (select max(i.v) as m from set_cmp_agg_inner i where i.k = o.k)) is false) order by o.k;
+
+# Uncorrelated groupless aggregates under IN.
+query I
+select o.k from set_cmp_agg_outer o where o.v in (select max(i.v) from set_cmp_agg_inner i where i.k = 1 union all select min(i.v) from set_cmp_agg_inner i where i.k = 2) order by o.k;
+----
+1
+
+query I
+select o.k from set_cmp_agg_outer o where 3 in (select count(*) from set_cmp_agg_inner i) order by o.k;
+----
+1
+2
+3
+
+# A correlated scalar subquery over a groupless aggregate whose HAVING holds on
+# no rows: the HAVING decides each group, also for a constant and for a value
+# that is NULL on no rows, and a NULL HAVING drops the group.
+query IB
+select o.k, (select true from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 NULL
+3 true
+
+query I
+select o.k from set_cmp_agg_outer o where (select true from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) is null order by o.k;
+----
+1
+2
+
+query II
+select o.k, (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) < 2) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 30
+3 NULL
+
+query II
+select o.k, (select count(*) + max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) < 2) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 31
+3 NULL
+
+statement ok
+create table set_cmp_agg_inner_nulls(k int, v int) as values (1, null), (2, 10);
+
+query II
+select o.k, (select count(*) from set_cmp_agg_inner_nulls i where i.k = o.k having count(*) = 0 or max(i.v) > 5) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 1
+3 0
+
+statement ok
+drop table set_cmp_agg_inner_nulls;
+
+query III
+select o.k, (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) < 2) as a, (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) < 3) as b from set_cmp_agg_outer o order by o.k;
+----
+1 NULL 2
+2 1 1
+3 0 0
+
+# A HAVING that reads an outer column stays in the join condition, so a group
+# it rejects looks like no group and gets the empty-input value. A value that
+# is not NULL on no rows is refused; a value that is NULL on no rows is
+# answered.
+statement error Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
+select o.k, (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) < o.k) from set_cmp_agg_outer o order by o.k;
+
+query II
+select o.k, (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having count(*) < 2 and count(*) < o.v) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 30
+3 NULL
+
+# A nested subquery that reads no outer column has the same value for an outer
+# row with no group, unlike an EXISTS there.
+query III
+select o.k, s.x, s.c from set_cmp_agg_outer o cross join lateral (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) s order by o.k;
+----
+1 7 2
+2 7 1
+3 7 0
+
+query II
+select o.k, s.c from set_cmp_agg_outer o cross join lateral (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) s order by o.k;
+----
+1 2
+2 1
+3 0
+
+# The EXISTS is a join above the aggregate.
+query error Physical plan does not support logical expression OuterReferenceColumn
+select o.k, s.x from set_cmp_agg_outer o cross join lateral (select exists (select 1 from set_cmp_agg_inner) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) s order by o.k;
+
+query II
+select o.k, (select (select 7) from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 NULL
+3 7
+
+query II
+select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) a) from set_cmp_agg_outer o order by o.k;
+----
+1 7
+2 7
+3 7
+
+# `IN` has no value for that row, and must not read it as FALSE.
+query error Physical plan does not support logical expression InSubquery
+select o.k from set_cmp_agg_outer o where 7 in (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) q);
+
+query error Physical plan does not support logical expression InSubquery
+select o.k from set_cmp_agg_outer o where 7 not in (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) q);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k from set_cmp_agg_outer o where 0 in (select count(*) from set_cmp_agg_inner i where i.k = o.k having random() >= 0);
+
+# Whether this filter keeps the row over no rows is not known when planning.
+query error Unsupported correlated EXISTS subquery
+select o.k from set_cmp_agg_outer o where exists (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) q where x > 1);
+
+query error Unsupported correlated EXISTS subquery
+select set_cmp_agg_outer.k from set_cmp_agg_outer where exists (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = set_cmp_agg_outer.k) q where x > 1);
+
+query error Unsupported correlated EXISTS subquery
+select o.k from set_cmp_agg_outer o where exists (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) < o.k);
+
+query error Unsupported correlated scalar subquery
+select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) a where x > 0) from set_cmp_agg_outer o order by o.k;
+
+query error Unsupported correlated scalar subquery
+select o.k, (select count(*) from set_cmp_agg_inner i where i.k = o.k having (select 7) > 0) from set_cmp_agg_outer o order by o.k;
+
+query error Unsupported correlated scalar subquery
+select o.k, (select count(*) from set_cmp_agg_inner i where i.k = o.k having random() >= 0) from set_cmp_agg_outer o order by o.k;
+
+query error Unsupported LATERAL subquery
+select o.k, s.c from set_cmp_agg_outer o cross join lateral (select count(*) as c from set_cmp_agg_inner i where i.k = o.k having (select 7) > 0) s order by o.k;
+
+query error Unsupported LATERAL subquery
+select o.k, s.c from set_cmp_agg_outer o cross join lateral (select count(*) as c from set_cmp_agg_inner i where i.k = o.k having count(*) >= o.k) s order by o.k;
+
+# It does not matter for a value that is NULL over no rows.
+query II
+select o.k, (select max(i.v) from set_cmp_agg_inner i where i.k = o.k having (select 7) > 0) from set_cmp_agg_outer o order by o.k;
+----
+1 10
+2 30
+3 NULL
+
+# A filter that drops the row over no rows makes the unknown value irrelevant.
+query II
+select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) z where c > 0 and x > 1) from set_cmp_agg_outer o order by o.k;
+----
+1 7
+2 7
+3 NULL
+
+query I
+select o.k from set_cmp_agg_outer o where exists (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k) z where c > 0 and x > 1) order by o.k;
+----
+1
+2
+
+# LATERAL returns no row where the HAVING drops the aggregate's row, and a NULL
+# one under LEFT JOIN.
+query II
+select o.k, s.c from set_cmp_agg_outer o cross join lateral (select count(*) as c from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) s order by o.k;
+----
+1 2
+2 1
+
+query III
+select o.k, s.c, s.x from set_cmp_agg_outer o cross join lateral (select count(*) as c, (select 7) as x from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) s order by o.k;
+----
+1 2 7
+2 1 7
+
+query II
+select o.k, s.c from set_cmp_agg_outer o cross join lateral (select max(i.v) as c from set_cmp_agg_inner i where i.k = o.k having max(i.v) > 5) s order by o.k;
+----
+1 10
+2 30
+
+query II
+select o.k, s.c from set_cmp_agg_outer o left join lateral (select count(*) as c from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) s on true order by o.k;
+----
+1 2
+2 1
+3 NULL
+
+query II
+select o.k, s.c from set_cmp_agg_outer o join lateral (select count(*) as c from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) s on s.c > 1 order by o.k;
+----
+1 2
+
+# A lossy cast matches several groups to one outer row. A cast that keeps values
+# distinct does not.
+query error Physical plan does not support logical expression ScalarSubquery
+select o.k, (select count(*) from (values (1.1), (1.2)) t(v) where cast(v as int) = o.k) from set_cmp_agg_outer o;
+
+query error Physical plan does not support logical expression ScalarSubquery
+select o.k, 1 = all (select count(*) from (values (1.1), (1.2)) t(v) where cast(v as int) = o.k having count(*) <= o.k + 1) from set_cmp_agg_outer o;
+
+query II
+select o.k, (select count(*) from set_cmp_agg_inner i where cast(i.k as decimal(12, 2)) = o.k) from set_cmp_agg_outer o order by o.k;
+----
+1 2
+2 1
+3 0
+
+# A filter that reads no column stays above an aggregate without GROUP BY.
+query I
+select count(*) from set_cmp_agg_inner having (select 7) > 10;
+----
+
+
+query I
+select c from (select count(*) as c from set_cmp_agg_inner) z where random() < 0;
+----
+
+
+# These need one evaluation of a volatile function, and the plan can have several.
+query error ANY, ALL or IN over a subquery with a volatile function
+select count(*) from set_cmp_agg_outer o where 0 < any (select count(*) from set_cmp_agg_inner i where i.k = o.k and random() < 0.5 having count(*) = 0 and o.k > 0);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select 1 = any (select max(k) from set_cmp_agg_inner where random() < 0.5 having count(*) >= 0);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select 0 <= any (select coalesce(random(), 0) from set_cmp_agg_inner);
+
+# The outer filter must not be evaluated for a group the HAVING drops.
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select 1 / count(*) as x from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x > 0) from set_cmp_agg_outer o order by o.k;
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x < 2) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+# A HAVING that is always true keeps the row over no rows.
+query IIB
+select o.k, (select count(*) from set_cmp_agg_inner i where i.k = o.k having true), 0 = any (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) is not null) from set_cmp_agg_outer o order by o.k;
+----
+1 2 false
+2 1 false
+3 0 true
+
+query I
+select o.k from set_cmp_agg_outer o where exists (select count(*) from set_cmp_agg_inner i where i.k = o.k having count(*) is not null) order by o.k;
+----
+1
+2
+3
+
+query II
+select o.k, s.c from set_cmp_agg_outer o cross join lateral (select count(*) as c from set_cmp_agg_inner i where i.k = o.k having true) s order by o.k;
+----
+1 2
+2 1
+3 0
+
+# This HAVING and a GROUP BY both give no row over no rows.
+query II
+select o.k, (select (select 7) from set_cmp_agg_inner i where i.k = o.k having count(*) > 1) from set_cmp_agg_outer o order by o.k;
+----
+1 7
+2 NULL
+3 NULL
+
+query II
+select o.k, (select x from (select (select 7) as x, count(*) as c from set_cmp_agg_inner i where i.k = o.k group by i.k) a) from set_cmp_agg_outer o order by o.k;
+----
+1 7
+2 7
+3 NULL
+
+query II
+select o.k, (select 7 from set_cmp_agg_inner i where i.k = o.k having count(*) = 0) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 NULL
+3 7
+
+# A correlated scalar subquery over a groupless aggregate with a HAVING, through
+# a derived table. A second filter above the HAVING fails at planning, rather
+# than answer without the HAVING (expected `(1, NULL) (2, 1) (3, NULL)`).
+query II
+select o.k, (select m from (select max(i.v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) < 2) a) from set_cmp_agg_outer o order by o.k;
+----
+1 NULL
+2 30
+3 NULL
+
+query error a filter above the subquery's HAVING
+select o.k, (select c from (select count(*) as c from set_cmp_agg_inner i where i.k = o.k having count(*) < 2) a where c > 0) from set_cmp_agg_outer o order by o.k;
+
+statement ok
+create table set_cmp_agg_text(k varchar) as values ('1'), ('2'), ('3'), ('01');
+
+# A filter above the HAVING that cannot fail is evaluated for every group.
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where m > 0) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where coalesce(x, 0) < 2) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x < 1.5e0) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(x as varchar) = '1') from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where try_cast(cast(m as varchar) as int) > 10) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x + m * 2 - 1 < 40) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where m between 1 and 20 and x in (1, 2)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where case when m is null then false else x is distinct from 2 end) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x < (select 2)) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where not (x > 1) or m is not null) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(x as varchar) || 'a' like '1%') from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+# These can fail.
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where coalesce(10 / x, 0) < 2) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(x as smallint) < 2) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(m as decimal(10, 2)) > 0) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(cast(m as varchar) as int) > 10) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from (values (1, cast(2 as decimal(38, 0)))) i(k, v) where i.k = o.k having count(*) > 0) z where m * m > m) from (values (1), (2)) o(k) order by o.k;
+
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where sqrt(x) < 2) from set_cmp_agg_outer o order by o.k;
+
+query error ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where cast(x as varchar) like cast(m as varchar)) from set_cmp_agg_outer o order by o.k;
+
+# An integer as text keeps different keys different, so one group matches an outer row.
+query TI
+select o.k, (select count(*) from set_cmp_agg_inner i where cast(i.k as varchar) = o.k) from set_cmp_agg_text o order by o.k;
+----
+01 0
+1 2
+2 1
+3 0
+
+query TI
+select o.k, (select max(v) from set_cmp_agg_inner i where cast(i.k as varchar) = o.k) from set_cmp_agg_text o order by o.k;
+----
+01 NULL
+1 10
+2 30
+3 NULL
+
+query TB
+select o.k, 1 = all (select count(*) from set_cmp_agg_inner i where cast(i.k as varchar) = o.k having count(*) <= 2) from set_cmp_agg_text o order by o.k;
+----
+01 false
+1 false
+2 true
+3 false
+
+query T
+select o.k from set_cmp_agg_text o where exists (select count(*) from set_cmp_agg_inner i where cast(i.k as varchar) = o.k) order by o.k;
+----
+01
+1
+2
+3
+
+query T
+select o.k from set_cmp_agg_text o where exists (select count(*) from set_cmp_agg_inner i where cast(i.k as varchar) = o.k having count(*) <> 1) order by o.k;
+----
+01
+1
+3
+
+query T
+select o.k from set_cmp_agg_text o where not exists (select count(*) from set_cmp_agg_inner i where cast(i.k as varchar) = o.k having count(*) <> 1) order by o.k;
+----
+2
+
+query I
+select o.k from set_cmp_agg_outer o where exists (select count(*) from set_cmp_agg_inner i where cast(i.k as bigint) = cast(o.k as bigint) having count(*) < 2) order by o.k;
+----
+2
+3
+
+query TI
+select o.k, s.c from set_cmp_agg_text o cross join lateral (select count(*) as c from set_cmp_agg_inner i where cast(i.k as varchar) = o.k) s order by o.k;
+----
+01 0
+1 2
+2 1
+3 0
+
+# Text as an integer does not: '1' and '01' are the same key.
+query error Physical plan does not support logical expression ScalarSubquery
+select o.k, (select count(*) from set_cmp_agg_text i where cast(i.k as int) = o.k) from set_cmp_agg_outer o order by o.k;
+
+# A plan of ANY, ALL or IN over a subquery can evaluate a side more than once, so
+# different evaluations would add up to a result that no single one has. Here it
+# would always be TRUE. It can also share one evaluation between two comparisons.
+# So a volatile function on either side is refused, also where one plan would not
+# do that, as with the one-row subqueries below.
+query error ANY, ALL or IN over a subquery with a volatile function
+select count(*) from set_cmp_agg_outer o where not ((case when o.k > 0 then random() < 0.5 end) = any (select v from (values (true), (false)) t(v)));
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select (random() < 0.5) <> all (select v from (values (true), (false)) t(v));
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select (select random()) < any (select v from set_cmp_agg_inner);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < all (select max(v) from set_cmp_agg_inner);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select 1), random() + 1 <= all (select 1);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select v from (values (1)) t(v)), random() + 1 <= all (select v from (values (1)) t(v));
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select max(v) from (values (1)) t(v) limit 1), random() + 1 <= all (select max(v) from (values (1)) t(v) limit 1);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select max(v) from set_cmp_agg_inner order by 1 limit 5 offset 0), random() + 1 <= all (select max(v) from set_cmp_agg_inner order by 1 limit 5 offset 0);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select distinct v from (values (1)) t(v) order by v), random() + 1 <= all (select distinct v from (values (1)) t(v) order by v);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select sum(v) over () from (values (1)) t(v)), random() + 1 <= all (select sum(v) over () from (values (1)) t(v));
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k from set_cmp_agg_outer o where random() + o.k > any (select 2) order by o.k;
+
+# Only a subquery that is an aggregate without GROUP BY has a plan inside an aggregate.
+query I
+select count(*) filter (where o.v >= any (select max(v) from set_cmp_agg_inner)) from set_cmp_agg_outer o;
+----
+1
+
+query error Physical plan does not support logical expression Exists
+select count(3 = any (select 3)) from set_cmp_agg_outer;
+
+query BBBB
+select 1 = any (select cast(null as int)) as a, 1 <> all (select cast(null as int)) as b, 1 = any (select 1) as c, 1 <> all (select 1) as d;
+----
+NULL NULL true false
+
+# These return no row or can return several.
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select 1 limit 0);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select 1 offset 1);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select max(v) from set_cmp_agg_inner limit 0);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select 1 where false);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select v from (values (1), (2)) t(v));
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select max(v) from set_cmp_agg_inner group by k);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select v from set_cmp_agg_inner limit 1);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select 1 union all select 2);
+
+# The planner takes equal scalar subqueries for one value, also volatile ones.
+query error ANY, ALL or IN over a subquery with a volatile function
+select (select uuid()) = any (select uuid()), (select uuid()) <> all (select uuid());
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select (select max(random()) from set_cmp_agg_inner) = any (select max(random()) from set_cmp_agg_inner);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < all (select max(random() + 1) from set_cmp_agg_inner);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k, 0 <= any (select count(*) from set_cmp_agg_inner i where i.k = o.k and random() < 2) from set_cmp_agg_outer o order by o.k;
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
+
+# IN is `= ANY` and NOT IN is `<> ALL`.
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k from set_cmp_agg_outer o where o.k in (select k from set_cmp_agg_inner order by random() limit 1);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k from set_cmp_agg_outer o where o.k + random() not in (select k from set_cmp_agg_inner);
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k, o.k in (select k from set_cmp_agg_inner where (select random()) < 2) from set_cmp_agg_outer o order by o.k;
+
+# A volatile value from below the comparison is one value.
+query I
+select count(*) from (select o.k + 0 * random() as x from set_cmp_agg_outer o) z where x = any (select k from set_cmp_agg_inner);
+----
+2
+
+query error ANY or ALL over an array with a volatile function
+select random() <> any (make_array(2, 3));
+
+query error ANY or ALL over an array with a volatile function
+select 2 < all (make_array(random(), 3));
+
+# Equal scalar subqueries on the two sides would share one evaluation.
+query error ANY or ALL over an array with a volatile function
+select (select random()) = any (make_array((select random())));
+
+query error ANY or ALL over an array with a volatile function
+select random() = any (make_array(2, 3));
+
+query B
+select random() in (2, 3);
+----
+false
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k limit 1) from set_cmp_agg_outer o order by o.k;
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k order by 1) from set_cmp_agg_outer o order by o.k;
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select o.k, random() < any (select distinct max(v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
+
+query error ANY, ALL or IN over a subquery with a volatile function
+select random() < any (select 1 limit 1 + 0);
+
+# A list of one aggregate value is a comparison with it.
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where m in (x)) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where m not in (x)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x in (m - 8)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x in (x)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where not (m in (x)) and x in (1, 2)) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select count(*) as x from set_cmp_agg_inner i where i.k = o.k having count(*) in (max(v))) from set_cmp_agg_outer o order by o.k;
+----
+1 true
+2 true
+3 true
+
+query IB
+select o.k, 1 = all (select count(*) as x from set_cmp_agg_inner i where i.k = o.k having count(*) not in (max(v))) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 true
+3 true
+
+query IB
+select o.k, true = any (select count(*) in (max(v)) from set_cmp_agg_inner i where i.k = o.k having count(*) >= 0 and o.k > 0) from set_cmp_agg_outer o order by o.k;
+----
+1 false
+2 false
+3 NULL
+
+# An uncorrelated scalar subquery runs before the query, whether or not a row
+# needs its value. So its error is the same with and without the rewrite.
+query error Divide by zero
+select o.k from set_cmp_agg_outer o where o.k > 5 and o.k < (select 1 / (v - 1) from (values (1)) t(v));
+
+query error Divide by zero
+select o.k, 1 = all (select x from (select count(*) as x, max(v) as m from set_cmp_agg_inner i where i.k = o.k having count(*) > 0) z where x > 5 and x < (select 1 / (v - 1) from (values (1)) t(v))) from set_cmp_agg_outer o order by o.k;
+
+# An empty grouping set has a row over no rows too, so a filter that reads no
+# column stays above the aggregate.
+query II
+select k, count(*) from set_cmp_agg_inner group by grouping sets ((), (k)) having random() < 0;
+----
+
+
+query II
+select k, count(*) from set_cmp_agg_inner group by grouping sets ((), (k)) having (select 7) > 10;
+----
+
+
+query II
+select k, count(*) from set_cmp_agg_inner group by rollup (k) having random() < 0;
+----
+
+
+query II
+select k, count(*) from set_cmp_agg_inner group by rollup (k) having (select 7) > 10;
+----
+
+
+query II
+select k, count(*) from set_cmp_agg_inner group by cube (k) having random() < 0;
+----
+
+
+query II
+select k, count(*) from set_cmp_agg_inner group by cube (k) having (select 7) > 10;
+----
+
+
+query II
+select k, c from (select k, count(*) as c from set_cmp_agg_inner group by grouping sets ((), (k))) z where random() < 0;
+----
+
+
+query II
+select k, count(*) from set_cmp_agg_inner group by grouping sets ((), (k)) having (select 7) < 10 order by k nulls first;
+----
+NULL 3
+1 2
+2 1
+
+query II
+select k, count(*) from set_cmp_agg_inner group by k having (select 7) > 10;
+----
+
+
+# A volatile filter keeps or drops a whole group.
+query I
+select count(*) from (select g % 4 as a, count(*) as c from generate_series(1, 4000) t(g) group by a having random() < 0.5) z where c <> 1000;
+----
+0
+
+query I
+select count(*) from (select g % 4 as a, count(*) as c from generate_series(1, 4000) t(g) group by a having a + random() < 2.5) z where c <> 1000;
+----
+0
+
+statement ok
+drop table set_cmp_agg_text;
+
+statement ok
+drop table set_cmp_agg_flag;
+
+statement ok
+drop table set_cmp_agg_outer;
+
+statement ok
+drop table set_cmp_agg_inner;

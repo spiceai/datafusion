@@ -4,13 +4,14 @@
 
 //! [`PullUpCorrelatedExpr`] converts correlated subqueries to `Joins`
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::replace_qualified_name;
 
+use arrow::datatypes::DataType;
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
@@ -66,14 +67,31 @@ pub struct PullUpCorrelatedExpr {
     pub need_handle_count_bug: bool,
     /// mapping from the plan to its expressions' evaluation result on empty batch
     pub collected_count_expr_map: HashMap<LogicalPlan, ExprResultMap>,
+    /// output columns of a pulled up scalar aggregate whose value over no rows
+    /// cannot be computed, for example a nested subquery
+    pub unknown_on_empty_map: HashMap<LogicalPlan, HashSet<String>>,
+    /// whether it is unknown if a filter keeps a scalar aggregate's row over no
+    /// rows, for example because it reads a value of `unknown_on_empty_map`
+    pub filter_unknown_on_empty: bool,
+    /// whether a filter drops a scalar aggregate's row over no rows
+    pub empty_row_rejected: bool,
     /// pull up having expr, which must be evaluated after the Join
     pub pull_up_having_expr: Option<Expr>,
+    /// Outer-reference conditions from a `Filter` that sits above a count-bug
+    /// `Aggregate`: a `HAVING` clause (or an outer-only filter)
+    /// that filters the aggregate *output*. Unlike `join_filters`, these do
+    /// not merely correlate the two sides: an unmatched LEFT JOIN row may
+    /// mean one of them rejected the group rather than that no group
+    /// matched, and a scalar subquery must yield NULL for a rejected group.
+    /// `build_join` uses them to reject such queries up front.
+    pub having_like_join_filters: Vec<Expr>,
     /// whether we have converted a scalar aggregation into a group aggregation. When unnesting
     /// lateral joins, we need to produce a left outer join in such cases.
-    ///
-    /// An `Aggregate` above stops the pull up when this is set. `f_up` visits
-    /// the aggregate that sets it before any node above.
     pub pulled_up_scalar_agg: bool,
+    /// The scalar aggregates the pull up grouped by the correlation. An
+    /// `Aggregate` whose input holds one stops the pull up. An aggregate in
+    /// another input of a `Union` does not.
+    pub grouped_scalar_aggs: Vec<LogicalPlan>,
     /// Every correlated conjunct that a `Filter` of the subquery applies,
     /// before `remove_duplicated_filter` drops the ones that the `IN`
     /// predicate already covers. The outer references are kept, so that a
@@ -123,8 +141,13 @@ impl PullUpCorrelatedExpr {
             can_extend_partition_by: true,
             need_handle_count_bug: false,
             collected_count_expr_map: HashMap::new(),
+            unknown_on_empty_map: HashMap::new(),
+            filter_unknown_on_empty: false,
+            empty_row_rejected: false,
             pull_up_having_expr: None,
+            having_like_join_filters: Vec::new(),
             pulled_up_scalar_agg: false,
+            grouped_scalar_aggs: Vec::new(),
             correlated_filters: Vec::new(),
             column_refs_above: Vec::new(),
             depends_only_on_input_having_rows_above: Vec::new(),
@@ -233,6 +256,14 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             // join does not output cannot give its columns to a pulled up
             // filter either.
             LogicalPlan::Join(ref join) if !correlated_inputs_are_preserved(join) => {
+                Ok(self.stop_pull_up(plan))
+            }
+            // The join would have to output the key that the aggregate is grouped
+            // by, and keep the aggregate's values over no rows.
+            LogicalPlan::Join(ref join)
+                if holds_correlated_scalar_aggregate(&join.left)
+                    || holds_correlated_scalar_aggregate(&join.right) =>
+            {
                 Ok(self.stop_pull_up(plan))
             }
             // An ASOF join keeps each left row once, so a filter on the left
@@ -400,7 +431,8 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             LogicalPlan::Filter(plan_filter) => {
                 let subquery_filter_exprs = split_conjunction(&plan_filter.predicate);
                 for &expr in subquery_filter_exprs.iter().filter(|e| e.contains_outer()) {
-                    self.can_pull_over_aggregation &= can_pullup_over_aggregation(expr);
+                    self.can_pull_over_aggregation &=
+                        can_pullup_over_aggregation(expr, plan_filter.input.schema());
                     self.can_extend_partition_by &=
                         is_partitionable_equality(expr, plan_filter.input.schema());
                 }
@@ -409,11 +441,48 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                         self.correlated_filters.push((*expr).clone());
                     }
                 }
-                let (mut join_filters, subquery_filters) =
+                let (mut join_filters, mut subquery_filters) =
                     find_join_exprs(subquery_filter_exprs);
+                // A filter that is TRUE keeps the row an aggregate gives over no
+                // rows, so its values over no rows stay known.
+                subquery_filters.retain(|expr| *expr != lit(true));
+                let mut filter_is_evaluated = false;
+                if let Some(values) =
+                    self.collected_count_expr_map.get(&*plan_filter.input)
+                {
+                    match keeps_empty_batch_row(
+                        &subquery_filters,
+                        plan_filter.input.schema(),
+                        values,
+                    )? {
+                        Some(true) => filter_is_evaluated = true,
+                        Some(false) => {
+                            filter_is_evaluated = true;
+                            self.empty_row_rejected = true;
+                            self.filter_unknown_on_empty = false;
+                        }
+                        None => self.filter_unknown_on_empty = true,
+                    }
+                }
                 if let Some(in_predicate) = &self.in_predicate_opt {
                     // in_predicate may be already included in the join filters, remove it from the join filters first.
                     join_filters = remove_duplicated_filter(join_filters, in_predicate)?;
+                }
+                // A `Filter` above a count-bug `Aggregate` is a
+                // HAVING clause (or an outer-only filter above the aggregate):
+                // its outer-reference conditions filter the aggregate *output*,
+                // so a LEFT JOIN row can be unmatched either because the
+                // correlation matched no group or because one of them rejected
+                // the group. Record them so the scalar rewrite can tell the
+                // two apart; where the output needs count-bug compensation it
+                // rejects the query instead of guessing. A `Filter` below the
+                // aggregate only prunes input rows and is left out.
+                if self
+                    .collected_count_expr_map
+                    .contains_key(&*plan_filter.input)
+                {
+                    self.having_like_join_filters
+                        .extend(join_filters.iter().cloned());
                 }
                 let correlated_subquery_cols =
                     collect_subquery_cols(&join_filters, subquery_schema)?;
@@ -509,6 +578,19 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                             plan = plan.filter(expr)?
                         }
                         let new_plan = plan.build()?;
+                        // An evaluated filter drops the row an aggregate gives
+                        // over no rows, or is TRUE and leaves the plan as it is.
+                        if !filter_is_evaluated {
+                            self.carry_unknown_on_empty(&plan_filter.input, &new_plan);
+                            if let Some(values) = self
+                                .collected_count_expr_map
+                                .get(&*plan_filter.input)
+                                .cloned()
+                            {
+                                self.collected_count_expr_map
+                                    .insert(new_plan.clone(), values);
+                            }
+                        }
                         self.correlated_subquery_cols_map
                             .entry(new_plan.clone())
                             .or_default()
@@ -556,6 +638,21 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 let new_plan = LogicalPlanBuilder::from((*projection.input).clone())
                     .project(missing_exprs)?
                     .build()?;
+                if self
+                    .collected_count_expr_map
+                    .contains_key(&*projection.input)
+                    || self.unknown_on_empty_map.contains_key(&*projection.input)
+                {
+                    let unknown: HashSet<_> = projection
+                        .expr
+                        .iter()
+                        .map(output_name)
+                        .filter(|name| !expr_result_map_for_count_bug.contains_key(name))
+                        .collect();
+                    if !unknown.is_empty() {
+                        self.unknown_on_empty_map.insert(new_plan.clone(), unknown);
+                    }
+                }
                 if !expr_result_map_for_count_bug.is_empty() {
                     self.collected_count_expr_map
                         .insert(new_plan.clone(), expr_result_map_for_count_bug);
@@ -569,7 +666,10 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 // outer rows, so this aggregate would see an empty input. Stop
                 // the rewrite here, since rebuilding the nodes above can fail
                 // with a schema error. See https://github.com/apache/datafusion/issues/26508
-                if self.pulled_up_scalar_agg {
+                if aggregate
+                    .input
+                    .exists(|node| Ok(self.grouped_scalar_aggs.contains(node)))?
+                {
                     self.can_pull_up = false;
                     return Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop));
                 }
@@ -645,6 +745,9 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     )?
                 };
 
+                let groups_a_scalar_agg =
+                    aggregate.group_expr.is_empty() && !missing_exprs.is_empty();
+
                 // if the original group expressions are empty, need to handle the Count bug
                 let mut expr_result_map_for_count_bug = HashMap::new();
                 if self.need_handle_count_bug
@@ -669,6 +772,9 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 let new_plan = LogicalPlanBuilder::from((*aggregate.input).clone())
                     .aggregate(missing_exprs, aggregate.aggr_expr.to_vec())?
                     .build()?;
+                if groups_a_scalar_agg {
+                    self.grouped_scalar_aggs.push(new_plan.clone());
+                }
                 if !expr_result_map_for_count_bug.is_empty() {
                     self.collected_count_expr_map
                         .insert(new_plan.clone(), expr_result_map_for_count_bug);
@@ -705,6 +811,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     self.collected_count_expr_map
                         .insert(new_plan.clone(), input_map.clone());
                 }
+                self.carry_unknown_on_empty(&alias.input, &new_plan);
 
                 if new_plan != plan {
                     Ok(Transformed::yes(new_plan))
@@ -719,6 +826,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     self.collected_count_expr_map
                         .insert(plan.clone(), input_map);
                 }
+                self.carry_unknown_on_empty(&limit.input, &plan);
                 Ok(Transformed::no(plan))
             }
             LogicalPlan::Window(window) => {
@@ -761,6 +869,13 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
 }
 
 impl PullUpCorrelatedExpr {
+    /// `plan` passes the columns of `input` through.
+    fn carry_unknown_on_empty(&mut self, input: &LogicalPlan, plan: &LogicalPlan) {
+        if let Some(unknown) = self.unknown_on_empty_map.get(input).cloned() {
+            self.unknown_on_empty_map.insert(plan.clone(), unknown);
+        }
+    }
+
     /// Keeps the correlated expressions below `plan` where they are. The caller
     /// then keeps the subquery correlated.
     fn stop_pull_up(&mut self, plan: LogicalPlan) -> Transformed<LogicalPlan> {
@@ -988,6 +1103,28 @@ fn correlated_inputs_are_preserved(join: &Join) -> bool {
         && (right_preserved || !holds_outer_reference(&join.right))
 }
 
+/// Whether an aggregate without GROUP BY in `plan` is over a correlated input.
+/// Like [`holds_outer_reference`], this does not descend into a
+/// [`LogicalPlan::Subquery`].
+fn holds_correlated_scalar_aggregate(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    plan.apply(|node| {
+        Ok(match node {
+            LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
+            LogicalPlan::Aggregate(aggregate)
+                if aggregate.group_expr.is_empty()
+                    && holds_outer_reference(&aggregate.input) =>
+            {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })
+    .expect("apply closure is infallible");
+    found
+}
+
 /// Whether `plan` or any of its inputs holds an outer reference of the scope
 /// being decorrelated. Like [`PullUpCorrelatedExpr`], this does not descend into
 /// a [`LogicalPlan::Subquery`], whose outer references belong to a nested
@@ -1100,8 +1237,55 @@ fn collides_with_existing(exprs: &[Expr], candidate: &Expr) -> bool {
         .any(|expr| expr.schema_name().to_string() == candidate_name)
 }
 
-fn can_pullup_over_aggregation(expr: &Expr) -> bool {
-    split_column_equality(expr).is_some()
+/// Whether an aggregate can be grouped by the subquery column of `expr` instead.
+/// A lossy cast matches several of those groups to one outer row.
+fn can_pullup_over_aggregation(expr: &Expr, schema: &DFSchema) -> bool {
+    let Some((column_side, _)) = split_column_equality(expr) else {
+        return false;
+    };
+    match column_side {
+        Expr::Cast(Cast { expr, field }) => expr
+            .get_type(schema)
+            .is_ok_and(|from| keeps_values_distinct(&from, field.data_type())),
+        _ => true,
+    }
+}
+
+/// [`is_injective_cast`], and the other casts that coercion of a join key adds.
+fn keeps_values_distinct(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    match (from, to) {
+        (Dictionary(_, value), to) => keeps_values_distinct(value, to),
+        (from, Dictionary(_, value)) => keeps_values_distinct(from, value),
+        (from, to) if from == to || is_injective_cast(from, to) => true,
+        (Utf8 | LargeUtf8 | Utf8View, Utf8 | LargeUtf8 | Utf8View)
+        | (Binary | LargeBinary | BinaryView, Binary | LargeBinary | BinaryView)
+        | (Int8 | Int16 | UInt8 | UInt16, Float32 | Float64)
+        | (Int32 | UInt32, Float64)
+        | (Float32, Float64)
+        | (Date32, Date64 | Timestamp(..)) => true,
+        (from, Utf8 | LargeUtf8 | Utf8View) => from.is_integer(),
+        // An overflow is an error or NULL, never another value.
+        (from, Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64) => {
+            from.is_integer()
+        }
+        (
+            from,
+            Decimal32(_, scale)
+            | Decimal64(_, scale)
+            | Decimal128(_, scale)
+            | Decimal256(_, scale),
+        ) => match from {
+            Decimal32(_, from)
+            | Decimal64(_, from)
+            | Decimal128(_, from)
+            | Decimal256(_, from) => from <= scale,
+            from => from.is_integer() && *scale >= 0,
+        },
+        (Timestamp(from, None), Timestamp(to, None))
+        | (Timestamp(from, Some(_)), Timestamp(to, Some(_))) => from <= to,
+        _ => false,
+    }
 }
 
 /// Whether partitioning by the columns of `expr` keeps the rows `expr` matches
@@ -1288,6 +1472,48 @@ fn agg_exprs_evaluation_result_on_empty_batch(
     Ok(())
 }
 
+/// Whether the `filters` keep the row a scalar aggregate gives over no rows,
+/// which has the known `values`. `None` if that is not known.
+fn keeps_empty_batch_row(
+    filters: &[Expr],
+    schema: &DFSchemaRef,
+    values: &ExprResultMap,
+) -> Result<Option<bool>> {
+    let info = SimplifyContext::builder()
+        .with_schema(Arc::clone(schema))
+        .build();
+    let simplifier = ExprSimplifier::new(info);
+    let mut keeps = Some(true);
+    for filter in filters {
+        let filter = filter
+            .clone()
+            .transform_up(|expr| match &expr {
+                Expr::Column(column) => Ok(match values.get(&column.name) {
+                    Some(value) => Transformed::yes(value.clone()),
+                    None => Transformed::no(expr),
+                }),
+                _ => Ok(Transformed::no(expr)),
+            })
+            .data()?;
+        match simplifier.simplify(filter)? {
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _) => {}
+            Expr::Literal(..) => return Ok(Some(false)),
+            _ => keeps = None,
+        }
+    }
+    Ok(keeps)
+}
+
+/// The name of `expr` in the output of its projection.
+fn output_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Alias(Alias { name, .. }) | Expr::Column(Column { name, .. }) => {
+            name.clone()
+        }
+        _ => expr.schema_name().to_string(),
+    }
+}
+
 fn proj_exprs_evaluation_result_on_empty_batch(
     proj_expr: &[Expr],
     schema: &DFSchemaRef,
@@ -1314,24 +1540,33 @@ fn proj_exprs_evaluation_result_on_empty_batch(
 
         // An expression that reads no column, like `1 AS x`, keeps its value
         // on an empty input, while the join that replaces the subquery gives
-        // it NULL for an outer row without a match.
-        let is_constant = !expr.any_column_refs() && !expr.contains_outer();
+        // it NULL for an outer row without a match. The other subqueries,
+        // a placeholder, a variable and an async call are left out.
+        let is_constant = !expr.any_column_refs()
+            && !expr.contains_outer()
+            && !expr
+                .exists(|e| {
+                    Ok(match e {
+                        Expr::ScalarSubquery(subquery) => {
+                            !subquery.outer_ref_columns.is_empty()
+                        }
+                        Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::SetComparison(_)
+                        | Expr::Placeholder(_)
+                        | Expr::ScalarVariable(..) => true,
+                        Expr::ScalarFunction(f) => f.func.as_async().is_some(),
+                        _ => false,
+                    })
+                })
+                .unwrap_or(true);
         if result_expr.ne(expr) || is_constant {
             let info = SimplifyContext::builder()
                 .with_schema(Arc::clone(schema))
                 .build();
             let simplifier = ExprSimplifier::new(info);
             let result_expr = simplifier.simplify(result_expr)?;
-            let expr_name = match expr {
-                Expr::Alias(Alias { name, .. }) => name.to_string(),
-                Expr::Column(Column {
-                    relation: _,
-                    name,
-                    spans: _,
-                }) => name.to_string(),
-                _ => expr.schema_name().to_string(),
-            };
-            expr_result_map_for_count_bug.insert(expr_name, result_expr);
+            expr_result_map_for_count_bug.insert(output_name(expr), result_expr);
         }
     }
     Ok(())
@@ -1407,7 +1642,6 @@ fn filter_exprs_evaluation_result_on_empty_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::DataType;
     use datafusion_expr::{col, out_ref_col};
 
     #[test]

@@ -16,7 +16,9 @@ use datafusion_expr::{Expr, Join, expr};
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
+use datafusion_common::{
+    Column, DFSchema, Result, ScalarValue, TableReference, plan_err,
+};
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, SubqueryAlias};
@@ -103,6 +105,26 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
 
+    // An outer row with no match would get NULL for an output whose value over
+    // no rows is not known.
+    if pull_up
+        .unknown_on_empty_map
+        .contains_key(&rewritten_subquery)
+    {
+        return plan_err!(
+            "Unsupported LATERAL subquery: an output's value for an outer row with no match cannot be computed"
+        );
+    }
+    // Nor can the join tell a row that the filter drops from one with no match.
+    if pull_up.pulled_up_scalar_agg
+        && (pull_up.filter_unknown_on_empty
+            || !pull_up.having_like_join_filters.is_empty())
+    {
+        return plan_err!(
+            "Unsupported LATERAL subquery: a HAVING or filter above its aggregate cannot be evaluated for an outer row with no match"
+        );
+    }
+
     // The correlation predicates (extracted from the subquery's WHERE) become
     // the rewritten join's ON clause. See below for discussion of how the
     // user's original ON clause is handled.
@@ -163,13 +185,15 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     }
 
     // Use a left join when the user wrote LEFT LATERAL or when a scalar
-    // aggregation was pulled up (preserves outer rows with no matches).
-    let join_type =
-        if original_join_type == JoinType::Left || pull_up.pulled_up_scalar_agg {
-            JoinType::Left
-        } else {
-            JoinType::Inner
-        };
+    // aggregation was pulled up (preserves outer rows with no matches), unless a
+    // HAVING drops the aggregate's row for them.
+    let join_type = if original_join_type == JoinType::Left
+        || (pull_up.pulled_up_scalar_agg && !pull_up.empty_row_rejected)
+    {
+        JoinType::Left
+    } else {
+        JoinType::Inner
+    };
 
     // The correlation predicates (extracted from the subquery's WHERE) are
     // turned into the rewritten join's ON clause. There are three cases that
