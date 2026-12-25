@@ -11,7 +11,7 @@ use arrow::array::{
     Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array, new_empty_array,
 };
 use arrow::compute::{TakeOptions, concat, concat_batches, take};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{FieldRef, SchemaRef};
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 
 /// A logically contiguous batch backed by a sequence of [`RecordBatch`]es
@@ -305,8 +305,8 @@ impl LogicalBatch {
 }
 
 /// Reads the columns of `batch` with `schema`, by position. A source can name its columns
-/// differently, but one with the name of another column shows that the order differs, and
-/// then neither the position nor the name is safe.
+/// differently, but one with the name and the type of another column shows that the order
+/// differs, and then neither the position nor the name is safe.
 fn with_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if batch.schema_ref() == schema {
         return Ok(batch);
@@ -317,7 +317,11 @@ fn with_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
         .iter()
         .zip(sent.fields().iter().zip(batch.columns()))
     {
-        if declared.name() != sent.name() && schema.index_of(sent.name()).is_ok() {
+        let is_another_column = |other: &FieldRef| {
+            other.name() == sent.name() && other.data_type() == sent.data_type()
+        };
+        if declared.name() != sent.name() && schema.fields().iter().any(is_another_column)
+        {
             return exec_err!(
                 "LogicalBatch input batch does not fit its schema: column '{}' is in the place of column '{}'",
                 sent.name(),
@@ -807,6 +811,17 @@ mod tests {
         }
         let renamed = schema(&[("remote_id", int, true), ("price", int, true)]);
         assert_eq!(build(&declared, renamed, columns())?.num_rows(), 1);
+
+        // The Int64 `id` cannot be the declared Int32 `id`, so the names differ and not the order.
+        let small = &DataType::Int32;
+        let declared = schema(&[("id", small, true), ("price", int, true)]);
+        for name in ["remote_id", "id"] {
+            let sent = schema(&[(name, small, true), ("id", int, true)]);
+            let columns = vec![Arc::new(Int32Array::from(vec![1])) as _, ints(vec![10])];
+            let batch = build(&declared, sent, columns)?;
+            assert_eq!(batch.schema(), declared);
+            assert_eq!(batch.num_rows(), 1);
+        }
         Ok(())
     }
 
