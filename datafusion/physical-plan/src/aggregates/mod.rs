@@ -1387,6 +1387,16 @@ impl AggregateExec {
             eq_properties.add_constants(new_constants)?;
         }
 
+        // The merge of spilled groups keeps only an order by group columns, see
+        // `spill_ordering`. A partial aggregate does not spill. Over an unbounded
+        // input the order stays declared, because a plan that sorts there can be
+        // impossible to run.
+        if *mode != AggregateMode::Partial && !input.boundedness().is_unbounded() {
+            let orderings = group_column_orderings(&eq_properties).collect::<Vec<_>>();
+            eq_properties.clear_orderings();
+            eq_properties.add_orderings(orderings);
+        }
+
         // Group by expression will be a distinct value after the aggregation.
         // Add it into the constraint set.
         let mut constraints = eq_properties.constraints().to_vec();
@@ -2802,6 +2812,27 @@ fn get_aggregate_expr_req(
     LexOrdering::new(sort_exprs)
 }
 
+/// The orderings of an aggregate's output, each as far as it consists of columns. Those
+/// are group keys, because an ordering of the input says nothing about the aggregates.
+fn group_column_orderings(
+    eq_properties: &EquivalenceProperties,
+) -> impl Iterator<Item = Vec<PhysicalSortExpr>> + '_ {
+    let eq_group = eq_properties.eq_group();
+    eq_properties.oeq_class().iter().map(move |ordering| {
+        eq_group
+            .normalize_sort_exprs(ordering.iter().cloned())
+            .map_while(|PhysicalSortExpr { expr, options }| {
+                if expr.is::<Column>() {
+                    return Some(PhysicalSortExpr { expr, options });
+                }
+                let equal_exprs = eq_group.get_equivalence_class(&expr)?;
+                let column = equal_exprs.iter().find(|expr| expr.is::<Column>())?;
+                Some(PhysicalSortExpr::new(Arc::clone(column), options))
+            })
+            .collect()
+    })
+}
+
 /// The order in which an aggregate writes and merges the groups that it spills.
 ///
 /// The merge of the spill files emits the groups, and the plan above relies on every
@@ -2816,25 +2847,7 @@ fn spill_ordering(
     input_order_mode: &InputOrderMode,
     group_schema: &Schema,
 ) -> Result<LexOrdering> {
-    let eq_properties = agg.cache.equivalence_properties();
-    let eq_group = eq_properties.eq_group();
-    let is_group_column = |expr: &Arc<dyn PhysicalExpr>| {
-        expr.downcast_ref::<Column>()
-            .is_some_and(|column| column.index() < group_schema.fields().len())
-    };
-    let declared = eq_properties.oeq_class().iter().flat_map(|ordering| {
-        eq_group
-            .normalize_sort_exprs(ordering.iter().cloned())
-            .map_while(|PhysicalSortExpr { expr, options }| {
-                if is_group_column(&expr) {
-                    return Some(PhysicalSortExpr { expr, options });
-                }
-                let equal_exprs = eq_group.get_equivalence_class(&expr)?;
-                let column = equal_exprs.iter().find(|expr| is_group_column(expr))?;
-                Some(PhysicalSortExpr::new(Arc::clone(column), options))
-            })
-    });
-
+    let declared = group_column_orderings(agg.cache.equivalence_properties());
     let ordered_indices: &[usize] = match input_order_mode {
         InputOrderMode::PartiallySorted(indices) => indices,
         InputOrderMode::Linear | InputOrderMode::Sorted => &[],
@@ -2852,7 +2865,7 @@ fn spill_ordering(
             PhysicalSortExpr::new(Arc::new(column), options)
         });
 
-    LexOrdering::new(declared.chain(group_columns))
+    LexOrdering::new(declared.flatten().chain(group_columns))
         .ok_or_else(|| internal_datafusion_err!("Spill expression is empty"))
 }
 
