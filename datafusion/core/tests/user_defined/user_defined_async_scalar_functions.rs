@@ -434,7 +434,8 @@ async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
                 let ColumnarValue::Scalar(value) = value else {
                     return exec_err!("describe_call: expected a constant");
                 };
-                text += &format!(",{value}");
+                text.push(',');
+                text.push_str(&value.to_string());
             }
             Ok(ColumnarValue::Scalar(ScalarValue::from(text)))
         }
