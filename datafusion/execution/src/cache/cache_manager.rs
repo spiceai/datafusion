@@ -24,6 +24,65 @@ pub const DEFAULT_FILE_STATISTICS_MEMORY_LIMIT: usize = 20 * 1024 * 1024; // 20M
 
 pub const DEFAULT_METADATA_CACHE_LIMIT: usize = 50 * 1024 * 1024; // 50M
 
+/// Helper function to normalize an optional string (treats empty strings as `None`).
+fn normalize_optional_string(opt: Option<&String>) -> Option<&str> {
+    opt.map(String::as_str).filter(|s| !s.is_empty())
+}
+
+/// Check if two [`ObjectMeta`] represent the same file version.
+///
+/// Returns `true` if the files are considered the same version, `false` otherwise.
+///
+/// Unlike a plain `size` + `last_modified` comparison, this also takes the
+/// object `version` and `e_tag` into account, which is required to correctly
+/// invalidate cache entries for versioned object stores (e.g. S3 with object
+/// versioning enabled) where a new version of an object can share the same size
+/// and last-modified timestamp.
+///
+/// Logic (in priority order):
+/// - If `version` is present (non-empty) in BOTH, it is authoritative: same file
+///   iff the versions are equal. A difference in `e_tag` presence/value is
+///   ignored in this case, because the object store has already told us the
+///   definitive version identity.
+/// - Otherwise, if `version` presence differs (one side has it, the other does
+///   not) -> different file (one read saw a versioned object, the other didn't).
+/// - Otherwise (neither side has a usable `version`), fall back to `e_tag`:
+///     - both present and equal -> same file
+///     - both present and different -> different file
+///     - presence differs -> different file
+/// - If neither `version` nor `e_tag` is available on either side -> same file
+///   (no versioning information to distinguish them).
+///
+/// Empty strings are normalized to "absent" (see [`normalize_optional_string`]).
+pub(crate) fn is_same_file_version(cached: &ObjectMeta, current: &ObjectMeta) -> bool {
+    let cached_version = normalize_optional_string(cached.version.as_ref());
+    let current_version = normalize_optional_string(current.version.as_ref());
+    let cached_etag = normalize_optional_string(cached.e_tag.as_ref());
+    let current_etag = normalize_optional_string(current.e_tag.as_ref());
+
+    // `version`, when present on BOTH sides, is authoritative and decides on its
+    // own. e_tag presence/value differences must not force invalidation here.
+    if let (Some(cv), Some(curv)) = (cached_version, current_version) {
+        return cv == curv;
+    }
+
+    // `version` could not decide. If its presence differs, the two reads
+    // disagree on whether the object is versioned -> treat as different files.
+    if cached_version.is_some() != current_version.is_some() {
+        return false;
+    }
+
+    // Neither side has a usable `version`; fall back to `e_tag` semantics.
+    match (cached_etag, current_etag) {
+        // Both present: same file iff the e_tags match.
+        (Some(ce), Some(cure)) => ce == cure,
+        // e_tag presence differs -> different files.
+        (Some(_), None) | (None, Some(_)) => false,
+        // No versioning information available at all -> consider same file.
+        (None, None) => true,
+    }
+}
+
 /// A cache for file statistics and orderings.
 ///
 /// This cache stores [`CachedFileMetadata`] which includes:
@@ -110,7 +169,8 @@ impl CachedFileMetadata {
 
     /// Check if this cached entry is still valid for the given metadata.
     ///
-    /// Returns true if the file size, last modified time, and schema match.
+    /// Returns true if the file size, last modified time, object version
+    /// (`version` / `e_tag`), and schema all match.
     pub fn is_valid_for(
         &self,
         current_meta: &ObjectMeta,
@@ -118,6 +178,7 @@ impl CachedFileMetadata {
     ) -> bool {
         self.meta.size == current_meta.size
             && self.meta.last_modified == current_meta.last_modified
+            && is_same_file_version(&self.meta, current_meta)
             && (Arc::ptr_eq(&self.schema_fingerprint, current_schema_fingerprint)
                 || self.schema_fingerprint.as_ref()
                     == current_schema_fingerprint.as_ref())
@@ -268,9 +329,13 @@ impl CachedFileMetadataEntry {
     }
 
     /// Check if this cached entry is still valid for the given metadata.
+    ///
+    /// Returns true if the file size, last modified time, and object version
+    /// (`version` / `e_tag`) all match.
     pub fn is_valid_for(&self, current_meta: &ObjectMeta) -> bool {
         self.meta.size == current_meta.size
             && self.meta.last_modified == current_meta.last_modified
+            && is_same_file_version(&self.meta, current_meta)
     }
 }
 
@@ -499,6 +564,107 @@ impl CacheManagerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
+
+    /// Build an [`ObjectMeta`] with the given optional `version` and `e_tag`.
+    /// Empty strings are passed through verbatim to exercise the empty-string
+    /// normalization in [`is_same_file_version`].
+    fn meta_with_version_etag(version: Option<&str>, e_tag: Option<&str>) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from("test"),
+            last_modified: DateTime::parse_from_rfc3339("2022-09-27T22:36:00+02:00")
+                .unwrap()
+                .into(),
+            size: 1024,
+            e_tag: e_tag.map(str::to_string),
+            version: version.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn test_is_same_file_version_both_none() {
+        // No versioning info on either side -> same file.
+        let cached = meta_with_version_etag(None, None);
+        let current = meta_with_version_etag(None, None);
+        assert!(is_same_file_version(&cached, &current));
+    }
+
+    #[test]
+    fn test_is_same_file_version_empty_string_normalization() {
+        // Empty strings are treated as absent, so empty/None on both sides ->
+        // same file (no versioning info), and empty == None is indistinguishable.
+        let cached = meta_with_version_etag(Some(""), Some(""));
+        let current = meta_with_version_etag(None, None);
+        assert!(is_same_file_version(&cached, &current));
+
+        // An empty `version` must not be treated as an authoritative match
+        // against a real version; it normalizes to "absent" and the present
+        // version on the other side forces a difference.
+        let cached_empty = meta_with_version_etag(Some(""), None);
+        let current_v = meta_with_version_etag(Some("v2"), None);
+        assert!(!is_same_file_version(&cached_empty, &current_v));
+    }
+
+    #[test]
+    fn test_is_same_file_version_version_match_etag_one_side() {
+        // Versions present and equal on both sides: `version` is authoritative,
+        // so e_tag presence differing on one side must NOT force invalidation.
+        let cached = meta_with_version_etag(Some("v1"), None);
+        let current = meta_with_version_etag(Some("v1"), Some("etag-current"));
+        assert!(is_same_file_version(&cached, &current));
+
+        let cached = meta_with_version_etag(Some("v1"), Some("etag-cached"));
+        let current = meta_with_version_etag(Some("v1"), None);
+        assert!(is_same_file_version(&cached, &current));
+
+        // Versions present and equal but e_tags differ on both sides ->
+        // still the same file (version wins over a stale/changed e_tag).
+        let cached = meta_with_version_etag(Some("v1"), Some("etag-a"));
+        let current = meta_with_version_etag(Some("v1"), Some("etag-b"));
+        assert!(is_same_file_version(&cached, &current));
+    }
+
+    #[test]
+    fn test_is_same_file_version_version_mismatch() {
+        // Versions present on both sides but different -> different file,
+        // regardless of e_tag.
+        let cached = meta_with_version_etag(Some("v1"), Some("same-etag"));
+        let current = meta_with_version_etag(Some("v2"), Some("same-etag"));
+        assert!(!is_same_file_version(&cached, &current));
+    }
+
+    #[test]
+    fn test_is_same_file_version_version_presence_differs() {
+        // `version` present on one side only -> different file (the reads
+        // disagree on whether the object is versioned).
+        let cached = meta_with_version_etag(Some("v1"), None);
+        let current = meta_with_version_etag(None, None);
+        assert!(!is_same_file_version(&cached, &current));
+
+        // Even with a matching e_tag, a one-sided version still invalidates.
+        let cached = meta_with_version_etag(Some("v1"), Some("etag"));
+        let current = meta_with_version_etag(None, Some("etag"));
+        assert!(!is_same_file_version(&cached, &current));
+    }
+
+    #[test]
+    fn test_is_same_file_version_etag_only() {
+        // No versions on either side: fall back to e_tag.
+        // Matching e_tag -> same file.
+        let cached = meta_with_version_etag(None, Some("etag-1"));
+        let current = meta_with_version_etag(None, Some("etag-1"));
+        assert!(is_same_file_version(&cached, &current));
+
+        // Mismatched e_tag with no versions -> different file.
+        let cached = meta_with_version_etag(None, Some("etag-1"));
+        let current = meta_with_version_etag(None, Some("etag-2"));
+        assert!(!is_same_file_version(&cached, &current));
+
+        // e_tag presence differs (no versions) -> different file.
+        let cached = meta_with_version_etag(None, Some("etag-1"));
+        let current = meta_with_version_etag(None, None);
+        assert!(!is_same_file_version(&cached, &current));
+    }
 
     /// Test to verify that TTL is preserved when not explicitly set in config.
     /// This fixes issue #19396 where TTL was being unset from DefaultListFilesCache
