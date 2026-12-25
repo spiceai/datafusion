@@ -212,6 +212,10 @@ tokio-util = "0.7"
 url = "2.5.7"
 uuid = "1.23"
 zstd = { version = "0.14", default-features = false }
+# TEMPORARY: the head of https://github.com/spiceai/vortex/pull/123. Repin both to
+# the merged commit.
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches
+vortex-datafusion = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches
 
 # Keep this list sorted alphabetically.
 # See https://github.com/apache/datafusion/issues/18467 for the ongoing effort of
@@ -413,3 +417,41 @@ incremental = false
 [profile.ci-bench]
 inherits = "ci"
 opt-level = 1
+
+[patch.crates-io]
+arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }        # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }  # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-avro = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }   # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-array = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }  # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-buffer = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" } # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-cast = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }   # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-csv = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }    # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-data = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }   # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-flight = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" } # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-ipc = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }    # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-json = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }   # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-ord = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }    # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-row = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }    # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-schema = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" } # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" } # branch: spiceai-60-patches (arrow 60.2.0)
+arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" } # branch: spiceai-60-patches (arrow 60.2.0)
+parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }      # branch: spiceai-60-patches (arrow 60.2.0)
+
+# Patch datafusion crates so vortex-datafusion uses our local workspace versions
+datafusion = { path = "datafusion/core" }
+datafusion-catalog = { path = "datafusion/catalog" }
+datafusion-catalog-listing = { path = "datafusion/catalog-listing" }
+datafusion-common = { path = "datafusion/common" }
+datafusion-common-runtime = { path = "datafusion/common-runtime" }
+datafusion-datasource = { path = "datafusion/datasource" }
+datafusion-datasource-parquet = { path = "datafusion/datasource-parquet" }
+datafusion-execution = { path = "datafusion/execution" }
+datafusion-expr = { path = "datafusion/expr" }
+datafusion-expr-common = { path = "datafusion/expr-common" }
+datafusion-functions = { path = "datafusion/functions" }
+datafusion-functions-nested = { path = "datafusion/functions-nested" }
+datafusion-physical-expr = { path = "datafusion/physical-expr" }
+datafusion-physical-expr-common = { path = "datafusion/physical-expr-common" }
+datafusion-physical-expr-adapter = { path = "datafusion/physical-expr-adapter" }
+datafusion-physical-plan = { path = "datafusion/physical-plan" }
+datafusion-pruning = { path = "datafusion/pruning" }
