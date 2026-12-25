@@ -170,7 +170,13 @@ where
         }
         let new_val = self.batch.value(row_idx);
         let worst_val = self.heap.worst_val().expect("Missing root");
-        (!self.desc && new_val > *worst_val) || (self.desc && new_val < *worst_val)
+        // Must be the order that the heap keeps: `<` and `>` are false for a NaN
+        let worse = if self.desc {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        new_val.comp(worst_val) == worse
     }
 
     fn worst_map_idx(&self) -> usize {
@@ -294,7 +300,7 @@ impl<VAL: ValueType> TopKHeap<VAL> {
             desc,
             capacity: limit,
             len: 0,
-            heap: (0..=limit).map(|_| HeapItem::default()).collect::<Vec<_>>(),
+            heap: Vec::new(),
         }
     }
 
@@ -304,7 +310,7 @@ impl<VAL: ValueType> TopKHeap<VAL> {
     }
 
     pub fn worst_map_idx(&self) -> usize {
-        self.heap[0].map_idx().unwrap_or(0)
+        self.heap.first().and_then(HeapItem::map_idx).unwrap_or(0)
     }
 
     pub fn is_full(&self) -> bool {
@@ -334,6 +340,9 @@ impl<VAL: ValueType> TopKHeap<VAL> {
     where
         Q: ToOwned<Owned = VAL> + ?Sized,
     {
+        if self.len == self.heap.len() {
+            self.heap.push(HeapItem::default());
+        }
         let hi = &mut self.heap[self.len];
         debug_assert!(hi.is_vacant());
         hi.map_idx = map_idx;
@@ -614,9 +623,38 @@ pub fn new_heap(
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::Float64Array;
+    use arrow::compute::cast;
     use insta::assert_snapshot;
 
     use super::*;
+
+    #[test]
+    fn should_admit_floats_by_total_order() -> Result<()> {
+        let ordered = Float64Array::from(vec![-0.0, 0.0, 1.0, f64::INFINITY, f64::NAN]);
+        for data_type in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let vals = cast(&ordered, &data_type)?;
+            for low in 0..vals.len() - 1 {
+                for (desc, best, worst) in [(false, low, low + 1), (true, low + 1, low)] {
+                    for (kept, new, is_worse) in [
+                        (best, worst, true),
+                        (worst, best, false),
+                        (best, best, false),
+                    ] {
+                        let mut heap = new_heap(1, desc, data_type.clone())?;
+                        heap.set_batch(Arc::clone(&vals));
+                        heap.insert(kept, 0, &mut vec![]);
+                        assert_eq!(
+                            heap.is_worse(new),
+                            is_worse,
+                            "{data_type} desc={desc}: row {new} into a heap of row {kept}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn should_append() -> Result<()> {
@@ -626,6 +664,28 @@ mod tests {
 
         let actual = heap.to_string();
         assert_snapshot!(actual, @"val=1 idx=0, bucket=1");
+
+        Ok(())
+    }
+
+    #[test]
+    fn should_grow_heap_lazily_for_large_limit() -> Result<()> {
+        let mut map = vec![];
+        let mut heap = TopKHeap::new(usize::MAX, false);
+        assert_eq!(heap.heap.capacity(), 0);
+
+        for val in [3, 1, 2] {
+            heap.append_or_replace(&val, val as usize, &mut map);
+        }
+        assert!(!heap.is_full());
+        let (vals, map_idxs) = heap.drain();
+        assert_eq!(vals, vec![1, 2, 3]);
+        assert_eq!(map_idxs, vec![1, 2, 3]);
+
+        // Slots freed by draining are reused
+        heap.append_or_replace(&5, 5, &mut map);
+        let (vals, _) = heap.drain();
+        assert_eq!(vals, vec![5]);
 
         Ok(())
     }

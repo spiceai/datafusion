@@ -34,7 +34,7 @@ impl PriorityMap {
             map: new_hash_table(capacity, key_type)?,
             heap: new_heap(capacity, descending, val_type)?,
             capacity,
-            mapper: Vec::with_capacity(capacity),
+            mapper: Vec::new(),
             null_count: 0,
         })
     }
@@ -79,7 +79,10 @@ impl PriorityMap {
         // TODO: do debug_assert instead?
         // valued groups are capped at `capacity`; up to `capacity` additional
         // all-NULL groups may be tracked alongside them
-        assert!(self.map.len() <= 2 * self.capacity, "Overflow");
+        assert!(
+            self.map.len() <= self.capacity.saturating_mul(2),
+            "Overflow"
+        );
     }
 
     fn insert_eligible(&mut self, row_idx: usize) -> Result<()> {
@@ -650,6 +653,23 @@ mod tests {
         +----------+--------------+
         "
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn should_track_null_and_valued_groups_with_max_limit() -> Result<()> {
+        let ids: ArrayRef = Arc::new(StringArray::from(vec!["1", "2"]));
+        let vals: ArrayRef = Arc::new(Int64Array::from(vec![None, Some(7)]));
+        let mut agg =
+            PriorityMap::new(DataType::Utf8, DataType::Int64, usize::MAX, false)?;
+        agg.set_batch(ids, vals);
+        agg.insert_null(0);
+        agg.insert_with_null_groups(1)?;
+
+        let cols = agg.emit()?;
+        let batch = RecordBatch::try_new(test_schema(), cols)?;
+        assert_eq!(batch.num_rows(), 2);
 
         Ok(())
     }

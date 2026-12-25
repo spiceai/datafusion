@@ -1042,7 +1042,13 @@ impl AggregateExec {
 
         // Grouping sets can change group keys. PartialReduce combines intermediate
         // states without using group boundaries to recognize completed groups.
-        if group_by.has_grouping_set() || mode == AggregateMode::PartialReduce {
+        // The exception is a single set over an unbounded input, which can only be
+        // emitted in order. It has every key, so it does not interleave its groups.
+        let is_single_unbounded_set = input.boundedness().is_unbounded()
+            && !group_by.expr.is_empty()
+            && group_by.groups == [vec![false; group_by.expr.len()]];
+        let ignore_input_order = group_by.has_grouping_set() && !is_single_unbounded_set;
+        if ignore_input_order || mode == AggregateMode::PartialReduce {
             group_clustering_mode = GroupClusteringMode::None;
         }
 
@@ -1050,7 +1056,7 @@ impl AggregateExec {
         let group_expr_mapping =
             ProjectionMapping::try_new(group_by.expr.clone(), &input.schema())?;
 
-        let cache = if group_by.has_grouping_set() {
+        let cache = if ignore_input_order {
             Self::compute_grouping_set_properties(&input, Arc::clone(&schema))
         } else {
             Self::compute_properties(
@@ -1599,12 +1605,18 @@ impl AggregateExec {
 
             for (idx, (expr, _)) in self.group_by().expr.iter().enumerate() {
                 if let Some(col) = expr.downcast_ref::<Column>() {
-                    let child_col_stats =
-                        &child_statistics.column_statistics[col.index()];
-                    column_statistics[idx].max_value = child_col_stats.max_value.clone();
-                    column_statistics[idx].min_value = child_col_stats.min_value.clone();
-                    column_statistics[idx].distinct_count =
-                        child_col_stats.distinct_count;
+                    // Guard against group-by column indices that fall beyond the
+                    // child statistics width (e.g. Spice metadata/partition columns).
+                    if let Some(child_col_stats) =
+                        child_statistics.column_statistics.get(col.index())
+                    {
+                        column_statistics[idx].max_value =
+                            child_col_stats.max_value.clone();
+                        column_statistics[idx].min_value =
+                            child_col_stats.min_value.clone();
+                        column_statistics[idx].distinct_count =
+                            child_col_stats.distinct_count;
+                    }
                 }
             }
 
@@ -6164,6 +6176,100 @@ mod tests {
         let finite_memory_task_ctx = new_finite_memory_migrated_hash_ctx(2, 1024 * 1024)?;
         let stream = final_aggregate.execute_typed(0, &finite_memory_task_ctx)?;
         assert!(matches!(stream, StreamType::ClusteredFinalAggregate(_)));
+
+        Ok(())
+    }
+
+    /// Groups left at end of input are emitted in `batch_size` slices of one
+    /// materialized output, by both the ordered partial and final streams.
+    #[tokio::test]
+    async fn ordered_aggregate_drains_remaining_groups_in_batch_size_slices() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sort_col", DataType::Int32, false),
+            Field::new("group_col", DataType::Int32, false),
+            Field::new("value_col", DataType::Int64, false),
+        ]));
+        let n = 10;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1; n])),
+                Arc::new(Int32Array::from((0..n as i32).rev().collect::<Vec<_>>())),
+                Arc::new(Int64Array::from((0..n as i64).collect::<Vec<_>>())),
+            ],
+        )?;
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+            Column::new("sort_col", 0),
+        ))])
+        .unwrap();
+        let input = TestMemoryExec::try_new(&[vec![batch]], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![ordering.clone()])?;
+        let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+
+        let group_by = PhysicalGroupBy::new_single(vec![
+            (col("sort_col", &schema)?, "sort_col".to_string()),
+            (col("group_col", &schema)?, "group_col".to_string()),
+        ]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("value_col", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum_value")
+                .build()?,
+        )];
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            aggr_expr.clone(),
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+        assert!(matches!(
+            partial.group_clustering_mode(),
+            GroupClusteringMode::Partial(_)
+        ));
+
+        let task_ctx = new_migrated_hash_ctx(3);
+        let stream = partial.execute_typed(0, &task_ctx)?;
+        assert!(matches!(stream, StreamType::ClusteredPartialAggregate(_)));
+        let partial_output = collect(stream.into()).await?;
+        let sizes: Vec<_> = partial_output.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(sizes, vec![3, 3, 3, 1]);
+
+        let final_input =
+            TestMemoryExec::try_new(&[partial_output], partial.schema(), None)?
+                .try_with_sort_information(vec![ordering])?;
+        let final_input = Arc::new(TestMemoryExec::update_cache(&Arc::new(final_input)));
+        let final_aggregate = AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            aggr_expr,
+            vec![None],
+            final_input,
+            Arc::clone(&schema),
+        )?;
+        let stream = final_aggregate.execute_typed(0, &task_ctx)?;
+        assert!(matches!(stream, StreamType::ClusteredFinalAggregate(_)));
+        let output = collect(stream.into()).await?;
+        let sizes: Vec<_> = output.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(sizes, vec![3, 3, 3, 1]);
+        assert_snapshot!(batches_to_sort_string(&output), @r"
++----------+-----------+-----------+
+| sort_col | group_col | sum_value |
++----------+-----------+-----------+
+| 1        | 0         | 9         |
+| 1        | 1         | 8         |
+| 1        | 2         | 7         |
+| 1        | 3         | 6         |
+| 1        | 4         | 5         |
+| 1        | 5         | 4         |
+| 1        | 6         | 3         |
+| 1        | 7         | 2         |
+| 1        | 8         | 1         |
+| 1        | 9         | 0         |
++----------+-----------+-----------+
+");
 
         Ok(())
     }

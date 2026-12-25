@@ -11,6 +11,7 @@ mod clustered;
 mod dictionary;
 mod fixed_size_binary;
 mod list;
+pub(crate) mod packed;
 pub(super) use clustered::GroupValuesClustered;
 pub mod primitive;
 pub mod row_backed;
@@ -193,13 +194,6 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
     ///   `latest group index -> older group index -> even older group index -> ...`
     group_index_lists: Vec<Vec<usize>>,
 
-    /// When emitting first n, we need to decrease/erase group indices in
-    /// `map` and `group_index_lists`.
-    ///
-    /// This buffer is used to temporarily store the remaining group indices in
-    /// a specific list in `group_index_lists`.
-    emit_group_index_list_buffer: Vec<usize>,
-
     /// Buffers for `vectorized_append` and `vectorized_equal_to`
     vectorized_operation_buffers: VectorizedOperationBuffers,
 
@@ -292,7 +286,6 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             schema,
             map,
             group_index_lists: Vec::new(),
-            emit_group_index_list_buffer: Vec::new(),
             vectorized_operation_buffers: VectorizedOperationBuffers::default(),
             map_size: 0,
             group_values,
@@ -1087,7 +1080,6 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
             + group_values_size
             + self.map_size
             + group_index_lists_size
-            + self.emit_group_index_list_buffer.allocated_size()
             + self.vectorized_operation_buffers.size()
             + self.hashes_buffer.allocated_size()
     }
@@ -1127,47 +1119,48 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                     .iter_mut()
                     .map(|v| v.take_n(n))
                     .collect::<Vec<_>>();
-                let mut next_new_list_offset = 0;
+                // The table is visited in bucket order, not in the order its
+                // lists were made, so the kept lists move to a new vector
+                // rather than over lists other buckets have yet to read.
+                let mut old_group_index_lists = mem::take(&mut self.group_index_lists);
+                let group_index_lists = &mut self.group_index_lists;
 
                 self.map.retain(|(_exist_hash, group_idx_view)| {
                     // In non-streaming case, we need to check if the `group index view`
                     // is `inlined` or `non-inlined`
                     if !STREAMING && group_idx_view.is_non_inlined() {
-                        // Non-inlined case
-                        // We take `group_index_list` from `old_group_index_lists`
-
-                        // list_offset is incrementally
-                        self.emit_group_index_list_buffer.clear();
+                        // Non-inlined case: keep the indices at or after `n`,
+                        // shifted down by `n`
                         let list_offset = group_idx_view.value() as usize;
-                        for group_index in self.group_index_lists[list_offset].iter() {
-                            if let Some(remaining) = group_index.checked_sub(n) {
-                                self.emit_group_index_list_buffer.push(remaining);
+                        let group_index_list = &mut old_group_index_lists[list_offset];
+                        group_index_list.retain_mut(|group_index| {
+                            match group_index.checked_sub(n) {
+                                Some(remaining) => {
+                                    *group_index = remaining;
+                                    true
+                                }
+                                None => false,
                             }
-                        }
+                        });
 
                         // The possible results:
-                        //   - `new_group_index_list` is empty, we should erase this bucket
-                        //   - only one value in `new_group_index_list`, switch the `view` to `inlined`
-                        //   - still multiple values in `new_group_index_list`, build and set the new `unlined view`
-                        if self.emit_group_index_list_buffer.is_empty() {
-                            false
-                        } else if self.emit_group_index_list_buffer.len() == 1 {
-                            let group_index =
-                                self.emit_group_index_list_buffer.first().unwrap();
-                            *group_idx_view =
-                                GroupIndexView::new_inlined(*group_index as u64);
-                            true
-                        } else {
-                            let group_index_list =
-                                &mut self.group_index_lists[next_new_list_offset];
-                            group_index_list.clear();
-                            group_index_list
-                                .extend(self.emit_group_index_list_buffer.iter());
-                            *group_idx_view = GroupIndexView::new_non_inlined(
-                                next_new_list_offset as u64,
-                            );
-                            next_new_list_offset += 1;
-                            true
+                        //   - the list is empty, we should erase this bucket
+                        //   - only one index is left, switch the `view` to `inlined`
+                        //   - still multiple indices, move the list and point the `non-inlined view` at it
+                        match group_index_list.as_slice() {
+                            [] => false,
+                            [group_index] => {
+                                *group_idx_view =
+                                    GroupIndexView::new_inlined(*group_index as u64);
+                                true
+                            }
+                            _ => {
+                                *group_idx_view = GroupIndexView::new_non_inlined(
+                                    group_index_lists.len() as u64,
+                                );
+                                group_index_lists.push(mem::take(group_index_list));
+                                true
+                            }
                         }
                     } else {
                         // In `streaming case`, the `group index view` is ensured to be `inlined`
@@ -1186,10 +1179,6 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                         }
                     }
                 });
-
-                if !STREAMING {
-                    self.group_index_lists.truncate(next_new_list_offset);
-                }
 
                 output
             }
@@ -1229,8 +1218,6 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         self.hashes_buffer.clear();
         self.hashes_buffer.shrink_to_fit();
         if !STREAMING {
-            self.emit_group_index_list_buffer.clear();
-            self.emit_group_index_list_buffer.shrink_to_fit();
             self.vectorized_operation_buffers.clear_shrink(0);
         }
     }
@@ -1252,8 +1239,6 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         if !STREAMING {
             self.group_index_lists.clear();
             self.group_index_lists.shrink_to(num_rows);
-            self.emit_group_index_list_buffer.clear();
-            self.emit_group_index_list_buffer.shrink_to(num_rows);
             self.vectorized_operation_buffers.clear_shrink(num_rows);
         }
     }
@@ -1345,7 +1330,6 @@ mod tests {
         insert_non_inline_group_index_view(&mut group_values, u64::MAX, vec![1, 2]);
         group_values.emit(EmitTo::First(1))?;
         assert!(!group_values.group_index_lists.is_empty());
-        assert!(group_values.emit_group_index_list_buffer.capacity() > 0);
         assert!(group_values.size() > baseline);
 
         let input: ArrayRef = Arc::new(Int32Array::from_iter_values(0..32));
@@ -1369,7 +1353,6 @@ mod tests {
         buffers.equal_to_group_indices.push(0);
         buffers.equal_to_results.append(true);
         buffers.remaining_row_indices.push(0);
-        group_values.emit_group_index_list_buffer.push(0);
 
         assert!(group_values.size() > baseline);
         group_values.clear_shrink(0);
@@ -2207,6 +2190,85 @@ mod tests {
 
         assert_eq!(actual_batch.num_rows(), expected_batch.num_rows());
         check_result(&actual_batch, &expected_batch);
+    }
+
+    /// Keys of nullable columns whose values differ only in which column is
+    /// null share hashes, so the vectorized table chains their groups in lists.
+    /// `EmitTo::First(n)` must keep every group that stays findable: afterwards
+    /// a row of a kept group must get that group's index, never a new one.
+    #[test]
+    fn emit_first_keeps_groups_that_share_a_hash() {
+        use datafusion_common::ScalarValue;
+
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % n
+            }
+        }
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+            Field::new("c", DataType::Int64, true),
+        ]));
+        for seed in 1..=50u64 {
+            let mut rng = Rng(seed);
+            let mut group_values =
+                GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).unwrap();
+            // Each kept group's key, by group index.
+            let mut groups: Vec<Vec<ScalarValue>> = vec![];
+            for step in 0..30 {
+                let rows = rng.below(200) as usize;
+                let cols: Vec<ArrayRef> = (0..3)
+                    .map(|_| {
+                        Arc::new(Int64Array::from_iter((0..rows).map(|_| {
+                            match rng.below(3) {
+                                0 => None,
+                                v => Some(v as i64),
+                            }
+                        }))) as ArrayRef
+                    })
+                    .collect();
+                let mut ids = vec![];
+                group_values.intern(&cols, &mut ids).unwrap();
+                let old = groups.len();
+                let mut new: HashMap<usize, Vec<ScalarValue>> = HashMap::new();
+                for (row, &id) in ids.iter().enumerate() {
+                    let key: Vec<ScalarValue> = cols
+                        .iter()
+                        .map(|c| ScalarValue::try_from_array(c, row).unwrap())
+                        .collect();
+                    if let Some(existing) = groups.iter().position(|g| *g == key) {
+                        assert_eq!(
+                            id, existing,
+                            "seed {seed} step {step}: kept group {key:?} got a new index"
+                        );
+                    } else {
+                        assert!(id >= old, "seed {seed} step {step}: {key:?}");
+                        assert_eq!(new.entry(id).or_insert_with(|| key.clone()), &key);
+                    }
+                }
+                for id in old..old + new.len() {
+                    groups.push(new.remove(&id).unwrap());
+                }
+                assert_eq!(group_values.len(), groups.len());
+                if !groups.is_empty() && rng.below(4) == 0 {
+                    let n = 1 + rng.below(groups.len() as u64) as usize;
+                    let emitted = group_values.emit(EmitTo::First(n)).unwrap();
+                    for (row, key) in groups.drain(..n).enumerate() {
+                        let got: Vec<ScalarValue> = emitted
+                            .iter()
+                            .map(|c| ScalarValue::try_from_array(c, row).unwrap())
+                            .collect();
+                        assert_eq!(got, key, "seed {seed} step {step}: emitted group");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
