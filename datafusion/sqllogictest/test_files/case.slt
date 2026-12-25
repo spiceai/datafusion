@@ -1379,3 +1379,204 @@ DROP TABLE case_outer;
 
 statement ok
 DROP TABLE case_inner;
+
+# A CASE in or above a join has no guard, so that an equality in it is a join key
+statement ok
+CREATE TABLE guarded_l(id INT, ok BOOLEAN, s VARCHAR) AS VALUES (1, true, '1'), (2, false, 'abc'), (3, NULL, 'abc'), (4, true, NULL), (5, true, '2'), (6, false, '1');
+
+statement ok
+CREATE TABLE guarded_r(k INT, used BOOLEAN) AS VALUES (1, true), (2, false), (3, true), (NULL, true);
+
+query TT
+EXPLAIN SELECT id, k FROM (SELECT * FROM guarded_l, guarded_r) t WHERE CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+logical_plan
+01)SubqueryAlias: t
+02)--Projection: guarded_l.id, guarded_r.k
+03)----Inner Join: CAST(guarded_l.s AS Int32) = guarded_r.k
+04)------Projection: guarded_l.id, guarded_l.s
+05)--------Filter: guarded_l.ok IS NOT DISTINCT FROM Boolean(true)
+06)----------TableScan: guarded_l projection=[id, ok, s]
+07)------TableScan: guarded_r projection=[k]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(CAST(guarded_l.s AS Int32)@2, k@0)], projection=[id@0, k@3]
+02)--CoalescePartitionsExec
+03)----ProjectionExec: expr=[id@0 as id, s@1 as s, CAST(s@1 AS Int32) as CAST(guarded_l.s AS Int32)]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------FilterExec: ok@1 IS NOT DISTINCT FROM true, projection=[id@0, s@2]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT id, k FROM (SELECT * FROM guarded_l, guarded_r) t WHERE CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+1 1
+5 2
+
+query II rowsort
+SELECT id, k FROM (SELECT * FROM guarded_r, guarded_l) t WHERE CASE WHEN ok THEN k = CAST(s AS INT) ELSE false END;
+----
+1 1
+5 2
+
+# With an empty side the join does not evaluate the key of the other side
+query TT
+EXPLAIN SELECT id, k FROM (SELECT * FROM guarded_l, guarded_r WHERE k > 5) t WHERE CASE WHEN ok AND used THEN CAST(s AS INT) = k ELSE false END;
+----
+logical_plan
+01)SubqueryAlias: t
+02)--Projection: guarded_l.id, guarded_r.k
+03)----Inner Join: CAST(guarded_l.s AS Int32) = guarded_r.k Filter: (guarded_l.ok AND guarded_r.used) IS NOT DISTINCT FROM Boolean(true)
+04)------TableScan: guarded_l projection=[id, ok, s]
+05)------Filter: guarded_r.k > Int32(5)
+06)--------TableScan: guarded_r projection=[k, used]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(k@0, CAST(guarded_l.s AS Int32)@3)], filter=(ok@0 AND used@1) IS NOT DISTINCT FROM true, projection=[id@2, k@0]
+02)--FilterExec: k@0 > 5
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--ProjectionExec: expr=[id@0 as id, ok@1 as ok, s@2 as s, CAST(s@2 AS Int32) as CAST(guarded_l.s AS Int32)]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II
+SELECT id, k FROM (SELECT * FROM guarded_l, guarded_r WHERE k > 5) t WHERE CASE WHEN ok AND used THEN CAST(s AS INT) = k ELSE false END;
+----
+
+# IS NOT DISTINCT FROM is a key, too
+query TT
+EXPLAIN SELECT id, k FROM (SELECT * FROM guarded_l, guarded_r) t WHERE CASE WHEN ok THEN CAST(s AS INT) IS NOT DISTINCT FROM k ELSE false END;
+----
+logical_plan
+01)SubqueryAlias: t
+02)--Projection: guarded_l.id, guarded_r.k
+03)----Inner Join: CAST(guarded_l.s AS Int32) = guarded_r.k
+04)------Projection: guarded_l.id, guarded_l.s
+05)--------Filter: guarded_l.ok IS NOT DISTINCT FROM Boolean(true)
+06)----------TableScan: guarded_l projection=[id, ok, s]
+07)------TableScan: guarded_r projection=[k]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(CAST(guarded_l.s AS Int32)@2, k@0)], projection=[id@0, k@3], NullsEqual: true
+02)--CoalescePartitionsExec
+03)----ProjectionExec: expr=[id@0 as id, s@1 as s, CAST(s@1 AS Int32) as CAST(guarded_l.s AS Int32)]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------FilterExec: ok@1 IS NOT DISTINCT FROM true, projection=[id@0, s@2]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT id, k FROM (SELECT * FROM guarded_l, guarded_r) t WHERE CASE WHEN ok THEN CAST(s AS INT) IS NOT DISTINCT FROM k ELSE false END;
+----
+1 1
+4 NULL
+5 2
+
+# The equality can be deeper in the result
+query II
+SELECT id, k FROM (SELECT * FROM guarded_l, guarded_r WHERE k > 5) t WHERE CASE WHEN ok THEN CASE WHEN used THEN CAST(s AS INT) = k ELSE false END ELSE false END;
+----
+
+# A CASE that is written like a guard keeps its rows above a join that matches NULLs
+query II rowsort
+SELECT l.id, r.k FROM guarded_l l JOIN guarded_r r ON l.ok IS NOT DISTINCT FROM r.used WHERE CASE l.ok WHEN true THEN l.id = r.k ELSE l.ok END;
+----
+1 1
+
+statement ok
+CREATE TABLE guarded_s(id INT, ok BOOLEAN NOT NULL, s VARCHAR NOT NULL) AS VALUES (1, true, '1'), (2, true, 'abc');
+
+statement ok
+CREATE TABLE guarded_k(k INT NOT NULL, used BOOLEAN NOT NULL) AS VALUES (1, true);
+
+# With an empty side no CASE is evaluated, also if the equality is an IN, a BETWEEN or a
+# negation, or is in a WHEN
+query II
+SELECT id, k FROM (SELECT * FROM guarded_k, guarded_s WHERE k > 5) t
+WHERE CASE WHEN ok AND used THEN CAST(s AS INT) IN (k) ELSE false END;
+----
+
+query II
+SELECT id, k FROM (SELECT * FROM guarded_k, guarded_s WHERE k > 5) t
+WHERE CASE WHEN ok AND used THEN CAST(s AS INT) BETWEEN k AND k ELSE false END;
+----
+
+query II
+SELECT id, k FROM (SELECT * FROM guarded_k, guarded_s WHERE k > 5) t
+WHERE CASE WHEN ok AND used THEN (CAST(s AS INT) != k) = false ELSE false END;
+----
+
+query II
+SELECT id, k FROM (SELECT * FROM guarded_k, guarded_s WHERE k > 5) t
+WHERE CASE WHEN NOT (ok OR used) THEN false WHEN CAST(s AS INT) = k THEN true ELSE false END;
+----
+
+query II
+SELECT id, k FROM (SELECT * FROM guarded_k, guarded_s WHERE k > 5) t
+WHERE CASE WHEN NOT (ok OR used) THEN false WHEN CAST(s AS INT) != k THEN false ELSE true END;
+----
+
+# A CASE in ON over columns without a relation
+query II
+SELECT id, rk FROM (SELECT k AS rk, used AS rused FROM guarded_k WHERE k > 5)
+JOIN (SELECT id, ok AS lok, s AS ls FROM guarded_s)
+ON CASE WHEN lok AND rused THEN CAST(ls AS INT) = rk ELSE false END;
+----
+
+# A subquery becomes a join, and the CASE is a filter for its other side too
+statement ok
+CREATE TABLE guarded_one(id INT, ok BOOLEAN, s VARCHAR) AS VALUES (1, true, '1');
+
+statement ok
+CREATE TABLE guarded_bad(k VARCHAR, bad VARCHAR) AS VALUES ('1', '1'), ('2', 'abc');
+
+query I
+SELECT l.id FROM guarded_one l
+WHERE EXISTS (SELECT 1 FROM guarded_bad r WHERE r.k = l.s GROUP BY r.k HAVING CAST(max(r.bad) AS INT) > 0)
+AND CASE WHEN l.ok THEN CAST(l.s AS INT) = 1 ELSE false END;
+----
+1
+
+query I
+SELECT l.id FROM guarded_one l
+WHERE (SELECT max(CAST(r.bad AS INT)) FROM guarded_bad r WHERE r.k = l.s) > 0
+AND CASE WHEN l.ok THEN CAST(l.s AS INT) = 1 ELSE false END;
+----
+1
+
+query II
+SELECT l.id, l.m FROM (
+  SELECT id, ok, s, (SELECT max(CAST(r.bad AS INT)) FROM guarded_bad r WHERE r.k = o.s) AS m FROM guarded_one o
+) l
+WHERE CASE WHEN l.ok THEN CAST(l.s AS INT) = 1 ELSE false END;
+----
+1 1
+
+# A CASE over the result of a subquery is evaluated only for the rows that have one
+query I
+SELECT id FROM (SELECT id, ok, s, (SELECT max(r.k) FROM guarded_k r WHERE r.k = o.id) AS m FROM guarded_s o) t
+WHERE CASE WHEN ok THEN CAST(s AS INT) >= m ELSE false END;
+----
+1
+
+statement ok
+DROP TABLE guarded_one;
+
+statement ok
+DROP TABLE guarded_bad;
+
+# Below the join a CASE has its guard
+query II
+SELECT id, k FROM (SELECT * FROM guarded_s WHERE CASE WHEN ok AND id < 2 THEN CAST(s AS INT) = 1 ELSE false END) l
+JOIN guarded_k ON l.id = k;
+----
+1 1
+
+statement ok
+DROP TABLE guarded_s;
+
+statement ok
+DROP TABLE guarded_k;
+
+statement ok
+DROP TABLE guarded_l;
+
+statement ok
+DROP TABLE guarded_r;

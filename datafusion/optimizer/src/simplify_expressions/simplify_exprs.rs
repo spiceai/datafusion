@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, Result};
 use datafusion_expr::logical_plan::{Aggregate, LogicalPlan, Projection};
 use datafusion_expr::simplify::SimplifyContext;
@@ -135,17 +135,18 @@ impl SimplifyExpressions {
             simplifier
         };
 
-        // `eliminate_outer_join` does not see through a guard that the filter rejects
-        // NULLs
-        let above_outer_join = plan.inputs().iter().try_fold(false, |found, input| {
-            Ok::<_, DataFusionError>(
-                found
-                    || input.exists(|plan| {
-                        Ok(matches!(plan, LogicalPlan::Join(join) if join.join_type.is_outer()))
-                    })?,
-            )
+        // In a guard, join planning does not see a key, `eliminate_outer_join` does not see
+        // that the filter rejects NULLs, and no filter is inferred for the other side.
+        // A later rule can make a join of a subquery
+        let with_join = plan.exists(|plan| {
+            let mut with_join = matches!(plan, LogicalPlan::Join(_));
+            plan.apply_subqueries(|_| {
+                with_join = true;
+                Ok(TreeNodeRecursion::Stop)
+            })?;
+            Ok(with_join)
         })?;
-        let simplifier = simplifier.with_case_guards(!above_outer_join);
+        let simplifier = simplifier.with_case_guards(!with_join);
 
         // Preserve expression names to avoid changing the schema of the plan.
         let name_preserver = NamePreserver::new(&plan);
