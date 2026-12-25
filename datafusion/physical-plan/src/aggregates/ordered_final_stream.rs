@@ -26,14 +26,12 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion_physical_expr::PhysicalSortExpr;
-use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use futures::stream::{Stream, StreamExt};
 
-use super::AggregateExec;
 use super::aggregate_hash_table::{FinalMarker, OrderedAggregateTable};
 use super::group_values::GroupByMetrics;
+use super::{AggregateExec, spill_ordering};
 use crate::aggregates::AggregateMode;
 use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
 use crate::sorts::IncrementalSortIterator;
@@ -135,25 +133,11 @@ impl OrderedFinalSpillContext {
         spill_schema: &SchemaRef,
         spill_metrics: SpillMetrics,
     ) -> Result<Self> {
-        let group_schema = agg.group_by.group_schema(spill_schema)?;
-        let output_ordering = agg.cache.output_ordering();
-        let InputOrderMode::PartiallySorted(order_indices) = input_order_mode else {
+        if !matches!(input_order_mode, InputOrderMode::PartiallySorted(_)) {
             return internal_err!("Ordered final spill requires partially ordered input");
-        };
-        let spill_indices = order_indices.iter().copied().chain(
-            (0..group_schema.fields().len()).filter(|idx| !order_indices.contains(idx)),
-        );
-        let spill_sort_exprs = spill_indices.map(|idx| {
-            let field = group_schema.field(idx);
-            let output_expr = Column::new(field.name(), idx);
-            let sort_options = output_ordering
-                .and_then(|ordering| ordering.get_sort_options(&output_expr))
-                .unwrap_or_default();
-            PhysicalSortExpr::new(Arc::new(output_expr), sort_options)
-        });
-        let Some(spill_expr) = LexOrdering::new(spill_sort_exprs) else {
-            return internal_err!("Ordered final spill expression is empty");
-        };
+        }
+        let group_schema = agg.group_by.group_schema(spill_schema)?;
+        let spill_expr = spill_ordering(agg, input_order_mode, &group_schema)?;
 
         let spill_manager = SpillManager::new(
             context.runtime_env(),

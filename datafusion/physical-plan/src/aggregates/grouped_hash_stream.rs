@@ -23,7 +23,7 @@ use std::vec;
 
 use super::order::GroupOrdering;
 use super::skip_partial::SkipAggregationProbe;
-use super::{AggregateExec, format_human_display};
+use super::{AggregateExec, format_human_display, spill_ordering};
 use crate::aggregates::group_values::{GroupByMetrics, GroupValues, new_group_values};
 use crate::aggregates::order::GroupOrderingFull;
 use crate::aggregates::{
@@ -48,9 +48,9 @@ use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::{EmitTo, GroupsAccumulator};
+use datafusion_physical_expr::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::{GroupsAccumulatorAdapter, PhysicalSortExpr};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 
 use crate::sorts::IncrementalSortIterator;
@@ -456,27 +456,7 @@ impl GroupedHashAggregateStream {
             })
             .collect();
 
-        let output_ordering = agg.cache.output_ordering();
-
-        let spill_sort_exprs =
-            group_schema
-                .fields
-                .into_iter()
-                .enumerate()
-                .map(|(idx, field)| {
-                    let output_expr = Column::new(field.name().as_str(), idx);
-
-                    // Try to use the sort options from the output ordering, if available.
-                    // This ensures that spilled state is sorted in the required order as well.
-                    let sort_options = output_ordering
-                        .and_then(|o| o.get_sort_options(&output_expr))
-                        .unwrap_or_default();
-
-                    PhysicalSortExpr::new(Arc::new(output_expr), sort_options)
-                });
-        let Some(spill_ordering) = LexOrdering::new(spill_sort_exprs) else {
-            return internal_err!("Spill expression is empty");
-        };
+        let spill_ordering = spill_ordering(agg, &agg.input_order_mode, &group_schema)?;
 
         let agg_fn_names = aggregate_exprs
             .iter()
@@ -1406,6 +1386,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_physical_expr::PhysicalSortExpr;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::col;
 
