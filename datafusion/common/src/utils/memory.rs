@@ -18,8 +18,9 @@
 //! This module provides a function to estimate the memory size of a HashTable prior to allocation
 
 use crate::error::_exec_datafusion_err;
-use crate::{HashSet, Result};
+use crate::{HashMap, Result};
 use arrow::array::ArrayData;
+use arrow::buffer::Buffer;
 use arrow::record_batch::RecordBatch;
 use std::mem::size_of;
 use std::num::NonZero;
@@ -150,8 +151,11 @@ pub fn get_record_batch_memory_size(batch: &RecordBatch) -> usize {
 #[derive(Debug, Default)]
 pub struct RecordBatchMemoryCounter {
     /// Start addresses of `Buffer`s that have already been counted (instead of
-    /// actual used data region's pointer represented by current `Array`)
-    counted_buffers: HashSet<NonZero<usize>>,
+    /// actual used data region's pointer represented by current `Array`), with
+    /// the largest capacity seen at each. Buffers built with
+    /// `Buffer::from_custom_allocation`, such as FFI imports, can share an
+    /// address while reporting different capacities.
+    counted_buffers: HashMap<NonZero<usize>, usize>,
     /// Total memory of all unique buffers counted so far
     memory_usage: usize,
 }
@@ -185,23 +189,31 @@ impl RecordBatchMemoryCounter {
     }
 }
 
+/// Returns the bytes of `buffer` that are not counted yet: all of them at a new
+/// address, and the growth when a larger capacity shows up at a known one.
+fn count_buffer(
+    buffer: &Buffer,
+    counted_buffers: &mut HashMap<NonZero<usize>, usize>,
+) -> usize {
+    let counted = counted_buffers.entry(buffer.data_ptr().addr()).or_insert(0);
+    let growth = buffer.capacity().saturating_sub(*counted);
+    *counted += growth;
+    growth
+}
+
 /// Count the memory usage of `array_data` and its children recursively.
 fn count_array_data_memory_size(
     array_data: &ArrayData,
-    counted_buffers: &mut HashSet<NonZero<usize>>,
+    counted_buffers: &mut HashMap<NonZero<usize>, usize>,
     total_size: &mut usize,
 ) {
     // Count memory usage for `array_data`
     for buffer in array_data.buffers() {
-        if counted_buffers.insert(buffer.data_ptr().addr()) {
-            *total_size += buffer.capacity();
-        } // Otherwise the buffer's memory is already counted
+        *total_size += count_buffer(buffer, counted_buffers);
     }
 
-    if let Some(null_buffer) = array_data.nulls()
-        && counted_buffers.insert(null_buffer.inner().inner().data_ptr().addr())
-    {
-        *total_size += null_buffer.inner().inner().capacity();
+    if let Some(null_buffer) = array_data.nulls() {
+        *total_size += count_buffer(null_buffer.inner().inner(), counted_buffers);
     }
 
     // Count all children `ArrayData` recursively
