@@ -42,9 +42,9 @@ use arrow::array::{
 };
 use arrow::array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
-    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray,
+    StringArray, StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -58,6 +58,7 @@ use datafusion_common::cast::as_boolean_array;
 use datafusion_common::float_semantics::normalize_floats;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::metadata::merge_join_metadata;
 use datafusion_common::stats::Precision;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
@@ -165,45 +166,13 @@ pub fn calculate_join_output_ordering(
     join_type: JoinType,
     left_columns_len: usize,
     maintains_input_order: &[bool],
-    probe_side: Option<JoinSide>,
+    _probe_side: Option<JoinSide>,
 ) -> Result<Option<LexOrdering>> {
     match maintains_input_order {
-        [true, false] => {
-            // Special case, we can prefix ordering of right side with the ordering of left side.
-            if join_type == JoinType::Inner
-                && probe_side == Some(JoinSide::Left)
-                && let Some(right_ordering) = right_ordering.cloned()
-            {
-                let right_offset = add_offset_to_physical_sort_exprs(
-                    right_ordering,
-                    left_columns_len as _,
-                )?;
-                return if let Some(left_ordering) = left_ordering {
-                    let mut result = left_ordering.clone();
-                    result.extend(right_offset);
-                    Ok(Some(result))
-                } else {
-                    Ok(LexOrdering::new(right_offset))
-                };
-            }
-            Ok(left_ordering.cloned())
-        }
+        // Matches from the other side can repeat for duplicate probe keys,
+        // so only the maintained side's ordering is guaranteed.
+        [true, false] => Ok(left_ordering.cloned()),
         [false, true] => {
-            // Special case, we can prefix ordering of left side with the ordering of right side.
-            if join_type == JoinType::Inner && probe_side == Some(JoinSide::Right) {
-                return if let Some(right_ordering) = right_ordering.cloned() {
-                    let mut right_offset = add_offset_to_physical_sort_exprs(
-                        right_ordering,
-                        left_columns_len as _,
-                    )?;
-                    if let Some(left_ordering) = left_ordering {
-                        right_offset.extend(left_ordering.clone());
-                    }
-                    Ok(LexOrdering::new(right_offset))
-                } else {
-                    Ok(left_ordering.cloned())
-                };
-            }
             let Some(right_ordering) = right_ordering else {
                 return Ok(None);
             };
@@ -328,16 +297,7 @@ pub fn build_join_schema(
         }
     };
 
-    let (schema1, schema2) = match join_type {
-        JoinType::Right
-        | JoinType::RightSemi
-        | JoinType::RightAnti
-        | JoinType::RightMark => (left, right),
-        _ => (right, left),
-    };
-
-    let mut metadata = schema1.metadata().clone();
-    metadata.extend(schema2.metadata().clone());
+    let metadata = merge_join_metadata(left.metadata(), right.metadata(), join_type);
 
     (fields.finish().with_metadata(metadata), column_indices)
 }
@@ -484,6 +444,74 @@ pub(crate) fn estimate_join_statistics(
     })
 }
 
+/// Whether a column's statistics let [`max_distinct_count`] derive a real NDV
+/// bound — i.e. a `distinct_count` is present, OR min/max are present *and* the
+/// value type has a computable interval cardinality (integers, temporal,
+/// decimals, ...).
+///
+/// Min/max alone are NOT enough: for types without an `Interval::cardinality()`
+/// (e.g. `Utf8`), `max_distinct_count` can't turn them into an NDV and falls
+/// back to the row count. Treating such a column as informative would (a) borrow
+/// a stat that still collapses the estimate, and worse (b) *block* borrowing the
+/// partner key's usable NDV (both sides look informative → no borrow). So this
+/// mirrors the exact range-cap condition in [`max_distinct_count`].
+fn is_informative_for_join_ndv(stats: &ColumnStatistics) -> bool {
+    if stats.distinct_count.get_value().is_some() {
+        return true;
+    }
+    match (stats.min_value.get_value(), stats.max_value.get_value()) {
+        (Some(min), Some(max)) => Interval::try_new(min.clone(), max.clone())
+            .ok()
+            .and_then(|interval| interval.cardinality())
+            .is_some(),
+        _ => false,
+    }
+}
+
+/// Look up the statistics for one side of a join key. A key that is a plain
+/// [`Column`] resolves to that column's statistics; any other expression
+/// (e.g. `ascii(substr(c_state,1,1)) - 65`, or a column index out of range)
+/// has no statistics and resolves to `unknown`.
+fn key_column_stats(key: &PhysicalExprRef, side: &Statistics) -> ColumnStatistics {
+    key.downcast_ref::<Column>()
+        .and_then(|c| side.column_statistics.get(c.index()).cloned())
+        .unwrap_or_else(ColumnStatistics::new_unknown)
+}
+
+/// Reconcile the statistics of the two sides of an equi-join key when one side
+/// is uninformative.
+///
+/// Both join-cardinality estimators ([`estimate_inner_join_cardinality`] and
+/// [`estimate_semi_join_cardinality`]) derive each key's NDV with
+/// [`max_distinct_count`], which **falls back to the row count** when a column
+/// has neither a `distinct_count` nor min/max. On the large side of a join that
+/// fallback masquerades as a huge NDV: it inflates the divisor and collapses the
+/// estimate toward `min(rows)` — which then mis-drives `JoinSelection`'s
+/// build-side / partition-mode choice.
+///
+/// For an equi-join only key values present on *both* sides can match, so the
+/// number of distinct matching keys is bounded by the side whose key domain we
+/// actually know. When exactly one side is informative we therefore reuse its
+/// statistics for both sides. This errs toward **over**-estimating the join —
+/// the safe direction for build-side selection, since it never collapses the
+/// estimate into the row-count fallback. When both sides are informative we keep
+/// each side's own stats; when neither is, there is nothing to borrow.
+fn borrow_uninformative_join_key(
+    left: ColumnStatistics,
+    right: ColumnStatistics,
+) -> (ColumnStatistics, ColumnStatistics) {
+    match (
+        is_informative_for_join_ndv(&left),
+        is_informative_for_join_ndv(&right),
+    ) {
+        (true, false) => (left.clone(), left),
+        (false, true) => (right.clone(), right),
+        // Both informative (use each side's own) or both unknown (nothing to
+        // borrow — the join falls back to the row-count NDV as before).
+        _ => (left, right),
+    }
+}
+
 // Estimate the cardinality for the given join with input statistics.
 fn estimate_join_cardinality(
     join_type: &JoinType,
@@ -497,17 +525,18 @@ fn estimate_join_cardinality(
         .map(|(left, right)| equijoin_column_indices(left, right))
         .collect::<Vec<_>>();
 
-    let (left_key_stats, right_key_stats) = on_column_indices
+    let (left_key_stats, right_key_stats) = on
         .iter()
-        .map(|indices| match indices {
-            Some((left_index, right_index)) => (
-                left_stats.column_statistics[*left_index].clone(),
-                right_stats.column_statistics[*right_index].clone(),
-            ),
-            None => (
-                ColumnStatistics::new_unknown(),
-                ColumnStatistics::new_unknown(),
-            ),
+        .map(|(left, right)| {
+            // Look up each key column's statistics. A key that is an expression
+            // rather than a plain column (e.g. `ascii(substr(c_state,1,1)) - 65`,
+            // whether inline or materialized into a projected column with no
+            // stats) has no usable statistics, so it resolves to `unknown`.
+            let l = key_column_stats(left, &left_stats);
+            let r = key_column_stats(right, &right_stats);
+            // Reconcile an unevenly-informative key pair before either cardinality
+            // estimator consumes it (see `borrow_uninformative_join_key`).
+            borrow_uninformative_join_key(l, r)
         })
         .unzip::<_, _, Vec<_>, Vec<_>>();
 
@@ -611,9 +640,19 @@ fn estimate_join_cardinality(
                 // the existing statistics, which might yield subpar results
                 // (although it is true, esp regarding min/max). For a better
                 // estimation, we need filter selectivity analysis first.
+                //
+                // `sum_value` is the exception: a join repeats a row once per
+                // match and drops the rows that match nothing, so an input's sum
+                // says nothing about the output's. Kept, an exact input sum lets
+                // `AggregateStatistics` answer `SUM` over the join with the input's
+                // total.
                 column_statistics: left_column_statistics
                     .into_iter()
                     .chain(right_column_statistics)
+                    .map(|mut stats| {
+                        stats.sum_value = Precision::Absent;
+                        stats
+                    })
                     .collect(),
             })
         }
@@ -993,9 +1032,17 @@ fn estimate_inner_join_cardinality(
         return Some(Precision::Inexact(0));
     }
 
-    // Follow Spark Catalyst's conservative NDV join estimate: for multi-key
-    // joins, use the most selective key instead of multiplying all key denominators.
-    let mut join_selectivity = Precision::Absent;
+    // The algorithm here is partly based on the non-histogram selectivity
+    // estimation from Spark's Catalyst optimizer.
+    //
+    // Selectivity for an equi-join is governed by the number of distinct values
+    // of the *composite* join key, which (under the independence assumption) is
+    // the product of the per-key distinct counts — each taken as
+    // `max(left_ndv, right_ndv)`. This is the same per-key-NDV product used by
+    // `JoinStatisticsProvider::equi_join_estimate` (the `StatisticsRegistry`
+    // path in `operator_statistics`);
+    let mut composite_ndv: Option<usize> = None;
+    let mut ndv_exact = true;
     for (left_stat, right_stat) in left_column_statistics
         .iter()
         .zip(right_column_statistics.iter())
@@ -1003,42 +1050,46 @@ fn estimate_inner_join_cardinality(
         let left_max_distinct = max_distinct_count(left_num_rows, left_stat);
         let right_max_distinct = max_distinct_count(right_num_rows, right_stat);
         let max_distinct = left_max_distinct.max(&right_max_distinct);
-        if max_distinct.get_value().is_some() {
-            // Seems like there are a few implementations of this algorithm that implement
-            // exponential decay for the selectivity (like Hive's Optiq Optimizer). Needs
-            // further exploration.
-            join_selectivity = if join_selectivity.get_value().is_some() {
-                join_selectivity.max(&max_distinct)
-            } else {
-                max_distinct
-            };
+        match max_distinct.get_value() {
+            Some(&ndv) if ndv > 0 => {
+                composite_ndv = Some(composite_ndv.unwrap_or(1).saturating_mul(ndv));
+                ndv_exact &= max_distinct.is_exact().unwrap_or(false);
+            }
+            // A key contributing no usable NDV (Absent) or zero distinct values
+            // leaves the composite NDV partial, so the estimate cannot be exact.
+            // (An Absent NDV only arises with an Absent row count, which makes the
+            // function bail below — but this keeps exactness honest regardless,
+            // and covers the reachable zero-NDV case.)
+            _ => ndv_exact = false,
         }
     }
 
-    // With the assumption that the smaller input's domain is generally represented in the bigger
-    // input's domain, we can estimate the inner join's cardinality by taking the cartesian product
-    // of the two inputs and normalizing it by the selectivity factor.
-    let left_num_rows = *left_stats.num_rows.get_value()?;
-    let right_num_rows = *right_stats.num_rows.get_value()?;
+    // With the assumption that the smaller input's domain is generally
+    // represented in the bigger input's domain, the inner join cardinality is the
+    // cartesian product normalized by the selectivity factor. A composite key
+    // cannot have more distinct values than either input has rows, so cap the
+    // divisor at `max(left_rows, right_rows)`; otherwise per-column NDVs whose
+    // product exceeds the row count would under-estimate the join.
+    //
+    // Since we don't have any information about the selectivity (which is derived
+    // from the number of distinct rows information) when no key has a usable NDV,
+    // we give up here and let other passes handle it (otherwise we would need to
+    // produce an overestimation using just the cartesian product).
+    let composite_ndv = composite_ndv?;
+    let left_rows = *left_num_rows.get_value()?;
+    let right_rows = *right_num_rows.get_value()?;
+    let divisor = composite_ndv.min(left_rows.max(right_rows)).max(1);
     // Widen before multiplying so the intermediate Cartesian product does not
     // overflow when the normalized cardinality is still representable as usize.
-    let cartesian_product = (left_num_rows as u128) * (right_num_rows as u128);
-    let normalized_cardinality =
-        |value: usize| usize::try_from(cartesian_product / value as u128);
-    match join_selectivity {
-        Precision::Exact(value) if value > 0 => Some(
-            normalized_cardinality(value)
-                .map(Precision::Exact)
-                .unwrap_or(Precision::Inexact(usize::MAX)),
-        ),
-        Precision::Inexact(value) if value > 0 => Some(Precision::Inexact(
-            normalized_cardinality(value).unwrap_or(usize::MAX),
-        )),
-        // Since we don't have any information about the selectivity (which is derived
-        // from the number of distinct rows information) we can give up here for now.
-        // And let other passes handle this (otherwise we would need to produce an
-        // overestimation using just the cartesian product).
-        _ => None,
+    let cartesian_product = (left_rows as u128) * (right_rows as u128);
+    match usize::try_from(cartesian_product / divisor as u128) {
+        // Exact only when every key NDV was exact and the row-count cap did not
+        // have to step in.
+        Ok(estimate) if ndv_exact && divisor == composite_ndv => {
+            Some(Precision::Exact(estimate))
+        }
+        Ok(estimate) => Some(Precision::Inexact(estimate)),
+        Err(_) => Some(Precision::Inexact(usize::MAX)),
     }
 }
 
@@ -1151,13 +1202,10 @@ fn estimate_semi_join_cardinality(
     let mut has_selectivity_estimate = false;
 
     for (outer_stat, inner_stat) in outer_key_stats.iter().zip(inner_key_stats.iter()) {
-        let outer_has_stats = outer_stat.distinct_count.get_value().is_some()
-            || (outer_stat.min_value.get_value().is_some()
-                && outer_stat.max_value.get_value().is_some());
-        let inner_has_stats = inner_stat.distinct_count.get_value().is_some()
-            || (inner_stat.min_value.get_value().is_some()
-                && inner_stat.max_value.get_value().is_some());
-        if !outer_has_stats || !inner_has_stats {
+        // Skip keys with no usable NDV signal on a side.
+        if !is_informative_for_join_ndv(outer_stat)
+            || !is_informative_for_join_ndv(inner_stat)
+        {
             continue;
         }
 
@@ -2601,6 +2649,7 @@ fn equal_rows_single_col(
         DataType::UInt32 => eq_loop!(UInt32Array),
         DataType::UInt64 => eq_loop!(UInt64Array),
         DataType::Decimal128(..) => eq_loop!(Decimal128Array),
+        DataType::Decimal256(..) => eq_loop!(Decimal256Array),
         DataType::Binary => eq_loop!(BinaryArray),
         DataType::LargeBinary => eq_loop!(LargeBinaryArray),
         DataType::BinaryView => eq_loop!(BinaryViewArray),
@@ -2879,6 +2928,7 @@ mod tests {
     use datafusion_common::stats::Precision::{Absent, Exact, Inexact};
     use datafusion_common::{ScalarValue, SplitPoint, arrow_datafusion_err, arrow_err};
     use datafusion_physical_expr::PhysicalSortExpr;
+    use datafusion_physical_expr::expressions::CastExpr;
 
     use crate::joins::join_hash_map::ProbeOffset::AtRow;
     use rstest::rstest;
@@ -3639,8 +3689,11 @@ mod tests {
             create_column_stats(Inexact(100), Inexact(500), Inexact(200), Absent),
         ];
 
-        // We have statistics about 4 columns, where the highest distinct
-        // count is 200, so we are going to pick it.
+        // Two join-key columns: per-key NDV is max(100,50)=100 and
+        // max(150,200)=200, so the composite-key NDV is 100*200=20_000. That
+        // exceeds both inputs' row counts, so the divisor is capped at
+        // max(left_rows, right_rows)=400 (a composite key cannot have more
+        // distinct values than there are rows). Cardinality = (400*400)/400.
         assert_eq!(
             estimate_inner_join_cardinality(
                 &Statistics {
@@ -3654,8 +3707,170 @@ mod tests {
                     column_statistics: right_col_stats,
                 },
             ),
-            Some(Inexact((400 * 400) / 200))
+            Some(Inexact((400 * 400) / 400))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_inner_join_cardinality_composite_key_uses_product() -> Result<()> {
+        // Regression test for hash-join build-side selection on multi-column
+        // equi-joins (the CH-benCHmark Q18 `customer ⋈ oorder` shape). The join
+        // key is the 3-column (w_id, d_id, c_id) composite.
+        //
+        // Estimating the join by dividing the cartesian product by a *single*
+        // key's NDV treats the other two key columns as constant and massively
+        // over-estimates the result, which inverts the build/probe choice at the
+        // enclosing join. Dividing by the product of the per-key NDVs (the
+        // composite-key cardinality) yields the correct ~FK-row-count estimate.
+        //
+        //   customer: 3_000 rows, key NDVs w=10, d=10, c=30 (composite is unique)
+        //   oorder:   3_300 rows, key NDVs w=10, d=10, c=30 (FK into customer)
+        //
+        //   composite divisor = max(10,10)*max(10,10)*max(30,30) = 3_000
+        //   cartesian         = 3_000 * 3_300                     = 9_900_000
+        //   estimate          = 9_900_000 / 3_000                 = 3_300  (= FK rows)
+        //
+        // The old single-most-selective-key estimate would have been
+        //   9_900_000 / 30 = 330_000 — 100x too high, and larger than either
+        // input, which is what flipped the build side.
+        let customer = vec![
+            create_column_stats(Inexact(1), Inexact(1000), Inexact(10), Absent), // w_id
+            create_column_stats(Inexact(1), Inexact(10), Inexact(10), Absent),   // d_id
+            create_column_stats(Inexact(1), Inexact(3000), Inexact(30), Absent), // c_id
+        ];
+        let oorder = vec![
+            create_column_stats(Inexact(1), Inexact(1000), Inexact(10), Absent), // o_w_id
+            create_column_stats(Inexact(1), Inexact(10), Inexact(10), Absent),   // o_d_id
+            create_column_stats(Inexact(1), Inexact(3000), Inexact(30), Absent), // o_c_id
+        ];
+
+        assert_eq!(
+            estimate_inner_join_cardinality(
+                &Statistics {
+                    num_rows: Inexact(3_000),
+                    total_byte_size: Absent,
+                    column_statistics: customer,
+                },
+                &Statistics {
+                    num_rows: Inexact(3_300),
+                    total_byte_size: Absent,
+                    column_statistics: oorder,
+                },
+            ),
+            Some(Inexact(3_300))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_join_cardinality_borrows_stats_for_uninformative_key() -> Result<()> {
+        // CH-benCHmark Q10: `n_nationkey = ascii(substr(c_state,1,1)) - 65`.
+        // The expression is materialized by a ProjectionExec, so the customer-side
+        // join key is a plain Column whose statistics are unknown, while the other
+        // key (`n_nationkey`) has min/max [0,61] (NDV 62 via the range cap).
+        //
+        // Without borrowing, the unknown side falls back to the row count (3M) as
+        // its NDV, the divisor becomes max(62, 3M) = 3M, and the join collapses to
+        // (62 * 3M) / 3M = 62 — which flips the hash-join build side / mode
+        // downstream. Borrowing the informative key's stats for the uninformative
+        // side gives divisor 62 and the correct ~FK-row-count estimate.
+        let nation = vec![create_column_stats(Inexact(0), Inexact(61), Absent, Absent)];
+        let customer_expr_key = vec![ColumnStatistics::new_unknown()];
+
+        let on = vec![(
+            Arc::new(Column::new("n_nationkey", 0)) as _,
+            // Name mirrors a projected expression column; stats are unknown.
+            Arc::new(Column::new("ascii(substr(c_state,1,1)) - 65", 0)) as _,
+        )];
+
+        let stats = estimate_join_cardinality(
+            &JoinType::Inner,
+            create_stats(Some(62), nation, false),
+            create_stats(Some(3_000_000), customer_expr_key, false),
+            &on,
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("cardinality should be estimable via the borrowed key stats");
+
+        // (62 * 3_000_000) / 62 = 3_000_000  — not the collapsed 62.
+        assert_eq!(stats.num_rows, 3_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn test_join_cardinality_utf8_minmax_key_is_uninformative_and_borrows() -> Result<()>
+    {
+        // A `Utf8` key with min/max but no `distinct_count` is NOT informative:
+        // `Utf8` has no `Interval::cardinality()`, so `max_distinct_count` falls
+        // back to the row count. If it were treated as informative, both sides
+        // would look informative, no borrow would happen, and the Utf8 side's
+        // row-count fallback would collapse the estimate. With the corrected
+        // predicate the Utf8 side borrows the partner's real NDV.
+        let utf8_fk = vec![ColumnStatistics {
+            null_count: Absent,
+            min_value: Inexact(ScalarValue::Utf8(Some("AA".into()))),
+            max_value: Inexact(ScalarValue::Utf8(Some("ZZ".into()))),
+            sum_value: Absent,
+            distinct_count: Absent, // no NDV; min/max are Utf8 (no interval cardinality)
+            byte_size: Absent,
+        }];
+        let dim_pk = vec![create_column_stats(
+            Inexact(1),
+            Inexact(50),
+            Inexact(50),
+            Absent,
+        )];
+
+        let on = vec![(
+            Arc::new(Column::new("fk", 0)) as _,
+            Arc::new(Column::new("pk", 0)) as _,
+        )];
+
+        let stats = estimate_join_cardinality(
+            &JoinType::Inner,
+            create_stats(Some(1000), utf8_fk, false),
+            create_stats(Some(50), dim_pk, false),
+            &on,
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("cardinality should be estimable via the borrowed partner NDV");
+
+        // Borrow the dim's NDV=50 for both sides → (1000 * 50) / 50 = 1000
+        // (every FK row matches a dim key), not the collapsed 50.
+        assert_eq!(stats.num_rows, 1000);
+        Ok(())
+    }
+
+    #[test]
+    fn test_semi_join_cardinality_borrows_stats_for_uninformative_key() -> Result<()> {
+        // The borrow applies to semi/anti joins too: the reconciled key stats
+        // are produced once at extraction and feed both estimators. Here the
+        // outer key has min/max [0,99] (NDV 100 via range cap) and the inner key
+        // column is unknown (e.g. a projected expression). Borrowing the outer
+        // stats for the inner side gives inner NDV = min(100, inner_rows) = 50,
+        // so selectivity = min(100,50)/100 = 0.5 and the semi join keeps ~half
+        // the outer rows — instead of the unknown side being skipped (which would
+        // leave selectivity unconstrained and keep all 1000 outer rows).
+        let outer = vec![create_column_stats(Inexact(0), Inexact(99), Absent, Absent)];
+        let inner_expr_key = vec![ColumnStatistics::new_unknown()];
+
+        let on = vec![(
+            Arc::new(Column::new("k", 0)) as _,
+            Arc::new(Column::new("expr_key", 0)) as _,
+        )];
+
+        let stats = estimate_join_cardinality(
+            &JoinType::LeftSemi,
+            create_stats(Some(1000), outer, false),
+            create_stats(Some(50), inner_expr_key, false),
+            &on,
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("semi cardinality should be estimable via the borrowed key stats");
+
+        // ceil(1000 * (min(100,50)/100)) = ceil(1000 * 0.5) = 500.
+        assert_eq!(stats.num_rows, 500);
         Ok(())
     }
 
@@ -3929,8 +4144,10 @@ mod tests {
                 .collect();
             assert_eq!(null_counts, expected, "{join_type} {opposite_nulls:?}");
             if join_type == JoinType::Inner {
-                // A non-key column is still scaled, not made null-free.
-                assert_eq!(stats.column_statistics[0].null_count, Inexact(50));
+                // A non-key column is still scaled, not made null-free. The
+                // composite key has 10 * 10 distinct values, so the join is
+                // estimated at 100 * 100 / 100 rows, as many as the input has.
+                assert_eq!(stats.column_statistics[0].null_count, Inexact(5));
             }
         }
     }
@@ -4241,6 +4458,92 @@ mod tests {
                 [left_col_stats.clone(), right_col_stats.clone()].concat()
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_join_cardinality_with_expression_key() -> Result<()> {
+        // Regression test for the `Column = <non-Column expr>` heuristic.
+        //
+        // When one equi-join key is a plain column (with a known NDV) and the
+        // other is a computed expression (e.g. `mod(s_w_id * s_i_id, 10000)`),
+        // the expression's distinct count is unknown. Previously such a key fell
+        // through to fully-unknown stats, so `max_distinct_count` defaulted the
+        // selectivity to each side's row count (the cartesian product normalized
+        // by `num_rows`). Now we reuse the known column's statistics as a proxy
+        // for *both* sides, so the selectivity is driven by the column's NDV
+        // rather than by row counts.
+        //
+        // Left table (rows=1000): a: min=0, max=100, distinct=100
+        // Right table (rows=2000): c: min=0, max=100, distinct=50
+        //
+        // A non-Column expression is just a Cast wrapping the other side's column.
+        let left_col_stats = vec![create_column_stats(
+            Inexact(0),
+            Inexact(100),
+            Inexact(100),
+            Absent,
+        )];
+        let right_col_stats = vec![create_column_stats(
+            Inexact(0),
+            Inexact(100),
+            Inexact(50),
+            Absent,
+        )];
+
+        let column_a = || Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let column_c = || Arc::new(Column::new("c", 0)) as Arc<dyn PhysicalExpr>;
+        let expr_key = |inner: Arc<dyn PhysicalExpr>| {
+            Arc::new(CastExpr::new(inner, DataType::Int64, None)) as Arc<dyn PhysicalExpr>
+        };
+
+        // Left key is the plain column `a` (NDV=100), right key is an expression.
+        // The column's NDV is reused for both sides:
+        //   selectivity = max_distinct = 100
+        //   cardinality = (1000 * 2000) / 100 = 20_000
+        let left_column_on = vec![(column_a(), expr_key(column_c()))];
+        let stats = estimate_join_cardinality(
+            &JoinType::Inner,
+            create_stats(Some(1000), left_col_stats.clone(), false),
+            create_stats(Some(2000), right_col_stats.clone(), false),
+            &left_column_on,
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("column NDV should drive a finite estimate");
+        assert_eq!(stats.num_rows, 20_000);
+
+        // Symmetric case: right key is the plain column `c` (NDV=50), left key is
+        // an expression. The column's NDV is reused for both sides:
+        //   cardinality = (1000 * 2000) / 50 = 40_000
+        let right_column_on = vec![(expr_key(column_a()), column_c())];
+        let stats = estimate_join_cardinality(
+            &JoinType::Inner,
+            create_stats(Some(1000), left_col_stats.clone(), false),
+            create_stats(Some(2000), right_col_stats.clone(), false),
+            &right_column_on,
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("column NDV should drive a finite estimate");
+        assert_eq!(stats.num_rows, 40_000);
+
+        // Contrast: when *both* keys are expressions there is no column NDV to
+        // lean on, so we fall back to the old behaviour — fully-unknown stats
+        // make `max_distinct_count` default to each side's row count:
+        //   selectivity = max(1000, 2000) = 2000
+        //   cardinality = (1000 * 2000) / 2000 = 1000
+        // This is the `num_rows` fallback the heuristic above avoids whenever one
+        // side is a plain column.
+        let both_expr_on = vec![(expr_key(column_a()), expr_key(column_c()))];
+        let stats = estimate_join_cardinality(
+            &JoinType::Inner,
+            create_stats(Some(1000), left_col_stats.clone(), false),
+            create_stats(Some(2000), right_col_stats.clone(), false),
+            &both_expr_on,
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("num_rows fallback still yields an estimate");
+        assert_eq!(stats.num_rows, 1000);
 
         Ok(())
     }
@@ -4757,6 +5060,48 @@ mod tests {
     }
 
     #[test]
+    fn test_inner_and_outer_joins_drop_input_sums() {
+        let join_on = vec![(
+            Arc::new(Column::new("l_key", 0)) as _,
+            Arc::new(Column::new("r_key", 0)) as _,
+        )];
+        let side = |sum: i64| Statistics {
+            num_rows: Exact(2_048),
+            total_byte_size: Absent,
+            column_statistics: vec![ColumnStatistics {
+                null_count: Exact(0),
+                min_value: Exact(ScalarValue::from(0_i64)),
+                max_value: Exact(ScalarValue::from(2_047_i64)),
+                sum_value: Exact(ScalarValue::from(sum)),
+                distinct_count: Exact(2_048),
+                byte_size: Absent,
+            }],
+        };
+
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+        ] {
+            let result = estimate_join_cardinality(
+                &join_type,
+                side(2_096_128),
+                side(2_096_128),
+                &join_on,
+                NullEquality::NullEqualsNothing,
+            )
+            .expect("join cardinality should be estimated");
+            for (index, stats) in result.column_statistics.iter().enumerate() {
+                assert_eq!(
+                    stats.sum_value, Absent,
+                    "{join_type}: column {index} kept an input sum the join output does not have"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_semi_join_scales_preserved_column_statistics() {
         let join_on = vec![(
             Arc::new(Column::new("l_key", 0)) as _,
@@ -5132,19 +5477,10 @@ mod tests {
         let probe_sides = [Some(JoinSide::Left), Some(JoinSide::Right)];
 
         let expected = [
-            LexOrdering::new(vec![
-                PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
-                PhysicalSortExpr::new_default(Arc::new(Column::new("c", 2))),
-                PhysicalSortExpr::new_default(Arc::new(Column::new("d", 3))),
-                PhysicalSortExpr::new_default(Arc::new(Column::new("z", 7))),
-                PhysicalSortExpr::new_default(Arc::new(Column::new("y", 6))),
-            ]),
+            left_ordering.clone(),
             LexOrdering::new(vec![
                 PhysicalSortExpr::new_default(Arc::new(Column::new("z", 7))),
                 PhysicalSortExpr::new_default(Arc::new(Column::new("y", 6))),
-                PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
-                PhysicalSortExpr::new_default(Arc::new(Column::new("c", 2))),
-                PhysicalSortExpr::new_default(Arc::new(Column::new("d", 3))),
             ]),
         ];
 
@@ -5266,6 +5602,17 @@ mod tests {
             join_schema.metadata(),
             &HashMap::from([("key".to_string(), "right".to_string())])
         );
+
+        // `Inner` preserves both inputs and is its own mirror under
+        // `JoinType::swap`, so it has no side to inherit a conflicting key
+        // from: it is dropped, and swapping the inputs (as `JoinSelection`
+        // does to pick a build side) leaves the output schema alone.
+        let (join_schema, _) =
+            build_join_schema(&left_schema, &right_schema, &JoinType::Inner);
+        assert!(join_schema.metadata().is_empty());
+        let (swapped_schema, _) =
+            build_join_schema(&right_schema, &left_schema, &JoinType::Inner);
+        assert_eq!(join_schema.metadata(), swapped_schema.metadata());
 
         Ok(())
     }

@@ -66,7 +66,10 @@ impl PreparedHashJoinBuild {
 
     /// Validate the build descriptor and current execution restrictions without
     /// consuming input or modifying either plan. Cache identity is caller-owned.
-    pub(super) fn validate(&self, join: &HashJoinExec) -> Result<()> {
+    pub(super) fn validate<A: CollectLeftAccumulator + 'static>(
+        &self,
+        join: &HashJoinExec<A>,
+    ) -> Result<()> {
         let keys = prepared_key_indices(join)?;
         if join.left.schema() != self.build.batch.schema()
             || keys != self.keys
@@ -169,7 +172,7 @@ impl HashJoinExec {
         let count = MetricBuilder::new(&metrics_set)
             .counter(ARRAY_MAP_CREATED_COUNT_METRIC_NAME, 0);
         let reservation = MemoryConsumer::new("PreparedHashJoinBuild").register(&pool);
-        let data = collect_left_input(
+        let data = collect_left_input::<MinMaxLeftAccumulator>(
             self.random_state.random_state().clone(),
             input,
             self.on.iter().map(|(left, _)| Arc::clone(left)).collect(),
@@ -307,7 +310,9 @@ impl HashJoinExecBuilder {
 
 /// Validate eligibility and return build-key indices in join-key order.
 /// INNER joins need no shared build-match bitmap.
-fn prepared_key_indices(join: &HashJoinExec) -> Result<Vec<usize>> {
+fn prepared_key_indices<A: CollectLeftAccumulator + 'static>(
+    join: &HashJoinExec<A>,
+) -> Result<Vec<usize>> {
     if join.join_type != JoinType::Inner
         || join.mode != PartitionMode::CollectLeft
         || join.null_aware

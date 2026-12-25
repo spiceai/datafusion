@@ -19,7 +19,8 @@ use datafusion_physical_expr::PhysicalExprRef;
 #[doc(hidden)]
 pub use hash_join::HashTableLookupExpr;
 pub use hash_join::{
-    HashExpr, HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild, SeededRandomState,
+    CollectLeftAccumulator, ColumnBounds, HashExpr, HashJoinExec, HashJoinExecBuilder,
+    MinMaxColumnBounds, MinMaxLeftAccumulator, PreparedHashJoinBuild, SeededRandomState,
 };
 pub use nested_loop_join::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};
 use parking_lot::Mutex;
@@ -43,6 +44,8 @@ mod symmetric_hash_join;
 pub mod utils;
 
 mod array_map;
+#[cfg(test)]
+mod cancellation_tests;
 mod join_filter;
 /// Hash map implementations for join operations.
 ///

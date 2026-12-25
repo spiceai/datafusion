@@ -5,6 +5,7 @@
 use insta::assert_snapshot;
 use std::sync::Arc;
 use std::{
+    collections::HashMap,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -283,6 +284,134 @@ async fn test_join_with_swap() {
     );
 }
 
+/// Once `FilterPushdown` has given a hash join a dynamic filter, the join order
+/// is final: the filter is wired to the probe side's scans, and
+/// `HashJoinExec::swap_inputs` rejects a join that has one.
+///
+/// A plan that is optimized twice (for example a table provider that returns an
+/// already-optimized sub-plan from `scan`) reaches `JoinSelection` with such a
+/// join. It must keep the order and the filter, and must not fail, even when
+/// the statistics would otherwise swap the inputs.
+#[rstest]
+#[case::collect_left(PartitionMode::CollectLeft)]
+#[case::partitioned(PartitionMode::Partitioned)]
+#[tokio::test]
+async fn test_join_with_dynamic_filter_is_not_swapped(#[case] mode: PartitionMode) {
+    let (big, small) = create_big_and_small();
+    let probe_key: Arc<dyn PhysicalExpr> =
+        Arc::new(Column::new_with_schema("small_col", &small.schema()).unwrap());
+
+    let build_join = || {
+        HashJoinExec::try_new(
+            Arc::clone(&big),
+            Arc::clone(&small),
+            vec![(
+                Arc::new(Column::new_with_schema("big_col", &big.schema()).unwrap()),
+                Arc::clone(&probe_key),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            mode,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap()
+    };
+
+    // Control: without a dynamic filter the big build side is swapped.
+    let swapped = JoinSelection::new()
+        .optimize(Arc::new(build_join()), &ConfigOptions::new())
+        .unwrap();
+    assert!(
+        swapped.downcast_ref::<ProjectionExec>().is_some(),
+        "the join should be swapped without a dynamic filter"
+    );
+
+    let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&probe_key)],
+        lit(true),
+    ));
+    #[expect(deprecated)]
+    let join = Arc::new(
+        build_join()
+            .with_dynamic_filter_expr(Arc::clone(&dynamic_filter))
+            .unwrap(),
+    );
+
+    let optimized = JoinSelection::new()
+        .optimize(join, &ConfigOptions::new())
+        .unwrap();
+
+    let kept = optimized
+        .downcast_ref::<HashJoinExec>()
+        .expect("a join with a dynamic filter keeps its inputs, with no swap projection");
+    assert_eq!(
+        kept.left().schema().field(0).name(),
+        "big_col",
+        "the build side must not change"
+    );
+    assert_eq!(kept.dynamic_expressions_produced().len(), 1);
+}
+
+/// `JoinSelection` swaps a hash join's inputs to put the smaller one on the
+/// build side, then reorders the output columns back. That swap must leave the
+/// join's output schema alone — including the metadata contributed by the two
+/// inputs, which the optimizer compares before and after every rule that
+/// declares `schema_check`.
+///
+/// An `Inner` join is the case with nothing to anchor the metadata: unlike
+/// `Left`/`Right`, it is its own mirror under `JoinType::swap`, so a key both
+/// inputs define with different values has no side to be inherited from.
+#[tokio::test]
+async fn test_inner_join_swap_preserves_schema_metadata() {
+    let described = |name: &str, description: &str| {
+        Schema::new(vec![Field::new(name, DataType::Int32, false)]).with_metadata(
+            HashMap::from([("description".to_string(), description.to_string())]),
+        )
+    };
+
+    let big: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+        big_statistics(),
+        described("big_col", "the big table"),
+    ));
+    let small: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+        small_statistics(),
+        described("small_col", "the small table"),
+    ));
+
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&big),
+            Arc::clone(&small),
+            vec![(
+                Arc::new(Column::new_with_schema("big_col", &big.schema()).unwrap()),
+                Arc::new(Column::new_with_schema("small_col", &small.schema()).unwrap()),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+    let schema_before_swap = join.schema();
+
+    let optimized_join = JoinSelection::new()
+        .optimize(join, &ConfigOptions::new())
+        .unwrap();
+
+    // The inputs were swapped, so the columns come back through a projection...
+    optimized_join
+        .downcast_ref::<ProjectionExec>()
+        .expect("A proj is required to swap columns back to their original order");
+
+    // ...and the schema on the way out is the one the rule was handed.
+    assert_eq!(optimized_join.schema(), schema_before_swap);
+}
+
 #[tokio::test]
 async fn test_join_with_swap_to_sort_preserving_merge_fetch_side() {
     let (big, _) = create_big_and_small();
@@ -486,7 +615,7 @@ async fn test_null_aware_left_anti_swaps_to_right_anti(
     let big_col = Arc::new(Column::new_with_schema("big_col", &big.schema())?) as _;
     let small_col = Arc::new(Column::new_with_schema("small_col", &small.schema())?) as _;
     let on = vec![(big_col, small_col); num_keys];
-    let join = HashJoinExecBuilder::new(
+    let join = <HashJoinExecBuilder>::new(
         Arc::clone(&big),
         Arc::clone(&small),
         on,

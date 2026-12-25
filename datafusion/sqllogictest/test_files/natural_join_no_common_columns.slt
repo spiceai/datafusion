@@ -1,0 +1,119 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+
+#   http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A NATURAL join whose sides share no column name pairs every row. An inner one is a
+# cross join; an outer one keeps its preserved rows when the other side is empty, as
+# LEFT JOIN ... ON true does; a semi join returns its side's rows when the other side has
+# rows, and an anti join when it has none.
+
+statement ok
+CREATE TABLE natural_no_common_a(x INT) AS VALUES (1), (2);
+
+statement ok
+CREATE TABLE natural_no_common_b(y INT) AS VALUES (10);
+
+statement ok
+CREATE TABLE natural_no_common_empty(y INT);
+
+query II rowsort
+SELECT * FROM natural_no_common_a NATURAL LEFT JOIN natural_no_common_empty
+----
+1 NULL
+2 NULL
+
+query II rowsort
+SELECT * FROM natural_no_common_empty NATURAL RIGHT JOIN natural_no_common_a
+----
+NULL 1
+NULL 2
+
+query II rowsort
+SELECT * FROM natural_no_common_a NATURAL FULL JOIN natural_no_common_empty
+----
+1 NULL
+2 NULL
+
+query II rowsort
+SELECT * FROM natural_no_common_a NATURAL LEFT JOIN natural_no_common_b
+----
+1 10
+2 10
+
+query II rowsort
+SELECT * FROM natural_no_common_a NATURAL FULL JOIN natural_no_common_b
+----
+1 10
+2 10
+
+query II rowsort
+SELECT * FROM natural_no_common_a NATURAL JOIN natural_no_common_b
+----
+1 10
+2 10
+
+query II rowsort
+SELECT * FROM natural_no_common_a NATURAL JOIN natural_no_common_empty
+----
+
+query I rowsort
+SELECT * FROM natural_no_common_a NATURAL LEFT SEMI JOIN natural_no_common_b
+----
+1
+2
+
+query I rowsort
+SELECT * FROM natural_no_common_a NATURAL LEFT SEMI JOIN natural_no_common_empty
+----
+
+query I rowsort
+SELECT * FROM natural_no_common_a NATURAL LEFT ANTI JOIN natural_no_common_b
+----
+
+query I rowsort
+SELECT * FROM natural_no_common_a NATURAL LEFT ANTI JOIN natural_no_common_empty
+----
+1
+2
+
+query I rowsort
+SELECT * FROM natural_no_common_b NATURAL RIGHT SEMI JOIN natural_no_common_a
+----
+1
+2
+
+query I rowsort
+SELECT * FROM natural_no_common_empty NATURAL RIGHT SEMI JOIN natural_no_common_a
+----
+
+query I rowsort
+SELECT * FROM natural_no_common_b NATURAL RIGHT ANTI JOIN natural_no_common_a
+----
+
+query I rowsort
+SELECT * FROM natural_no_common_empty NATURAL RIGHT ANTI JOIN natural_no_common_a
+----
+1
+2
+
+statement ok
+DROP TABLE natural_no_common_a;
+
+statement ok
+DROP TABLE natural_no_common_b;
+
+statement ok
+DROP TABLE natural_no_common_empty;

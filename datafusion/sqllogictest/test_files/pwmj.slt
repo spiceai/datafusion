@@ -2203,11 +2203,11 @@ JOIN (SELECT named_struct('x', value) AS k FROM range(0, 3)) r ON l.k < r.k;
 logical_plan
 01)Inner Join:  Filter: l.k < r.k
 02)--SubqueryAlias: l
-03)----Projection: named_struct(Utf8("x"), range().value) AS k
-04)------TableScan: range() projection=[value]
+03)----Projection: named_struct(Utf8("x"), range(Int64(0), Int64(3)).value) AS k
+04)------TableScan: range(Int64(0), Int64(3)) projection=[value]
 05)--SubqueryAlias: r
-06)----Projection: named_struct(Utf8("x"), range().value) AS k
-07)------TableScan: range() projection=[value]
+06)----Projection: named_struct(Utf8("x"), range(Int64(0), Int64(3)).value) AS k
+07)------TableScan: range(Int64(0), Int64(3)) projection=[value]
 physical_plan
 01)PiecewiseMergeJoin: operator=Lt, join_type=Inner, on=(k < k)
 02)--SortPreservingMergeExec: [k@0 DESC NULLS LAST]
@@ -2228,11 +2228,11 @@ JOIN (SELECT make_array(make_array(value)) AS k FROM range(0, 3)) r ON l.k < r.k
 logical_plan
 01)Inner Join:  Filter: l.k < r.k
 02)--SubqueryAlias: l
-03)----Projection: make_array(make_array(range().value)) AS k
-04)------TableScan: range() projection=[value]
+03)----Projection: make_array(make_array(range(Int64(0), Int64(3)).value)) AS k
+04)------TableScan: range(Int64(0), Int64(3)) projection=[value]
 05)--SubqueryAlias: r
-06)----Projection: make_array(make_array(range().value)) AS k
-07)------TableScan: range() projection=[value]
+06)----Projection: make_array(make_array(range(Int64(0), Int64(3)).value)) AS k
+07)------TableScan: range(Int64(0), Int64(3)) projection=[value]
 physical_plan
 01)PiecewiseMergeJoin: operator=Lt, join_type=Inner, on=(k < k)
 02)--SortPreservingMergeExec: [k@0 DESC NULLS LAST]

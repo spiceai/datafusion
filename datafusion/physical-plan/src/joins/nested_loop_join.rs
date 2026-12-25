@@ -14,6 +14,7 @@ use super::utils::{
     reorder_output_after_swap, swap_join_projection,
 };
 use crate::common::can_project;
+use crate::coop::cooperative;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::filter_pushdown::{
     ChildFilterDescription, FilterDescription, FilterPushdownPhase, PushedDownPredicate,
@@ -79,6 +80,9 @@ use parking_lot::Mutex;
 use crate::metrics::SpillMetrics;
 use crate::spill::replayable_spill_input::ReplayableStreamSource;
 use crate::spill::spill_manager::SpillManager;
+
+/// Disable disk spilling introduced in apache/datafusion#21448 as it comes with bugs, see <https://github.com/apache/datafusion/pull/27562>
+const ENABLE_MEMORY_LIMITED_EXECUTION: bool = false;
 
 #[expect(rustdoc::private_intra_doc_links)]
 /// NestedLoopJoinExec is a build-probe join operator designed for joins that
@@ -166,6 +170,8 @@ use crate::spill::spill_manager::SpillManager;
 ///   1 batch, for better cache locality and memory efficiency.
 ///
 /// # Memory-limited Execution
+/// Disabled in the Spice fork, see [`ENABLE_MEMORY_LIMITED_EXECUTION`].
+///
 /// When the memory budget is exceeded during left-side buffering, the operator
 /// falls back to a multi-pass strategy:
 /// 1. Buffer as many left rows as fit in memory (one "chunk")
@@ -724,7 +730,8 @@ impl ExecutionPlan for NestedLoopJoinExec {
             .enable_nlj_coordinated_fallback
             && need_produce_result_in_final(self.join_type)
             && right_partition_count > 1;
-        let can_spill = context.runtime_env().disk_manager.tmp_files_enabled()
+        let can_spill = ENABLE_MEMORY_LIMITED_EXECUTION
+            && context.runtime_env().disk_manager.tmp_files_enabled()
             && !coordinated_fallback_disabled;
 
         let build_side_data = self.build_side_data.try_once(|| {
@@ -764,7 +771,9 @@ impl ExecutionPlan for NestedLoopJoinExec {
             SpillState::Disabled
         };
 
-        Ok(Box::pin(NestedLoopJoinStream::new(
+        // A probe batch yields many output batches without polling an input;
+        // spend the cooperative budget per output batch so the task can yield.
+        Ok(Box::pin(cooperative(NestedLoopJoinStream::new(
             self.schema(),
             self.filter.clone(),
             self.join_type,
@@ -774,7 +783,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
             metrics,
             batch_size,
             spill_state,
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -4595,6 +4604,7 @@ pub(crate) mod tests {
     /// its batches a second time. Before that, the memory-limited fallback re-executed the child
     /// and silently dropped every batch the first pass had already consumed.
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn memory_limited_left_side_reads_the_child_once() -> Result<()> {
         let executions = Arc::new(AtomicUsize::new(0));
         let left = Arc::new(OneShotExec {
@@ -5473,6 +5483,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_overallocation() -> Result<()> {
         let left = build_table(
             ("a1", &vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 0]),
@@ -5572,6 +5583,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_inner_join() -> Result<()> {
         // Use a very small memory limit to force OOM → fallback to spill.
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
@@ -5602,6 +5614,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_left_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5632,6 +5645,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_left_semi_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5661,6 +5675,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_left_anti_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5691,6 +5706,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_left_mark_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5752,6 +5768,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_empty_inputs() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
 
@@ -5822,6 +5839,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_nlj_memory_limited_execution_is_disabled() -> Result<()> {
+        // Disk spilling is available, but a build side that does not fit in memory must still
+        // fail with ResourcesExhausted instead of falling back to memory-limited execution.
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::LeftMark,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+            JoinType::RightMark,
+        ] {
+            let task_ctx = task_ctx_with_memory_limit(50, 16)?;
+            let left = build_left_table();
+            let right = build_right_table();
+            let filter = prepare_join_filter();
+
+            let err = join_collect(left, right, &join_type, Some(filter), task_ctx)
+                .await
+                .unwrap_err();
+
+            assert_contains!(err.to_string(), "Resources exhausted");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_right_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5853,6 +5901,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_full_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5886,6 +5935,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_right_semi_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5915,6 +5965,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_right_anti_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -5945,6 +5996,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_right_mark_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table();
@@ -6065,6 +6117,7 @@ pub(crate) mod tests {
     /// partitions, and missing rows that a chunk's matches were merged at the
     /// wrong offset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_multi_partition_left_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table_multi_chunk();
@@ -6112,6 +6165,7 @@ pub(crate) mod tests {
     /// exactly once as unmatched-right rows, regardless of how many left
     /// chunks were processed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_multi_partition_full_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table_multi_chunk();
@@ -6156,6 +6210,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_multi_partition_left_semi_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table_multi_chunk();
@@ -6199,6 +6254,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_multi_partition_left_anti_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table_multi_chunk();
@@ -6239,6 +6295,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_multi_partition_left_mark_join() -> Result<()> {
         let task_ctx = task_ctx_with_memory_limit(50, 16)?;
         let left = build_left_table_multi_chunk();
@@ -6342,11 +6399,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_releases_memory_left_join() -> Result<()> {
         assert_memory_released_after_completion(JoinType::Left).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_releases_memory_full_join() -> Result<()> {
         assert_memory_released_after_completion(JoinType::Full).await
     }
@@ -6407,6 +6466,7 @@ pub(crate) mod tests {
     /// stall nor fail. As on the in-memory path, the dropped partition never
     /// reports probe completion, so the final left rows are not emitted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_dropped_partition_does_not_stall_peers() -> Result<()>
     {
         let (plan, task_ctx) = dropped_partition_test_plan(
@@ -6466,6 +6526,7 @@ pub(crate) mod tests {
     /// come out of that count as well, or the barrier would move on before the
     /// remaining partition has probed the chunk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_partition_dropped_while_waiting_for_peers()
     -> Result<()> {
         for join_type in LEFT_EMITTING_JOIN_TYPES {
@@ -6531,6 +6592,7 @@ pub(crate) mod tests {
     /// The load of a chunk is not tied to the partition that started it, so
     /// dropping that partition right away leaves the chunk to the others.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_partition_dropped_while_loading() -> Result<()> {
         let (plan, task_ctx) = dropped_partition_test_plan(
             build_right_table_one_batch_per_row(),
@@ -6611,6 +6673,7 @@ pub(crate) mod tests {
     /// The emitter owns the global bitmap from `ProbeEnd` on, so an error
     /// opening the final pass does not leave it reserved on a live plan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_final_pass_open_error_releases_bitmap() -> Result<()>
     {
         let inner = Arc::new(
@@ -6670,6 +6733,7 @@ pub(crate) mod tests {
     /// a partition that will report probe completion, or the bitmap would stay
     /// reserved for as long as the plan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_unpolled_partition_dropped() -> Result<()> {
         for join_type in LEFT_EMITTING_JOIN_TYPES {
             for after_spill in [false, true] {
@@ -6734,6 +6798,7 @@ pub(crate) mod tests {
     /// completion after that. Dropping it during the replay leaves it past the
     /// barrier's last chunk but unreported.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_full_join_dropped_during_right_replay() -> Result<()>
     {
         let (plan, task_ctx) = dropped_partition_test_plan(
@@ -6907,6 +6972,7 @@ pub(crate) mod tests {
     /// so a future change cannot quietly turn off the spill fallback for join
     /// types that never needed the shared bitmap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "memory-limited execution is disabled, see ENABLE_MEMORY_LIMITED_EXECUTION"]
     async fn test_nlj_memory_limited_fallback_disabled_right_join_still_spills()
     -> Result<()> {
         for join_type in [JoinType::Right, JoinType::Inner] {

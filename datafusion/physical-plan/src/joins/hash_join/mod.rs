@@ -4,7 +4,10 @@
 
 //! [`HashJoinExec`] Partitioned Hash Join Operator
 
-pub use exec::{HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild};
+pub use exec::{
+    CollectLeftAccumulator, HashJoinExec, HashJoinExecBuilder, MinMaxLeftAccumulator,
+    PreparedHashJoinBuild,
+};
 /// # Public Only for Internal Use:
 ///
 /// This is not a public API and is for internal use only; see [API policy] for details.
@@ -13,6 +16,7 @@ pub use exec::{HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild};
 #[doc(hidden)]
 pub use partitioned_hash_eval::HashTableLookupExpr;
 pub use partitioned_hash_eval::{HashExpr, SeededRandomState};
+pub use shared_bounds::{ColumnBounds, MinMaxColumnBounds};
 
 mod exec;
 mod inlist_builder;

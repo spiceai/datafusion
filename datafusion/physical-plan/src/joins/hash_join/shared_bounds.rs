@@ -5,7 +5,8 @@
 //! Utilities for shared build-side information. Used in dynamic filter pushdown in Hash Joins.
 // TODO: include the link to the Dynamic Filter blog post.
 
-use std::fmt;
+use std::any::Any;
+use std::fmt::{self, Debug};
 use std::sync::Arc;
 
 use crate::ExecutionPlan;
@@ -43,69 +44,147 @@ use datafusion_physical_expr::{
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
+/// Trait representing some set of bounds for a column used in join dynamic filtering.
+///
+/// Bounds could be min/max values, or some other type of custom bounds that can be
+/// represented by a physical expression. This is the dyn-able bounds type returned by
+/// [`CollectLeftAccumulator::evaluate`](super::exec::CollectLeftAccumulator::evaluate),
+/// allowing downstream code to plug a custom left-side accumulator.
+///
+/// Refer to the [`MinMaxColumnBounds`] implementation for an example of min/max bounds,
+/// which is the native default behavior of [`HashJoinExec`](super::exec::HashJoinExec).
+pub trait ColumnBounds: Send + Sync + Debug {
+    /// Upcast to [`Any`] so callers can downcast to a concrete bounds type.
+    ///
+    /// The native perfect-hash-join path downcasts to [`MinMaxColumnBounds`] to recover
+    /// the concrete min/max values; custom bounds types simply will not match.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Creates a physical expression representing the bounds for this column (the
+    /// probe-side / right expression the dynamic filter is applied to).
+    ///
+    /// # Arguments
+    ///
+    /// * `expr` - The physical expression to constrain with these bounds.
+    ///
+    /// # Returns
+    /// `Ok(Arc<dyn PhysicalExpr>)` if creating the bounds expression succeeds, or an error otherwise.
+    fn physical_expr(&self, expr: Arc<dyn PhysicalExpr>)
+    -> Result<Arc<dyn PhysicalExpr>>;
+
+    /// Bounds covering every value that either `self` or `other` covers, or
+    /// `None` when the two cannot be combined.
+    ///
+    /// A partitioned join merges the bounds of its build partitions into one
+    /// filter with this. On `None`, the default, it instead routes each probe row
+    /// to the filter of its own build partition.
+    fn union(&self, _other: &dyn ColumnBounds) -> Option<Arc<dyn ColumnBounds>> {
+        None
+    }
+}
+
 /// Represents the minimum and maximum values for a specific column.
 /// Used in dynamic filter pushdown to establish value boundaries.
+///
+/// This is the native [`ColumnBounds`] implementation backing the default
+/// `MinMaxLeftAccumulator`; it preserves the min/max range-predicate behavior and is the
+/// concrete type the perfect-hash-join path downcasts to.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ColumnBounds {
+pub struct MinMaxColumnBounds {
     /// The minimum value observed for this column
     pub(crate) min: ScalarValue,
     /// The maximum value observed for this column
     pub(crate) max: ScalarValue,
 }
 
-impl ColumnBounds {
+impl MinMaxColumnBounds {
     pub(crate) fn new(min: ScalarValue, max: ScalarValue) -> Self {
         Self { min, max }
     }
 }
 
+impl ColumnBounds for MinMaxColumnBounds {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn physical_expr(
+        &self,
+        expr: Arc<dyn PhysicalExpr>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        // Create predicate: col >= min AND col <= max
+        let min_expr = Arc::new(BinaryExpr::new(
+            Arc::clone(&expr),
+            Operator::GtEq,
+            lit(self.min.clone()),
+        )) as Arc<dyn PhysicalExpr>;
+        let max_expr = Arc::new(BinaryExpr::new(
+            Arc::clone(&expr),
+            Operator::LtEq,
+            lit(self.max.clone()),
+        )) as Arc<dyn PhysicalExpr>;
+        let range_expr = Arc::new(BinaryExpr::new(min_expr, Operator::And, max_expr))
+            as Arc<dyn PhysicalExpr>;
+        Ok(range_expr)
+    }
+
+    /// A NULL bound means that side holds no non-null key, so it never widens
+    /// the other side's bound.
+    fn union(&self, other: &dyn ColumnBounds) -> Option<Arc<dyn ColumnBounds>> {
+        let other = other.as_any().downcast_ref::<Self>()?;
+        let min = if !other.min.is_null() && (self.min.is_null() || other.min < self.min)
+        {
+            &other.min
+        } else {
+            &self.min
+        };
+        let max = if !other.max.is_null() && (self.max.is_null() || other.max > self.max)
+        {
+            &other.max
+        } else {
+            &self.max
+        };
+        Some(Arc::new(Self::new(min.clone(), max.clone())))
+    }
+}
+
 /// Represents the bounds for all join key columns from a single partition.
-/// This contains the min/max values computed from one partition's build-side data.
+/// This contains the bounds computed from one partition's build-side data.
 #[derive(Debug, Clone)]
 pub(crate) struct PartitionBounds {
-    /// Min/max bounds for each join key column in this partition.
+    /// Bounds for each join key column in this partition.
     /// Index corresponds to the join key expression index.
-    column_bounds: Vec<ColumnBounds>,
+    column_bounds: Vec<Arc<dyn ColumnBounds>>,
 }
 
 impl PartitionBounds {
-    pub(crate) fn new(column_bounds: Vec<ColumnBounds>) -> Self {
+    pub(crate) fn new(column_bounds: Vec<Arc<dyn ColumnBounds>>) -> Self {
         Self { column_bounds }
     }
 
-    pub(crate) fn get_column_bounds(&self, index: usize) -> Option<&ColumnBounds> {
+    pub(crate) fn get_column_bounds(
+        &self,
+        index: usize,
+    ) -> Option<&Arc<dyn ColumnBounds>> {
         self.column_bounds.get(index)
     }
 
     /// Bounds covering both `self` and `other`, which must describe the same
-    /// columns. A NULL bound means the partition holds no non-null key in that
-    /// column, so it never widens the other side's bound.
-    fn union(self, other: &PartitionBounds) -> PartitionBounds {
+    /// columns, or `None` when some column's bounds cannot be combined (see
+    /// [`ColumnBounds::union`]).
+    fn union(&self, other: &PartitionBounds) -> Option<PartitionBounds> {
         // Every non-empty partition of a join reports one bound per join key.
         debug_assert_eq!(
             self.column_bounds.len(),
             other.column_bounds.len(),
             "partitions report bounds for different numbers of columns"
         );
-        let column_bounds = self
-            .column_bounds
-            .into_iter()
+        self.column_bounds
+            .iter()
             .zip(&other.column_bounds)
-            .map(|(a, b)| {
-                let min = if !b.min.is_null() && (a.min.is_null() || b.min < a.min) {
-                    b.min.clone()
-                } else {
-                    a.min
-                };
-                let max = if !b.max.is_null() && (a.max.is_null() || b.max > a.max) {
-                    b.max.clone()
-                } else {
-                    a.max
-                };
-                ColumnBounds::new(min, max)
-            })
-            .collect();
-        PartitionBounds::new(column_bounds)
+            .map(|(a, b)| a.union(b.as_ref()))
+            .collect::<Option<Vec<_>>>()
+            .map(PartitionBounds::new)
     }
 }
 
@@ -181,32 +260,22 @@ fn create_membership_predicate(
 fn create_bounds_predicate(
     on_right: &[PhysicalExprRef],
     bounds: &PartitionBounds,
-) -> Option<Arc<dyn PhysicalExpr>> {
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     let mut column_predicates = Vec::with_capacity(on_right.len());
 
     for (col_idx, right_expr) in on_right.iter().enumerate() {
         if let Some(column_bounds) = bounds.get_column_bounds(col_idx) {
-            // Create predicate: col >= min AND col <= max
-            let min_expr = Arc::new(BinaryExpr::new(
-                Arc::clone(right_expr),
-                Operator::GtEq,
-                lit(column_bounds.min.clone()),
-            )) as Arc<dyn PhysicalExpr>;
-            let max_expr = Arc::new(BinaryExpr::new(
-                Arc::clone(right_expr),
-                Operator::LtEq,
-                lit(column_bounds.max.clone()),
-            )) as Arc<dyn PhysicalExpr>;
-            let range_expr = Arc::new(BinaryExpr::new(min_expr, Operator::And, max_expr))
-                as Arc<dyn PhysicalExpr>;
+            // Delegate to the bounds implementation. For the native
+            // `MinMaxColumnBounds` this produces `col >= min AND col <= max`.
+            let range_expr = column_bounds.physical_expr(Arc::clone(right_expr))?;
             column_predicates.push(range_expr);
         }
     }
 
     if column_predicates.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(
+        Ok(Some(
             column_predicates
                 .into_iter()
                 .reduce(|acc, pred| {
@@ -214,7 +283,7 @@ fn create_bounds_predicate(
                         as Arc<dyn PhysicalExpr>
                 })
                 .unwrap(),
-        )
+        ))
     }
 }
 
@@ -671,7 +740,7 @@ impl SharedBuildAccumulator {
                     &HASH_JOIN_SEED,
                     self.probe_schema.as_ref(),
                 )?;
-                let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
+                let bounds_expr = create_bounds_predicate(&self.on_right, &bounds)?;
 
                 if let Some(filter_expr) =
                     combine_membership_and_bounds(membership_expr, bounds_expr)
@@ -732,10 +801,17 @@ impl SharedBuildAccumulator {
                         members.push((partition_id, pushdown.clone(), bounds.clone()));
                         members
                     });
-                    merged_bounds = Some(match merged_bounds {
-                        None => bounds.clone(),
-                        Some(merged) => merged.union(&bounds),
-                    });
+                    if members.is_some() {
+                        merged_bounds = match merged_bounds {
+                            None => Some(bounds.clone()),
+                            Some(merged) => merged.union(&bounds),
+                        };
+                        // Without bounds that cover every partition, each keeps
+                        // its own filter.
+                        if merged_bounds.is_none() {
+                            members = None;
+                        }
+                    }
 
                     let membership_expr = create_membership_predicate(
                         &self.on_right,
@@ -743,7 +819,7 @@ impl SharedBuildAccumulator {
                         &HASH_JOIN_SEED,
                         self.probe_schema.as_ref(),
                     )?;
-                    let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
+                    let bounds_expr = create_bounds_predicate(&self.on_right, &bounds)?;
                     let then_expr =
                         combine_membership_and_bounds(membership_expr, bounds_expr)
                             .unwrap_or_else(|| lit(true));
@@ -924,8 +1000,10 @@ impl SharedBuildAccumulator {
             )?)
         };
 
-        let bounds = merged_bounds
-            .and_then(|bounds| create_bounds_predicate(&self.on_right, &bounds));
+        let bounds = match merged_bounds {
+            Some(bounds) => create_bounds_predicate(&self.on_right, &bounds)?,
+            None => None,
+        };
         Ok(combine_membership_and_bounds(Some(membership), bounds)
             .expect("membership predicate is always present"))
     }
@@ -977,7 +1055,10 @@ impl SharedBuildAccumulator {
         if self.on_right.len() != 1 {
             return None;
         }
-        let merged = merged_bounds?.get_column_bounds(0)?;
+        fn min_max(bounds: &PartitionBounds) -> Option<&MinMaxColumnBounds> {
+            bounds.get_column_bounds(0)?.as_any().downcast_ref()
+        }
+        let merged = min_max(merged_bounds?)?;
         let parts = members
             .iter()
             .map(|(_, pushdown, bounds)| match pushdown {
@@ -985,12 +1066,10 @@ impl SharedBuildAccumulator {
                     Some(KeyRangePart::Bitmap(bitmap))
                 }
                 PushdownStrategy::InList(keys) => Some(KeyRangePart::Keys(keys.as_ref())),
-                _ => bounds
-                    .get_column_bounds(0)
-                    .map(|bounds| KeyRangePart::Range {
-                        min: &bounds.min,
-                        max: &bounds.max,
-                    }),
+                _ => min_max(bounds).map(|bounds| KeyRangePart::Range {
+                    min: &bounds.min,
+                    max: &bounds.max,
+                }),
             })
             .collect::<Option<Vec<_>>>()?;
         if parts
@@ -1066,7 +1145,7 @@ impl SharedBuildAccumulator {
     }
 }
 
-impl fmt::Debug for SharedBuildAccumulator {
+impl Debug for SharedBuildAccumulator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SharedBuildAccumulator")
     }
@@ -1200,10 +1279,10 @@ mod tests {
     }
 
     fn bounds(min: i32, max: i32) -> PartitionBounds {
-        PartitionBounds::new(vec![ColumnBounds::new(
+        PartitionBounds::new(vec![Arc::new(MinMaxColumnBounds::new(
             ScalarValue::Int32(Some(min)),
             ScalarValue::Int32(Some(max)),
-        )])
+        )) as Arc<dyn ColumnBounds>])
     }
 
     fn no_bounds() -> PartitionBounds {
@@ -2035,10 +2114,10 @@ mod tests {
             let bounds = PartitionBounds::new(
                 (0..=value_keys as i32)
                     .map(|i| {
-                        ColumnBounds::new(
+                        Arc::new(MinMaxColumnBounds::new(
                             ScalarValue::Int32(Some(10 * i)),
                             ScalarValue::Int32(Some(10 * i + 5)),
-                        )
+                        )) as Arc<dyn ColumnBounds>
                     })
                     .collect(),
             );

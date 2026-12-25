@@ -7,9 +7,11 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, RecordBatch, UInt32Array, new_empty_array};
+use arrow::array::{
+    Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array, new_empty_array,
+};
 use arrow::compute::{TakeOptions, concat, concat_batches, take};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{FieldRef, SchemaRef};
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 
 /// A logically contiguous batch backed by a sequence of [`RecordBatch`]es
@@ -57,20 +59,22 @@ pub(crate) struct LogicalBatch {
 }
 
 impl LogicalBatch {
-    /// Creates a logical batch from `batches`, which must all have `schema`.
+    /// Creates a logical batch from `batches`, which are read with `schema`. As
+    /// in `concat_batches`, a batch may have other column names, nullability or
+    /// metadata, because a remote source can send them.
     ///
     /// # Errors
     ///
-    /// Returns an execution error if a batch has a different schema or the
-    /// total row count overflows.
+    /// Returns an execution error if the columns of a batch do not fit `schema`
+    /// or the total row count overflows.
     pub(crate) fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<Self> {
-        if batches.iter().any(|batch| batch.schema() != schema) {
-            return exec_err!("LogicalBatch input batches must have the same schema");
+        let mut segments = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let batch = with_schema(batch, &schema)?;
+            if batch.num_rows() > 0 {
+                segments.push(batch);
+            }
         }
-        let segments: Vec<RecordBatch> = batches
-            .into_iter()
-            .filter(|batch| batch.num_rows() > 0)
-            .collect();
         let mut offsets = Vec::with_capacity(segments.len() + 1);
         let mut num_rows: usize = 0;
         offsets.push(num_rows);
@@ -300,6 +304,45 @@ impl LogicalBatch {
     }
 }
 
+/// Reads the columns of `batch` with `schema`, by position. A source can name its columns
+/// differently, but one with the name and the type of another column shows that the order
+/// differs, and then neither the position nor the name is safe.
+fn with_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    if batch.schema_ref() == schema {
+        return Ok(batch);
+    }
+    let sent = batch.schema_ref();
+    for (declared, (sent, column)) in schema
+        .fields()
+        .iter()
+        .zip(sent.fields().iter().zip(batch.columns()))
+    {
+        let is_another_column = |other: &FieldRef| {
+            other.name() == sent.name() && other.data_type() == sent.data_type()
+        };
+        if declared.name() != sent.name() && schema.fields().iter().any(is_another_column)
+        {
+            return exec_err!(
+                "LogicalBatch input batch does not fit its schema: column '{}' is in the place of column '{}'",
+                sent.name(),
+                declared.name()
+            );
+        }
+        // Arrow looks for the NULLs of the array itself and not of its dictionary.
+        if !declared.is_nullable() && column.logical_null_count() > 0 {
+            return exec_err!(
+                "LogicalBatch input batch does not fit its schema: column '{}' is declared as non-nullable but contains null values",
+                declared.name()
+            );
+        }
+    }
+    let (_, columns, num_rows) = batch.into_parts();
+    let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+    RecordBatch::try_new_with_options(Arc::clone(schema), columns, &options).map_err(
+        |e| exec_datafusion_err!("LogicalBatch input batch does not fit its schema: {e}"),
+    )
+}
+
 impl From<RecordBatch> for LogicalBatch {
     fn from(batch: RecordBatch) -> Self {
         let num_rows = batch.num_rows();
@@ -427,7 +470,7 @@ mod tests {
 
     use std::ops::Range;
 
-    use arrow::array::{AsArray, Int32Array, StringArray};
+    use arrow::array::{AsArray, DictionaryArray, Int32Array, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion_common::DataFusionError;
 
@@ -682,6 +725,106 @@ mod tests {
         }
     }
 
+    /// The segments, their slices and the gathered rows all have the declared
+    /// schema, as `concat_batches` returned it.
+    #[test]
+    fn batches_are_read_with_the_declared_schema() -> Result<()> {
+        let sent = |nullable: bool| {
+            let field = Field::new("remote", DataType::Int32, nullable)
+                .with_metadata([("k".to_string(), "v".to_string())]);
+            Arc::new(Schema::new(vec![field]))
+        };
+        let column =
+            |values: Vec<Option<i32>>| -> ArrayRef { Arc::new(Int32Array::from(values)) };
+        let first = RecordBatch::try_new(sent(false), vec![column(vec![Some(1)])])?;
+        let second = RecordBatch::try_new(sent(true), vec![column(vec![None, Some(3)])])?;
+        let empty = RecordBatch::new_empty(sent(false));
+
+        let declared =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let batches = vec![first.clone(), empty, second.clone()];
+        let expected = concat_batches(&declared, &batches)?;
+        let logical = LogicalBatch::new(Arc::clone(&declared), batches)?;
+        assert_eq!(logical.slice(0, 3)?, expected);
+        assert_eq!(logical.slice(0, 1)?, expected.slice(0, 1));
+        assert_eq!(logical.into_batches()[1], expected.slice(1, 2));
+
+        // A NULL that the declared schema rules out, and another type.
+        let not_null =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let error = LogicalBatch::new(Arc::clone(&not_null), vec![first.clone(), second])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declared as non-nullable"), "{error}");
+        let other_type =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let error = LogicalBatch::new(other_type, vec![first])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("column types must match"), "{error}");
+        Ok(())
+    }
+
+    /// A NULL in the dictionary of a column that is declared without NULLs, and columns in
+    /// another order than the declared one.
+    #[test]
+    fn batches_that_do_not_fit_the_declared_schema() -> Result<()> {
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::new(Int64Array::from(vec![Some(10), None])),
+        )?;
+        let ints = |values: Vec<i64>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
+        let schema = |fields: &[(&str, &DataType, bool)]| {
+            let fields = fields.iter().map(|(name, data_type, nullable)| {
+                Field::new(*name, (*data_type).clone(), *nullable)
+            });
+            Arc::new(Schema::new(fields.collect::<Vec<_>>()))
+        };
+        let (int, encoded) = (&DataType::Int64, dictionary.data_type().clone());
+        let encoded = &encoded;
+        let declared = schema(&[("id", int, false), ("price", encoded, false)]);
+        let build = |declared: &SchemaRef, sent, columns| {
+            LogicalBatch::new(
+                Arc::clone(declared),
+                vec![RecordBatch::try_new(sent, columns)?],
+            )
+        };
+
+        let sent = schema(&[("id", int, true), ("price", encoded, true)]);
+        let columns = vec![ints(vec![1, 2]), Arc::new(dictionary.clone()) as ArrayRef];
+        let error = build(&declared, sent, columns).unwrap_err().to_string();
+        assert!(
+            error.contains("column 'price' is declared as non-nullable"),
+            "{error}"
+        );
+        // The same batch without that row.
+        let sent = schema(&[("id", int, true), ("price", encoded, true)]);
+        let columns = vec![ints(vec![1]), Arc::new(dictionary.slice(0, 1)) as ArrayRef];
+        assert_eq!(build(&declared, sent, columns)?.num_rows(), 1);
+
+        let declared = schema(&[("id", int, true), ("price", int, true)]);
+        let columns = || vec![ints(vec![10]), ints(vec![1])];
+        for names in [["price", "id"], ["cost", "id"]] {
+            let sent = schema(&names.map(|name| (name, int, true)));
+            let error = build(&declared, sent, columns()).unwrap_err().to_string();
+            assert!(error.contains("is in the place of column"), "{error}");
+        }
+        let renamed = schema(&[("remote_id", int, true), ("price", int, true)]);
+        assert_eq!(build(&declared, renamed, columns())?.num_rows(), 1);
+
+        // The Int64 `id` cannot be the declared Int32 `id`, so the names differ and not the order.
+        let small = &DataType::Int32;
+        let declared = schema(&[("id", small, true), ("price", int, true)]);
+        for name in ["remote_id", "id"] {
+            let sent = schema(&[(name, small, true), ("id", int, true)]);
+            let columns = vec![Arc::new(Int32Array::from(vec![1])) as _, ints(vec![10])];
+            let batch = build(&declared, sent, columns)?;
+            assert_eq!(batch.schema(), declared);
+            assert_eq!(batch.num_rows(), 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn construction_errors() {
         let empty_schema = Arc::new(Schema::empty());
@@ -696,7 +839,7 @@ mod tests {
             RecordBatch::try_new_with_options(
                 Arc::clone(&empty_schema),
                 vec![],
-                &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows)),
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
             )
             .unwrap()
         };
@@ -723,7 +866,7 @@ mod tests {
             RecordBatch::try_new_with_options(
                 Arc::clone(&schema),
                 vec![],
-                &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows)),
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
             )
             .unwrap()
         };

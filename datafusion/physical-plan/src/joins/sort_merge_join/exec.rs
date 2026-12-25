@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::bitwise_stream::BitwiseSortMergeJoinStream;
 use super::materializing_stream::MaterializingSortMergeJoinStream;
 use super::metrics::SortMergeJoinMetrics;
+use crate::coop::make_cooperative;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::expressions::PhysicalSortExpr;
 use crate::joins::utils::{
@@ -604,6 +605,10 @@ impl ExecutionPlan for SortMergeJoinExec {
             &self.metrics,
             &context,
         )?;
+        // Many equal keys make the join emit many batches per input batch;
+        // let Tokio preempt it so the query stays cancellable
+        // (apache/datafusion#19358).
+        let joined = make_cooperative(joined);
 
         let Some(projection) = self.projection.clone() else {
             return Ok(joined);

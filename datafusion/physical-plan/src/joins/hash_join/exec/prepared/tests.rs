@@ -52,7 +52,7 @@ fn batch(keys: Vec<Option<i64>>) -> RecordBatch {
 fn join(build_schema: SchemaRef, probe: RecordBatch) -> Result<HashJoinExec> {
     let right =
         TestMemoryExec::try_new_exec(&[vec![probe.clone()]], probe.schema(), None)?;
-    HashJoinExecBuilder::new(
+    <HashJoinExecBuilder>::new(
         Arc::new(EmptyExec::new(build_schema)),
         right,
         vec![(
@@ -112,7 +112,7 @@ async fn run(join: &HashJoinExec) -> Result<Vec<RecordBatch>> {
 }
 
 fn with_probe_filter(join: HashJoinExec) -> Result<HashJoinExec> {
-    let filter = HashJoinExec::create_dynamic_filter(&join.on);
+    let filter = <HashJoinExec>::create_dynamic_filter(&join.on);
     let probe = Arc::new(FilterExec::try_new(
         Arc::clone(&filter) as _,
         Arc::clone(join.right()),
@@ -192,7 +192,7 @@ async fn prepared_build_placeholder_properties_and_reset() -> Result<()> {
         LexOrdering::new(vec![ascending("key", 0)]).unwrap(),
         TestMemoryExec::try_new_exec(&[vec![probe]], probe_schema, None)?,
     ));
-    let base = HashJoinExecBuilder::new(
+    let base = <HashJoinExecBuilder>::new(
         left,
         right,
         vec![(
