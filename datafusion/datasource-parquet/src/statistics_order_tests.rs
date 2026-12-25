@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use arrow::array::{BooleanArray, record_batch};
+use arrow::array::{BooleanArray, RecordBatch, record_batch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion_common::pruning::{PrunableStatistics, PruningStatistics};
@@ -292,6 +292,75 @@ impl TestFile {
                     .true_count()
             })
             .sum()
+    }
+}
+
+/// Writes a file with one row group per batch. With `deprecated`, the row groups have
+/// only these bounds of column 0, in the deprecated fields, and no page index.
+fn file_with_row_groups(
+    batches: &[RecordBatch],
+    deprecated: Option<Vec<ParquetStatistics>>,
+) -> TestFile {
+    let schema = batches[0].schema();
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), None).unwrap();
+    for batch in batches {
+        writer.write(batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+
+    let is_deprecated = deprecated.is_some();
+    if let Some(statistics) = deprecated {
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&Bytes::from(bytes.clone()))
+            .unwrap();
+        let row_groups = metadata
+            .row_groups()
+            .iter()
+            .zip(statistics)
+            .map(|(row_group, statistics)| {
+                let column = row_group
+                    .column(0)
+                    .clone()
+                    .into_builder()
+                    .set_statistics(statistics)
+                    .set_column_index_offset(None)
+                    .set_column_index_length(None)
+                    .set_offset_index_offset(None)
+                    .set_offset_index_length(None)
+                    .build()
+                    .unwrap();
+                row_group
+                    .clone()
+                    .into_builder()
+                    .set_column_metadata(vec![column])
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+        let footer = footer_start(&bytes);
+        bytes.truncate(footer);
+        ParquetMetaDataWriter::new(&mut bytes, &metadata)
+            .finish()
+            .unwrap();
+    }
+
+    let bytes = Bytes::from(bytes);
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes)
+        .unwrap();
+    assert_eq!(metadata.num_row_groups(), batches.len());
+    for row_group in metadata.row_groups() {
+        let statistics = row_group.column(0).statistics().unwrap();
+        assert_eq!(statistics.is_min_max_deprecated(), is_deprecated);
+        assert!(statistics.min_bytes_opt().is_some());
+    }
+    TestFile {
+        bytes,
+        schema,
+        metadata: Arc::new(metadata),
     }
 }
 
@@ -738,6 +807,107 @@ fn signed_decimal_byte_array_statistics_remain_usable() {
             &metrics(),
         );
         assert!(!row_groups.build().should_scan(0));
+    }
+}
+
+/// The deprecated bounds are in signed order. That is wrong for a string and for an
+/// unsigned integer, but the order of BOOLEAN is the same.
+#[test]
+fn deprecated_bounds_prune_booleans_but_not_strings_or_unsigned_integers() {
+    let boolean =
+        |value| ParquetStatistics::boolean(Some(value), Some(value), None, Some(0), true);
+    let int =
+        |min, max| ParquetStatistics::int32(Some(min), Some(max), None, Some(0), true);
+    let string = |min: &str, max: &str| {
+        ParquetStatistics::byte_array(
+            Some(min.into()),
+            Some(max.into()),
+            None,
+            Some(0),
+            true,
+        )
+    };
+    let booleans = [
+        record_batch!(("a", Boolean, [false, false])).unwrap(),
+        record_batch!(("a", Boolean, [true, true, true])).unwrap(),
+    ];
+    // The batches, the filter, how many rows match, the deprecated bounds, and the row
+    // groups to read with these and with the modern bounds
+    for (batches, filter, rows, deprecated, with_deprecated, with_modern) in [
+        (
+            booleans.clone(),
+            col("a").eq(lit(true)),
+            3,
+            vec![boolean(false), boolean(true)],
+            vec![1],
+            vec![1],
+        ),
+        (
+            booleans,
+            col("a").eq(lit(false)),
+            2,
+            vec![boolean(false), boolean(true)],
+            vec![0],
+            vec![0],
+        ),
+        // 4294967295 is -1 in signed order
+        (
+            [
+                record_batch!(("a", UInt32, [1, u32::MAX])).unwrap(),
+                record_batch!(("a", UInt32, [2, 3])).unwrap(),
+            ],
+            col("a").eq(lit(u32::MAX)),
+            1,
+            vec![int(-1, 1), int(2, 3)],
+            vec![0, 1],
+            vec![0],
+        ),
+        // The first byte of "\u{e9}" is negative in signed order
+        (
+            [
+                record_batch!(("a", Utf8, ["a", "\u{e9}"])).unwrap(),
+                record_batch!(("a", Utf8, ["b", "c"])).unwrap(),
+            ],
+            col("a").eq(lit("\u{e9}")),
+            1,
+            vec![string("\u{e9}", "a"), string("b", "c")],
+            vec![0, 1],
+            vec![0],
+        ),
+    ] {
+        for (deprecated, expected) in
+            [(Some(deprecated), with_deprecated), (None, with_modern)]
+        {
+            let context = format!("{filter}, deprecated={}", deprecated.is_some());
+            let file = file_with_row_groups(&batches, deprecated);
+            let (physical, predicate) = file.predicate(&filter);
+            assert!(file.file_matches(&predicate), "{context}");
+            let row_groups = file.row_group_plan(&predicate);
+            assert_eq!(row_groups.row_group_indexes(), expected, "{context}");
+            assert_eq!(file.matching_rows(&physical, row_groups), rows, "{context}");
+            // The file has bounds only when those of each row group are used
+            assert_eq!(
+                file.statistics().column_statistics[0].min_value != Precision::Absent,
+                expected.len() == 1,
+                "{context}"
+            );
+
+            let mut pruner = RowGroupPruner::new(
+                physical,
+                Arc::clone(&file.schema),
+                Arc::clone(&file.metadata),
+                Count::new(),
+                Count::new(),
+                MAX_IN_LIST_SIZE,
+            );
+            for index in 0..batches.len() {
+                assert_eq!(
+                    pruner.should_prune(&[index]),
+                    !expected.contains(&index),
+                    "{context}, row group {index}"
+                );
+            }
+        }
     }
 }
 

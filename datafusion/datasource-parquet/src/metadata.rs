@@ -136,7 +136,8 @@ pub(crate) fn has_untrusted_min_max_order(
 /// Whether any row group provides bounds in the deprecated signed order for a
 /// column with an unsigned order, or the logical order of a byte array is
 /// undefined. Unsigned integers have the same problem as byte arrays: the
-/// deprecated bounds compare 4294967295 as -1.
+/// deprecated bounds compare 4294967295 as -1. BOOLEAN has an unsigned order too, but
+/// false is before true in both, so its deprecated bounds are right.
 pub(crate) fn has_untrusted_unsigned_stats<'a>(
     parquet_schema: &SchemaDescriptor,
     parquet_column_index: Option<usize>,
@@ -144,7 +145,8 @@ pub(crate) fn has_untrusted_unsigned_stats<'a>(
 ) -> bool {
     parquet_column_index.is_some_and(|index| {
         let column = parquet_schema.column(index);
-        let is_unsigned = column.sort_order() == SortOrder::UNSIGNED;
+        let is_unsigned = column.sort_order() == SortOrder::UNSIGNED
+            && column.physical_type() != PhysicalType::BOOLEAN;
         (is_unsigned || requires_unsigned_byte_array_order(&column))
             && (!is_unsigned
                 || row_groups.into_iter().any(|group| {
