@@ -10,7 +10,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use async_trait::async_trait;
 use datafusion::prelude::*;
 use datafusion_common::test_util::format_batches;
-use datafusion_common::{Result, ScalarValue, assert_batches_eq, plan_err};
+use datafusion_common::{Result, ScalarValue, assert_batches_eq, exec_err, plan_err};
 use datafusion_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -387,7 +387,7 @@ async fn call_external_service(arg1: ColumnarValue) -> Result<ColumnarValue> {
 }
 
 /// A user-defined signature may skip an optional parameter in a call with named
-/// arguments, so an async function has to coerce its own arguments too.
+/// arguments. The skipped one is NULL, so each argument keeps the place of its name.
 #[tokio::test]
 async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
     #[derive(Debug, PartialEq, Eq, Hash)]
@@ -429,8 +429,13 @@ async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
             &self,
             args: ScalarFunctionArgs,
         ) -> Result<ColumnarValue> {
-            let types = args.args.iter().map(ColumnarValue::data_type);
-            let text = format!("{:?}", types.collect::<Vec<_>>());
+            let mut text = args.args[0].data_type().to_string();
+            for value in &args.args[1..] {
+                let ColumnarValue::Scalar(value) = value else {
+                    return exec_err!("describe_call: expected a constant");
+                };
+                text += &format!(",{value}");
+            }
             Ok(ColumnarValue::Scalar(ScalarValue::from(text)))
         }
     }
@@ -448,7 +453,9 @@ async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
     let result = ctx
         .sql(
             "SELECT describe_call(id, 1, model => 'm') AS skipped, \
-             describe_call(id, 1, model => 'm', instructions => 'i') AS all_named \
+             describe_call(id, 1, model => 'm', instructions => 'i') AS all_named, \
+             describe_call(id, 1, instructions => 'i') AS last, \
+             describe_call(id, model => 'm') AS two_skipped \
              FROM test_table LIMIT 1",
         )
         .await?
@@ -456,11 +463,11 @@ async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
         .await?;
     assert_batches_eq!(
         &[
-            "+---------------------+---------------------------+",
-            "| skipped             | all_named                 |",
-            "+---------------------+---------------------------+",
-            "| [Utf8, Int64, Utf8] | [Utf8, Int64, Utf8, Utf8] |",
-            "+---------------------+---------------------------+",
+            "+---------------+------------+----------+------------------+",
+            "| skipped       | all_named  | last     | two_skipped      |",
+            "+---------------+------------+----------+------------------+",
+            "| Utf8,1,NULL,m | Utf8,1,i,m | Utf8,1,i | Utf8,NULL,NULL,m |",
+            "+---------------+------------+----------+------------------+",
         ],
         &result
     );

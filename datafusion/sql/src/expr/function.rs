@@ -318,8 +318,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
             let resolved_args = if arg_names.iter().any(|name| name.is_some()) {
                 if let Some(param_names) = &fm.signature().parameter_names {
-                    datafusion_expr::arguments::resolve_arguments_for_signature(
-                        fm.signature(),
+                    datafusion_expr::arguments::resolve_arguments_for_scalar(
+                        &fm,
                         param_names,
                         args,
                         arg_names,

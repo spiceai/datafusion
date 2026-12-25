@@ -4,8 +4,8 @@
 
 //! Argument resolution logic for named function parameters
 
-use crate::{Expr, Signature, TypeSignature};
-use datafusion_common::{Result, plan_err};
+use crate::{Expr, ScalarUDF, Signature, TypeSignature};
+use datafusion_common::{Result, ScalarValue, plan_err};
 
 /// Represents a named function argument with its original case and quote information.
 ///
@@ -54,7 +54,7 @@ pub fn resolve_function_arguments(
     args: Vec<Expr>,
     arg_names: Vec<Option<ArgumentName>>,
 ) -> Result<Vec<Expr>> {
-    resolve_arguments(param_names, args, arg_names, false)
+    resolve_arguments(param_names, args, arg_names, Gaps::Refused)
 }
 
 /// Like [`resolve_function_arguments`], but leaves skipped parameters out, as in
@@ -64,7 +64,7 @@ pub fn resolve_sparse_function_arguments(
     args: Vec<Expr>,
     arg_names: Vec<Option<ArgumentName>>,
 ) -> Result<Vec<Expr>> {
-    resolve_arguments(param_names, args, arg_names, true)
+    resolve_arguments(param_names, args, arg_names, Gaps::LeftOut)
 }
 
 /// Resolves the arguments of a function with `signature`. Only a `UserDefined`
@@ -75,15 +75,46 @@ pub fn resolve_arguments_for_signature(
     args: Vec<Expr>,
     arg_names: Vec<Option<ArgumentName>>,
 ) -> Result<Vec<Expr>> {
-    let allow_gaps = matches!(signature.type_signature, TypeSignature::UserDefined);
-    resolve_arguments(param_names, args, arg_names, allow_gaps)
+    let gaps = match signature.type_signature {
+        TypeSignature::UserDefined => Gaps::LeftOut,
+        _ => Gaps::Refused,
+    };
+    resolve_arguments(param_names, args, arg_names, gaps)
+}
+
+/// Like [`resolve_arguments_for_signature`], for a call of `function`. An async function
+/// reads its arguments by position, so a skipped parameter is a `NULL` there.
+pub fn resolve_arguments_for_scalar(
+    function: &ScalarUDF,
+    param_names: &[String],
+    args: Vec<Expr>,
+    arg_names: Vec<Option<ArgumentName>>,
+) -> Result<Vec<Expr>> {
+    let signature = function.signature();
+    if function.as_async().is_some()
+        && matches!(signature.type_signature, TypeSignature::UserDefined)
+    {
+        return resolve_arguments(param_names, args, arg_names, Gaps::Null);
+    }
+    resolve_arguments_for_signature(signature, param_names, args, arg_names)
+}
+
+/// What becomes of a parameter that a call skips with a later named argument.
+#[derive(Clone, Copy, PartialEq)]
+enum Gaps {
+    /// It is an error.
+    Refused,
+    /// It is left out, and the later arguments move up.
+    LeftOut,
+    /// It is a `NULL`.
+    Null,
 }
 
 fn resolve_arguments(
     param_names: &[String],
     args: Vec<Expr>,
     arg_names: Vec<Option<ArgumentName>>,
-    allow_gaps: bool,
+    gaps: Gaps,
 ) -> Result<Vec<Expr>> {
     if args.len() != arg_names.len() {
         return plan_err!(
@@ -100,7 +131,7 @@ fn resolve_arguments(
 
     validate_argument_order(&arg_names)?;
 
-    reorder_named_arguments(param_names, args, arg_names, allow_gaps)
+    reorder_named_arguments(param_names, args, arg_names, gaps)
 }
 
 /// Validates that positional arguments come before named arguments
@@ -127,7 +158,7 @@ fn reorder_named_arguments(
     param_names: &[String],
     args: Vec<Expr>,
     arg_names: Vec<Option<ArgumentName>>,
-    allow_gaps: bool,
+    gaps: Gaps,
 ) -> Result<Vec<Expr>> {
     let args_len = args.len();
     let positional_count = arg_names.iter().filter(|n| n.is_none()).count();
@@ -184,15 +215,24 @@ fn reorder_named_arguments(
 
     // The arguments must fill the leading parameters, so that only trailing
     // optional ones are missing. With gaps allowed, only the positional ones must.
-    let required_count = if allow_gaps {
-        positional_count
-    } else {
+    let required_count = if gaps == Gaps::Refused {
         args_len
+    } else {
+        positional_count
     };
     for i in 0..required_count {
         if result[i].is_none() {
             return plan_err!("Missing required parameter '{}'", param_names[i]);
         }
+    }
+
+    if gaps == Gaps::Null {
+        while result.pop_if(|last| last.is_none()).is_some() {}
+        let null = || Expr::Literal(ScalarValue::Null, None);
+        return Ok(result
+            .into_iter()
+            .map(|arg| arg.unwrap_or_else(null))
+            .collect());
     }
 
     // Return the assigned parameters in order, without the unassigned optional ones.
