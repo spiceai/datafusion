@@ -254,6 +254,7 @@ fn to_char_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         // buffer and `append_value` on success.
         match formatter.value(idx).write(&mut buffer) {
             Ok(()) => builder.append_value(&buffer),
+            // Retry with Date64 (see comment in to_char_scalar).
             Err(_) if data_type == &Date32 => {
                 buffer.clear();
                 let date64_ref = match &date64_array {

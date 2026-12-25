@@ -31,6 +31,7 @@ pub mod array_add;
 pub mod array_any_match;
 pub mod array_avg;
 pub mod array_compact;
+pub mod array_eq_any;
 pub mod array_filter;
 pub mod array_first;
 pub mod array_has;
@@ -86,6 +87,7 @@ pub mod expr_fn {
     pub use super::array_any_match::array_any_match;
     pub use super::array_avg::array_avg;
     pub use super::array_compact::array_compact;
+    pub use super::array_eq_any::array_eq_any;
     pub use super::array_filter::array_filter;
     pub use super::array_first::array_first;
     pub use super::array_has::array_has;
@@ -165,6 +167,7 @@ pub fn all_default_nested_functions() -> Vec<Arc<ScalarUDF>> {
         extract::array_slice_udf(),
         extract::array_any_value_udf(),
         make_array::make_array_udf(),
+        array_eq_any::array_eq_any_udf(),
         array_has::array_has_udf(),
         array_has::array_has_all_udf(),
         array_has::array_has_any_udf(),

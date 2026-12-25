@@ -334,7 +334,12 @@ fn generic_position<O: OffsetSizeTrait>(
         let from = from as usize;
 
         if let Some(row) = row {
-            let eq_array = compare_element_to_list(&row, needle, row_index, true)?;
+            // The comparison cannot look for a NULL among structs, lists or maps.
+            let eq_array = if needle.is_null(row_index) {
+                arrow::compute::is_null(&row)?
+            } else {
+                compare_element_to_list(&row, needle, row_index, true)?
+            };
 
             // Collect `true`s in 1-indexed positions
             let index = eq_array
