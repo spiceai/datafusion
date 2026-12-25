@@ -351,6 +351,10 @@ impl WindowUDFImpl for NthValue {
     fn limit_effect(&self, _args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
         LimitEffect::None // NthValue is causal
     }
+
+    fn reversed_limit_effect(&self, _args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+        LimitEffect::None // it reads only its frame, which is reversed too
+    }
 }
 
 #[derive(Debug, Clone)]
