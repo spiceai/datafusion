@@ -33,6 +33,8 @@ use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::file::writer::TrackedWrite;
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
+use std::collections::HashSet;
+
 use crate::RowGroupAccessPlanFilter;
 use crate::metadata::{DFParquetMetadata, has_untrusted_min_max_order};
 use crate::push_decoder::RowGroupPruner;
@@ -524,6 +526,7 @@ fn byte_array_order_guard_follows_parquet_type_not_arrow_representation() {
             row_group_metadatas: file.metadata.row_groups().iter().collect(),
             arrow_schema: &schema,
             missing_null_counts_as_zero: false,
+            dynamic_filter_columns: &HashSet::new(),
         };
         for values in [stats.min_values(&column), stats.max_values(&column)] {
             let values = values.unwrap();

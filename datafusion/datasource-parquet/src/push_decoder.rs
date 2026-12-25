@@ -244,6 +244,7 @@ impl RowGroupPruner {
             missing_null_counts_as_zero: missing_null_counts_are_zero(
                 self.parquet_metadata.file_metadata(),
             ),
+            dynamic_filter_columns: pp.dynamic_filter_columns(),
         };
 
         match pp.prune(&stats) {

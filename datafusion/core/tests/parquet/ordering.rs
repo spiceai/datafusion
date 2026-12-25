@@ -8,11 +8,11 @@ use std::fs::File;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, DictionaryArray, Float64Array, Int32Array, Int64Array, RecordBatch,
-    StructArray, record_batch,
+    ArrayRef, AsArray, DictionaryArray, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StructArray, record_batch,
 };
 use arrow::compute::SortOptions;
-use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+use arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Schema};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
 use datafusion::physical_plan::displayable;
@@ -559,6 +559,100 @@ async fn test_float_row_groups_are_sorted() -> Result<()> {
     Ok(())
 }
 
+/// A NaN comes first in `DESC NULLS LAST`, and the bounds of its row group are 3
+/// and 3. The limit must not skip that row group once it has seen a 3, also when
+/// the writer did not count the NaN values, and also when another file has the 3.
+#[tokio::test]
+async fn test_limit_keeps_nan_that_the_bounds_leave_out() -> Result<()> {
+    let batches = |row_groups: &[&[f64]]| -> Vec<RecordBatch> {
+        let batch = |values: &&[f64]| {
+            let values = Arc::new(Float64Array::from(values.to_vec())) as ArrayRef;
+            RecordBatch::try_from_iter([("a", values)]).unwrap()
+        };
+        row_groups.iter().map(batch).collect()
+    };
+    let one_file = [batches(&[&[f64::NAN, 3.0], &[3.0, 3.0], &[2.0, 1.0]])];
+    let two_files = [
+        batches(&[&[3.0, 3.0], &[2.0, 1.0]]),
+        batches(&[&[f64::NAN, 3.0], &[2.0, 1.0]]),
+    ];
+    let sorting_columns = vec![SortingColumn {
+        column_idx: 0,
+        descending: true,
+        nulls_first: false,
+    }];
+
+    for files in [&one_file[..], &two_files[..]] {
+        for declares_order in [true, false] {
+            for counts_nan in [true, false] {
+                let tmp_dir = tempdir()?;
+                for (i, row_groups) in files.iter().enumerate() {
+                    let properties = WriterProperties::builder()
+                        .set_sorting_columns(
+                            declares_order.then(|| sorting_columns.clone()),
+                        )
+                        .set_offset_index_disabled(!counts_nan)
+                        .set_statistics_enabled(if counts_nan {
+                            EnabledStatistics::Page
+                        } else {
+                            EnabledStatistics::Chunk
+                        })
+                        .build();
+                    let mut file = vec![];
+                    let mut writer = ArrowWriter::try_new(
+                        &mut file,
+                        row_groups[0].schema(),
+                        Some(properties),
+                    )?;
+                    for row_group in row_groups {
+                        writer.write(row_group)?;
+                        writer.flush()?;
+                    }
+                    writer.close()?;
+                    if !counts_nan {
+                        let bounds = row_groups.iter().map(|row_group| {
+                            let values = row_group
+                                .column(0)
+                                .as_primitive::<Float64Type>()
+                                .values();
+                            let numbers = values.iter().copied().filter(|v| !v.is_nan());
+                            let min = numbers.clone().reduce(f64::min);
+                            let max = numbers.reduce(f64::max);
+                            Statistics::double(min, max, None, Some(0), false)
+                        });
+                        file = with_statistics(file, bounds)?;
+                    }
+                    std::fs::write(tmp_dir.path().join(format!("{i}.parquet")), &file)?;
+                }
+
+                let config = SessionConfig::new()
+                    .with_target_partitions(1)
+                    .with_batch_size(1);
+                let ctx = SessionContext::new_with_config(config);
+                let path = tmp_dir.path().to_str().unwrap();
+                ctx.register_parquet("t", path, ParquetReadOptions::default())
+                    .await?;
+                let sql = "SELECT a FROM t ORDER BY a DESC NULLS LAST LIMIT 2";
+                let results = ctx.sql(sql).await?.collect().await?;
+                let values = results
+                    .iter()
+                    .flat_map(|batch| {
+                        batch.column(0).as_primitive::<Float64Type>().iter()
+                    })
+                    .map(|value| value.unwrap().to_string())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    values,
+                    ["NaN", "3"],
+                    "files={} declares_order={declares_order} counts_nan={counts_nan}",
+                    files.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The bounds of a dictionary are those of its values, and leave out the NaN.
 #[tokio::test]
 async fn test_float_dictionary_row_groups_are_sorted() -> Result<()> {
@@ -618,6 +712,35 @@ async fn test_deprecated_unsigned_integer_bounds_are_not_used() -> Result<()> {
     Ok(())
 }
 
+/// Writes the footer of `file` again, with `statistics` for column 0 of each row
+/// group.
+fn with_statistics(
+    mut file: Vec<u8>,
+    statistics: impl IntoIterator<Item = Statistics>,
+) -> Result<Vec<u8>> {
+    let metadata =
+        ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(file.clone()))?;
+    let new_row_groups = metadata
+        .row_groups()
+        .iter()
+        .zip(statistics)
+        .map(|(row_group, statistics)| {
+            let column = row_group.column(0).clone().into_builder();
+            let column = column.set_statistics(statistics).build()?;
+            let row_group = row_group.clone().into_builder();
+            row_group.set_column_metadata(vec![column]).build()
+        })
+        .collect::<parquet::errors::Result<Vec<_>>>()?;
+    let metadata = metadata
+        .into_builder()
+        .set_row_groups(new_row_groups)
+        .build();
+    let footer = u32::from_le_bytes(file[file.len() - 8..][..4].try_into().unwrap());
+    file.truncate(file.len() - 8 - footer as usize);
+    ParquetMetaDataWriter::new(&mut file, &metadata).finish()?;
+    Ok(file)
+}
+
 /// Writes one Parquet file whose row groups have `statistics` in the deprecated
 /// fields. Returns the values of `ORDER BY a LIMIT 1`, of `ORDER BY a` and of a
 /// filter on the first value.
@@ -642,28 +765,7 @@ async fn query_deprecated_bounds(
         writer.flush()?;
     }
     writer.close()?;
-
-    // Write the footer again, with the other statistics
-    let metadata =
-        ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(file.clone()))?;
-    let new_row_groups = metadata
-        .row_groups()
-        .iter()
-        .zip(statistics)
-        .map(|(row_group, statistics)| {
-            let column = row_group.column(0).clone().into_builder();
-            let column = column.set_statistics(statistics).build()?;
-            let row_group = row_group.clone().into_builder();
-            row_group.set_column_metadata(vec![column]).build()
-        })
-        .collect::<parquet::errors::Result<Vec<_>>>()?;
-    let metadata = metadata
-        .into_builder()
-        .set_row_groups(new_row_groups)
-        .build();
-    let footer = u32::from_le_bytes(file[file.len() - 8..][..4].try_into().unwrap());
-    file.truncate(file.len() - 8 - footer as usize);
-    ParquetMetaDataWriter::new(&mut file, &metadata).finish()?;
+    let file = with_statistics(file, statistics)?;
 
     let tmp_dir = tempdir()?;
     let path = tmp_dir.path().join("data.parquet");

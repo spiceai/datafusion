@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::metrics::ParquetFileMetrics;
-use crate::metadata::has_untrusted_min_max_order;
+use crate::metadata::{bounds_leave_out_nan, has_untrusted_min_max_order};
 use crate::pruning::build_inverted_predicate;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
@@ -642,8 +642,12 @@ fn prune_pages_in_one_row_group(
     parquet_metadata: &ParquetMetaData,
     metrics: &ParquetFileMetrics,
 ) -> Option<(RowSelection, Vec<bool>)> {
-    let pruning_stats =
-        PagesPruningStatistics::try_new(row_group_index, converter, parquet_metadata)?;
+    let pruning_stats = PagesPruningStatistics::try_new(
+        row_group_index,
+        converter,
+        parquet_metadata,
+        pruning_predicate.dynamic_filter_columns(),
+    )?;
 
     // Each element in values is a boolean indicating whether the page may have
     // values that match the predicate (true) or could not possibly have values
@@ -718,6 +722,7 @@ impl<'a> PagesPruningStatistics<'a> {
         row_group_index: usize,
         converter: StatisticsConverter<'a>,
         parquet_metadata: &'a ParquetMetaData,
+        dynamic_filter_columns: &HashSet<String>,
     ) -> Option<Self> {
         let Some(parquet_column_index) = converter.parquet_column_index() else {
             trace!(
@@ -748,6 +753,11 @@ impl<'a> PagesPruningStatistics<'a> {
             file_metadata.schema_descr(),
             file_metadata.column_orders().map(Vec::as_slice),
             parquet_column_index,
+        ) && !bounds_leave_out_nan(
+            file_metadata.schema_descr(),
+            parquet_column_index,
+            &row_group_metadatas[row_group_index],
+            dynamic_filter_columns.contains(converter.arrow_field().name()),
         );
 
         Some(Self {

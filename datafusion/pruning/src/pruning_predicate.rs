@@ -36,7 +36,7 @@ use datafusion_common::{
 use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_expr_common::operator::Operator;
 use datafusion_physical_expr::utils::{
-    Guarantee, LiteralGuarantee, build_balanced_binary_tree,
+    Guarantee, LiteralGuarantee, build_balanced_binary_tree, collect_columns,
 };
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
@@ -375,6 +375,8 @@ pub struct PruningPredicate {
     max_in_list_size: usize,
     /// Whether its logical inverse can safely prove every row matches.
     can_be_inverted_for_full_match: bool,
+    /// See [`PruningPredicate::dynamic_filter_columns`]
+    dynamic_filter_columns: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -514,6 +516,8 @@ impl<'a> PruningPredicateBuilder<'a> {
             )
         })?;
 
+        let dynamic_filter_columns = dynamic_filter_columns(&predicate);
+
         // Get a (simpler) snapshot of the physical expr here to use with `PruningPredicate`.
         // In particular this unravels any `DynamicFilterPhysicalExpr`s by snapshotting them
         // so that PruningPredicate can work with a static expression.
@@ -557,6 +561,7 @@ impl<'a> PruningPredicateBuilder<'a> {
             literal_guarantees,
             max_in_list_size: self.max_in_list_size,
             can_be_inverted_for_full_match: !properties.has_filter_semantics_only,
+            dynamic_filter_columns,
         })
     }
 }
@@ -744,6 +749,15 @@ impl PruningPredicate {
         &self.required_columns
     }
 
+    /// Names of the columns that a dynamic filter of this predicate reads.
+    ///
+    /// A dynamic filter follows the order of the values, for example "after the
+    /// 10th best value so far", and in that order a NaN is before or after all
+    /// numbers. So the bounds of such a column have to cover its NaN values.
+    pub fn dynamic_filter_columns(&self) -> &HashSet<String> {
+        &self.dynamic_filter_columns
+    }
+
     /// Names of the columns that are known to be / not be in a set
     /// of literals (constants). These are the columns the that may be passed to
     /// [`PruningStatistics::contained`] during pruning.
@@ -761,6 +775,24 @@ impl PruningPredicate {
             .map(|s| s.to_string())
             .collect()
     }
+}
+
+/// Names of the columns that the dynamic filters in `predicate` read.
+pub(crate) fn dynamic_filter_columns(
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> HashSet<String> {
+    let mut columns = HashSet::new();
+    predicate
+        .apply(|expr| {
+            if expr.is::<phys_expr::DynamicFilterPhysicalExpr>() {
+                let names = collect_columns(expr).into_iter();
+                columns.extend(names.map(|column| column.name().to_string()));
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("traversal closure is infallible");
+    columns
 }
 
 /// Builds the return `Vec` for [`PruningPredicate::prune`].

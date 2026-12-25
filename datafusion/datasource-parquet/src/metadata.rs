@@ -157,6 +157,32 @@ pub(crate) fn has_untrusted_unsigned_stats<'a>(
     })
 }
 
+fn is_float(column: &ColumnDescriptor) -> bool {
+    matches!(
+        column.physical_type(),
+        PhysicalType::FLOAT | PhysicalType::DOUBLE
+    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+}
+
+/// Whether the bounds of a float column in `row_group` leave out a NaN, which is
+/// before or after all numbers in Arrow's order.
+///
+/// Most writers do not record how many NaN values they left out. For their files
+/// the answer is `if_unknown`.
+pub(crate) fn bounds_leave_out_nan(
+    parquet_schema: &SchemaDescriptor,
+    parquet_column_index: usize,
+    row_group: &RowGroupMetaData,
+    if_unknown: bool,
+) -> bool {
+    is_float(&parquet_schema.column(parquet_column_index))
+        && row_group
+            .column(parquet_column_index)
+            .statistics()
+            .and_then(|statistics| statistics.nan_count_opt())
+            .map_or(if_unknown, |nan_count| nan_count > 0)
+}
+
 /// Handles fetching Parquet file schema, metadata and statistics
 /// from object store.
 ///
@@ -1601,12 +1627,7 @@ fn row_group_min_max(
     if resolver.leaf_index(name) != Some(column_index) {
         return None;
     }
-    let column = parquet_schema.column(column_index);
-    if matches!(
-        column.physical_type(),
-        PhysicalType::FLOAT | PhysicalType::DOUBLE
-    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
-    {
+    if is_float(&parquet_schema.column(column_index)) {
         return None;
     }
     // Bounds written in another order than Arrow's, such as the deprecated
