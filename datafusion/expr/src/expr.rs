@@ -12,6 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::mem;
 use std::sync::Arc;
 
+use crate::arguments::SKIPPED_PARAMETER_KEY;
 use crate::expr_fn::binary_expr;
 use crate::function::WindowFunctionSimplification;
 use crate::higher_order_function::{HigherOrderUDF, resolve_lambda_variables};
@@ -3820,9 +3821,13 @@ impl Display for Expr {
             }
             Expr::ScalarVariable(_, var_names) => write!(f, "{}", var_names.join(".")),
             Expr::Literal(v, metadata) => {
-                match metadata.as_ref().map(|m| m.is_empty()).unwrap_or(true) {
-                    false => write!(f, "{v:?} {:?}", metadata.as_ref().unwrap()),
-                    true => write!(f, "{v:?}"),
+                // A skipped parameter is shown, and names a column, like any other NULL.
+                let shown = |m: &&FieldMetadata| {
+                    m.inner().keys().any(|key| key != SKIPPED_PARAMETER_KEY)
+                };
+                match metadata.as_ref().filter(shown) {
+                    Some(metadata) => write!(f, "{v:?} {metadata:?}"),
+                    None => write!(f, "{v:?}"),
                 }
             }
             Expr::Case(case) => {
