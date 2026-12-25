@@ -1739,6 +1739,17 @@ impl DefaultPhysicalPlanner {
                     );
                 }
 
+                // Only `HashJoinExec` implements null-aware semantics, and it
+                // needs equi-join keys to do so. Without them the join would be
+                // planned as a nested loop (or piecewise merge) join, which
+                // silently ignores the flag and returns wrong results for
+                // `NOT IN` over a nullable subquery. Fail loudly instead.
+                if *null_aware && join_on.is_empty() {
+                    return plan_err!(
+                        "null_aware {join_type} join requires equi-join keys, but the join has none"
+                    );
+                }
+
                 // TODO: Allow PWMJ to deal with residual equijoin conditions
                 let join: Arc<dyn ExecutionPlan> = if join_on.is_empty() {
                     if join_filter.is_none() && *join_type == JoinType::Inner {
@@ -1893,7 +1904,7 @@ impl DefaultPhysicalPlanner {
                     };
 
                     Arc::new(
-                        HashJoinExecBuilder::new(
+                        <HashJoinExecBuilder>::new(
                             physical_left,
                             physical_right,
                             join_on,
@@ -2005,6 +2016,43 @@ impl DefaultPhysicalPlanner {
 
             // N Children
             LogicalPlan::Union(_) => UnionExec::try_new(children.vec())?,
+            plan if let Some(call) =
+                datafusion_expr::table_function::TableFunctionApply::from_plan(plan) =>
+            {
+                let arguments = call
+                    .function
+                    .arguments
+                    .iter()
+                    .map(|expr| {
+                        create_physical_expr(
+                            expr,
+                            call.input.schema(),
+                            execution_props,
+                            planning_ctx,
+                        )
+                    })
+                    .collect::<Result<_>>()?;
+                let predicate = call
+                    .predicate
+                    .as_ref()
+                    .map(|expr| {
+                        create_physical_expr(
+                            expr,
+                            &call.schema,
+                            execution_props,
+                            planning_ctx,
+                        )
+                    })
+                    .transpose()?;
+                Arc::new(
+                    datafusion_physical_plan::table_function::TableFunctionExec::try_new(
+                        children.one()?,
+                        call,
+                        arguments,
+                        predicate,
+                    )?,
+                )
+            }
             LogicalPlan::Extension(Extension { node }) => {
                 let mut maybe_plan = None;
                 let children = children.vec();
@@ -5968,6 +6016,28 @@ digraph {
             .check(&ok_plan, &different_schema)
             .unwrap_err();
         assert!(expected_err.to_string().contains("PhysicalOptimizer rule 'OptimizerRuleWithSchemaCheck' failed. Schema mismatch."));
+
+        // Test: a schema that differs only in metadata must say so. The fields
+        // render identically, so without the metadata there would be nothing in
+        // the message to tell the two schemas apart.
+        let schema_with_metadata = Arc::new(
+            ok_plan.schema().as_ref().clone().with_metadata(
+                std::iter::once((
+                    "description".to_string(),
+                    "a described table".to_string(),
+                ))
+                .collect::<arrow::datatypes::Metadata>(),
+            ),
+        );
+        let expected_err = OptimizationInvariantChecker::new(&rule)
+            .check(&ok_plan, &schema_with_metadata)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            expected_err.contains("Schema metadata mismatch")
+                && expected_err.contains(r#""description": "a described table""#),
+            "{expected_err}"
+        );
 
         // The recursive `check_invariants` walk only runs under `debug_assertions`
         // (see `OptimizationInvariantChecker::check`). In release builds the walk is

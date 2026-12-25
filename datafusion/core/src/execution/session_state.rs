@@ -2164,6 +2164,20 @@ struct SessionContextProvider<'a> {
     tables: HashMap<ResolvedTableReference, Arc<dyn TableSource>>,
 }
 
+/// The volatility of a call: that of the function, or volatile if an argument is.
+#[cfg(feature = "sql")]
+fn table_function_volatility(
+    function: &TableFunction,
+    args: &[Expr],
+) -> datafusion_common::Result<datafusion_expr::Volatility> {
+    for arg in args {
+        if datafusion_expr::utils::is_volatile_over(arg, &[])? {
+            return Ok(datafusion_expr::Volatility::Volatile);
+        }
+    }
+    Ok(function.function().volatility())
+}
+
 #[cfg(feature = "sql")]
 impl ContextProvider for SessionContextProvider<'_> {
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
@@ -2193,6 +2207,26 @@ impl ContextProvider for SessionContextProvider<'_> {
             .ok_or_else(|| plan_datafusion_err!("table '{name}' not found"))
     }
 
+    fn bind_table_function(
+        &self,
+        name: &str,
+        args: &[Expr],
+        input: &DFSchema,
+    ) -> datafusion_common::Result<
+        Option<datafusion_expr::table_function::BoundTableFunction>,
+    > {
+        let function =
+            self.state.table_functions().get(name).ok_or_else(|| {
+                plan_datafusion_err!("table function '{name}' not found")
+            })?;
+        let binding = function.function().bind_with_input(
+            datafusion_catalog::TableFunctionArgs::new(args, self.state),
+            input,
+        )?;
+        let volatility = table_function_volatility(function, args)?;
+        Ok(binding.map(|binding| binding.into_logical(volatility)))
+    }
+
     fn get_table_function_source(
         &self,
         name: &str,
@@ -2207,6 +2241,9 @@ impl ContextProvider for SessionContextProvider<'_> {
             .get(name)
             .cloned()
             .ok_or_else(|| plan_datafusion_err!("table function '{name}' not found"))?;
+        // Simplification can remove a volatile call.
+        let is_volatile = table_function_volatility(&tbl_func, &args)?
+            == datafusion_expr::Volatility::Volatile;
         let simplify_context = SimplifyContext::builder()
             .with_config_options(Arc::clone(self.state.config_options()))
             .with_query_execution_start_time(
@@ -2218,15 +2255,25 @@ impl ContextProvider for SessionContextProvider<'_> {
         let args = args
             .into_iter()
             .map(|arg| {
-                simplifier
-                    .coerce(arg, &schema)
-                    .and_then(|e| simplifier.simplify(e))
+                // Type-coerce arguments where possible. Spice table functions
+                // (`vector_search`/`rrf`) take a table name as a bare-identifier
+                // argument, which resolves to an unqualified `Column` whose type
+                // cannot be looked up against the empty schema — DF53 errors here
+                // (DF52 did not). Fall back to simplify-only on coercion failure
+                // so the table function can interpret the column-as-table-name.
+                match simplifier.coerce(arg.clone(), &schema) {
+                    Ok(coerced) => simplifier.simplify(coerced),
+                    Err(_) => simplifier.simplify(arg),
+                }
             })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 
-        Ok(provider_as_source(provider))
+        Ok(Arc::new(
+            crate::datasource::DefaultTableSource::new(provider)
+                .with_volatile(is_volatile),
+        ))
     }
 
     /// Create a new CTE work table for a recursive CTE logical plan
