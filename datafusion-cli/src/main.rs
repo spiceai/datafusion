@@ -841,6 +841,85 @@ mod tests {
         Ok(())
     }
 
+    /// Two calls of a cache function in one query can differ: `expires_in` is computed at
+    /// each call, and other queries change `hits`. So `IN` has to refuse all three.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cache_functions_are_volatile() -> Result<(), DataFusionError> {
+        let list_files_cache = Arc::new(DefaultCache::new_with_ttl(
+            1024 * 1024,
+            Some(Duration::from_secs(600)),
+        ));
+        let rt = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default()
+                    .with_list_files_cache(Some(list_files_cache)),
+            )
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), rt);
+        ctx.register_object_store(
+            &Url::parse("mem://listed").unwrap(),
+            Arc::new(InMemory::new()),
+        );
+        let caches = ctx.task_ctx().runtime_env().cache_manager.clone();
+        ctx.register_udtf(
+            "list_files_cache",
+            Arc::new(ListFilesCacheFunc::new(Arc::clone(&caches))),
+        );
+        ctx.register_udtf(
+            "metadata_cache",
+            Arc::new(MetadataCacheFunc::new(Arc::clone(&caches))),
+        );
+        ctx.register_udtf(
+            "statistics_cache",
+            Arc::new(StatisticsCacheFunc::new(caches)),
+        );
+        for sql in [
+            "COPY (SELECT 1 AS a) TO 'mem://listed/0.parquet' STORED AS PARQUET",
+            "CREATE EXTERNAL TABLE listed STORED AS PARQUET LOCATION 'mem://listed/'",
+            "SELECT * FROM listed",
+        ] {
+            ctx.sql(sql).await?.collect().await?;
+        }
+
+        let reader = ctx.clone();
+        let _reads = datafusion::common::runtime::SpawnedTask::spawn(async move {
+            loop {
+                let frame = reader.sql("SELECT * FROM listed").await.expect("a plan");
+                frame.collect().await.expect("rows");
+            }
+        });
+        for (function, column) in [
+            ("list_files_cache", "expires_in"),
+            ("metadata_cache", "hits"),
+            ("statistics_cache", "hits"),
+        ] {
+            let differ = format!(
+                "SELECT a.{column} FROM {function}() a CROSS JOIN {function}() b
+                 WHERE a.{column} <> b.{column}"
+            );
+            let start = datafusion::common::instant::Instant::now();
+            while ctx.sql(&differ).await?.count().await? == 0 {
+                assert!(start.elapsed() < Duration::from_secs(60), "{function}");
+            }
+
+            let error = ctx
+                .sql(&format!(
+                    "SELECT 'x' IN (SELECT path FROM {function}()) AS hit"
+                ))
+                .await?
+                .collect()
+                .await
+                .expect_err("refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("with a volatile function or table function"),
+                "{function}: {error}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_list_files_cache() -> Result<(), DataFusionError> {
         let list_files_cache = Arc::new(DefaultCache::new_with_ttl(

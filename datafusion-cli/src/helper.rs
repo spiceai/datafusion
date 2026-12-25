@@ -136,7 +136,7 @@ impl Hinter for CliHelper {
             self.show_hint.set(false);
         }
         (self.show_hint.get() && line.trim().is_empty())
-            .then(|| DEFAULT_HINT_SUGGESTION.to_owned())
+            .then(|| Color::gray(DEFAULT_HINT_SUGGESTION))
     }
 }
 

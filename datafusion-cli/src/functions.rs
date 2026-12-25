@@ -24,7 +24,7 @@ use datafusion::datasource::TableProvider;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::Result;
 use datafusion::execution::cache::cache_manager::CacheManager;
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, Volatility};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::scalar::ScalarValue;
 
@@ -319,6 +319,10 @@ fn parquet_file_path<'a>(func: &str, exprs: &'a [Expr]) -> Result<&'a str> {
 pub struct ParquetMetadataFunc {}
 
 impl TableFunctionImpl for ParquetMetadataFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let filename = parquet_file_path("parquet_metadata", args.exprs())?;
 
@@ -463,6 +467,10 @@ impl TableFunctionImpl for ParquetMetadataFunc {
 pub struct ParquetFileMetadataFunc {}
 
 impl TableFunctionImpl for ParquetFileMetadataFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let filename = parquet_file_path("parquet_file_metadata", args.exprs())?;
 
@@ -554,6 +562,10 @@ fn convert_page_min_max(
 pub struct ParquetPageIndexFunc {}
 
 impl TableFunctionImpl for ParquetPageIndexFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let filename = parquet_file_path("parquet_page_index", args.exprs())?;
 
@@ -680,6 +692,11 @@ impl MetadataCacheFunc {
 }
 
 impl TableFunctionImpl for MetadataCacheFunc {
+    /// `hits` grows while other queries run.
+    fn volatility(&self) -> Volatility {
+        Volatility::Volatile
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let exprs = args.exprs();
         if !exprs.is_empty() {
@@ -800,6 +817,11 @@ impl StatisticsCacheFunc {
 }
 
 impl TableFunctionImpl for StatisticsCacheFunc {
+    /// `hits` grows while other queries run.
+    fn volatility(&self) -> Volatility {
+        Volatility::Volatile
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let exprs = args.exprs();
         if !exprs.is_empty() {
@@ -949,6 +971,11 @@ impl ListFilesCacheFunc {
 }
 
 impl TableFunctionImpl for ListFilesCacheFunc {
+    /// `expires_in` is computed at each call.
+    fn volatility(&self) -> Volatility {
+        Volatility::Volatile
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let exprs = args.exprs();
         if !exprs.is_empty() {

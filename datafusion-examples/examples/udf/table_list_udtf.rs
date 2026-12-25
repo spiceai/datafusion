@@ -13,6 +13,7 @@ use datafusion::{
     catalog::{MemTable, TableFunctionArgs, TableFunctionImpl, TableProvider},
     common::Result,
     execution::SessionState,
+    logical_expr::Volatility,
     prelude::SessionContext,
 };
 use tokio::{runtime::Handle, task::block_in_place};
@@ -52,6 +53,10 @@ static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 });
 
 impl TableFunctionImpl for TableListUdtf {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         if !args.exprs().is_empty() {
             return plan_err!(
