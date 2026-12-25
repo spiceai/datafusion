@@ -606,13 +606,19 @@ fn estimate_join_cardinality(
             };
             let mut left_column_statistics = left_stats.column_statistics;
             let mut right_column_statistics = right_stats.column_statistics;
+            // An input can report statistics for fewer columns than it has.
+            let null_count = |stats: &[ColumnStatistics], column: usize| {
+                stats
+                    .get(column)
+                    .map_or(Precision::Absent, |stats| stats.null_count)
+            };
             let (left_keys, right_keys): (Vec<_>, Vec<_>) = on_column_indices
                 .iter()
                 .flatten()
                 .map(|&(left, right)| {
                     (
-                        (left, right_column_statistics[right].null_count),
-                        (right, left_column_statistics[left].null_count),
+                        (left, null_count(&right_column_statistics, right)),
+                        (right, null_count(&left_column_statistics, left)),
                     )
                 })
                 .unzip();
@@ -3357,6 +3363,47 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_join_statistics_missing_column_statistics() -> Result<()> {
+        // Each input has two columns and joins on the second one.
+        let input = |known: usize| {
+            create_stats(
+                Some(100),
+                vec![ColumnStatistics::new_unknown(); known],
+                false,
+            )
+        };
+        let field = |name| Field::new(name, DataType::Int64, true);
+        let schema = Schema::new(vec![field("a"), field("b"), field("c"), field("d")]);
+        let on: JoinOn = vec![(
+            Arc::new(Column::new("b", 1)) as _,
+            Arc::new(Column::new("d", 1)) as _,
+        )];
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+        ] {
+            let rows = |left, right| {
+                estimate_join_statistics(
+                    input(left),
+                    input(right),
+                    &on,
+                    NullEquality::NullEqualsNothing,
+                    &join_type,
+                    &schema,
+                )
+                .map(|stats| stats.num_rows)
+            };
+            let expected = rows(2, 2)?;
+            for (left, right) in [(0, 0), (1, 2), (2, 1)] {
+                assert_eq!(rows(left, right)?, expected, "{join_type} {left} {right}");
+            }
+        }
         Ok(())
     }
 

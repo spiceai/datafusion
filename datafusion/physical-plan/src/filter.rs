@@ -1567,7 +1567,12 @@ fn string_selectivity(
         // Both a comparison and its negation evaluate to NULL here.
         return Some(0.0);
     };
-    let column_stats = &input_stats.column_statistics[column.index()];
+    // An input can report statistics for fewer columns than it has.
+    let unknown = ColumnStatistics::new_unknown();
+    let column_stats = input_stats
+        .column_statistics
+        .get(column.index())
+        .unwrap_or(&unknown);
     let equality_selectivity = column_stats
         .distinct_count
         .get_value()
@@ -6059,6 +6064,33 @@ mod tests {
             (result - 0.01).abs() < 1e-12,
             "expected 1/100 = 0.01, got {result}"
         );
+    }
+
+    #[test]
+    fn test_string_filter_missing_column_statistics() -> Result<()> {
+        // The input has two columns and statistics for the first one only.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let input = |known: usize| Statistics {
+            num_rows: Precision::Exact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics::new_unknown(); known],
+        };
+        let s = col("s", &schema)?;
+        for predicate in [
+            binary(Arc::clone(&s), Operator::Eq, lit("abc"), &schema)?,
+            binary(Arc::clone(&s), Operator::NotEq, lit("abc"), &schema)?,
+            Arc::new(LikeExpr::new(false, false, s, lit("abc%"))),
+        ] {
+            let rows = |known| {
+                FilterExec::statistics_helper(&schema, &input(known), &predicate, 20)
+                    .map(|stats| stats.num_rows)
+            };
+            assert_eq!(rows(1)?, rows(2)?, "{predicate}");
+        }
+        Ok(())
     }
 
     #[test]
