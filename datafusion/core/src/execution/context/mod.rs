@@ -927,8 +927,13 @@ impl SessionContext {
     }
 
     /// Applies the `TypeCoercion` rewriter to the logical plan.
-    fn apply_type_coercion(logical_plan: LogicalPlan) -> Result<LogicalPlan> {
-        let options = ConfigOptions::default();
+    fn apply_type_coercion(&self, logical_plan: LogicalPlan) -> Result<LogicalPlan> {
+        let mut options = ConfigOptions::default();
+        // The casts stay in the view, so they need the session's time zone.
+        options
+            .execution
+            .time_zone
+            .clone_from(&self.state.read().config_options().execution.time_zone);
         Analyzer::with_rules(vec![Arc::new(TypeCoercion::new())]).execute_and_check(
             logical_plan,
             &options,
@@ -953,7 +958,7 @@ impl SessionContext {
 
         match (or_replace, view) {
             (true, Ok(_)) => {
-                let input = Self::apply_type_coercion(Arc::unwrap_or_clone(input))?;
+                let input = self.apply_type_coercion(Arc::unwrap_or_clone(input))?;
                 Self::ensure_unique_column_names(input.schema())?;
                 self.deregister_table(name.clone())?;
                 let table = Arc::new(ViewTable::new(input, definition));
@@ -961,7 +966,7 @@ impl SessionContext {
                 self.return_empty_dataframe()
             }
             (_, Err(_)) => {
-                let input = Self::apply_type_coercion(Arc::unwrap_or_clone(input))?;
+                let input = self.apply_type_coercion(Arc::unwrap_or_clone(input))?;
                 Self::ensure_unique_column_names(input.schema())?;
                 let table = Arc::new(ViewTable::new(input, definition));
                 self.register_table(name, table)?;

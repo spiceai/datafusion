@@ -280,6 +280,76 @@ fn analyze_internal(
     .map_data(|plan| plan.recompute_schema())
 }
 
+/// The time zone in which timestamps without a zone are read when they are compared
+/// with, or subtracted from, timestamps with a zone.
+///
+/// This is the session time zone. When none is set and each operand with a zone is a
+/// constant, it is UTC: the zone of a constant is only how that instant is written, but
+/// the zone of a column is a property of the data. `None` means that the zone of the
+/// other operand is used.
+///
+/// An operand is its type, and its expression unless it is the output of a subquery.
+fn time_zone_of_naive_timestamps<'a, 'e>(
+    session_time_zone: Option<&'a str>,
+    operands: impl Iterator<Item = (&'e DataType, Option<&'e Expr>)> + Clone,
+) -> Option<&'a str> {
+    session_time_zone.or_else(|| {
+        // Checked first, because `is_constant` visits the whole expression
+        let mixed = operands.clone().any(|(t, _)| has_timestamp(t, false))
+            && operands.clone().any(|(t, _)| has_timestamp(t, true));
+        (mixed
+            && operands
+                .filter(|(data_type, _)| has_timestamp(data_type, true))
+                .all(|(_, expr)| expr.is_some_and(is_constant)))
+        .then_some("UTC")
+    })
+}
+
+/// Whether `data_type` is, or contains, a timestamp with (`zoned`) or without a time zone.
+fn has_timestamp(data_type: &DataType, zoned: bool) -> bool {
+    match data_type {
+        DataType::Timestamp(_, time_zone) => time_zone.is_some() == zoned,
+        DataType::Dictionary(_, value) => has_timestamp(value, zoned),
+        DataType::RunEndEncoded(_, field)
+        | DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => has_timestamp(field.data_type(), zoned),
+        DataType::Struct(fields) => {
+            fields.iter().any(|f| has_timestamp(f.data_type(), zoned))
+        }
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| has_timestamp(f.data_type(), zoned)),
+        _ => false,
+    }
+}
+
+/// Whether `expr` has one value for the whole query: a literal, a placeholder, or a
+/// function of these such as `arrow_cast('...', 'Timestamp(µs, "UTC")')`, which is not
+/// folded to a literal yet.
+fn is_constant(expr: &Expr) -> bool {
+    !expr
+        .exists(|expr| {
+            Ok(matches!(
+                expr,
+                Expr::Column(_)
+                    | Expr::OuterReferenceColumn(_, _)
+                    | Expr::LambdaVariable(_)
+                    | Expr::ScalarSubquery(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+                    | Expr::AggregateFunction(_)
+                    | Expr::WindowFunction(_)
+                    | Expr::Unnest(_)
+            ) || expr.is_volatile_node())
+        })
+        .expect("exists closure is infallible")
+}
+
 /// Rewrite expressions to apply type coercion.
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
@@ -530,9 +600,17 @@ impl<'a> TypeCoercionRewriter<'a> {
     ) -> Result<(Expr, Expr)> {
         let left_data_type = left.get_type(left_schema)?;
         let right_data_type = right.get_type(right_schema)?;
+        let time_zone = time_zone_of_naive_timestamps(
+            self.session_time_zone,
+            [
+                (&left_data_type, Some(&left)),
+                (&right_data_type, Some(&right)),
+            ]
+            .into_iter(),
+        );
         let (left_type, right_type) =
             BinaryTypeCoercer::new(&left_data_type, &op, &right_data_type)
-                .with_session_time_zone(self.session_time_zone)
+                .with_session_time_zone(time_zone)
                 .get_input_types()?;
         let left_cast_ok = can_cast_types(&left_data_type, &left_type);
         let right_cast_ok = can_cast_types(&right_data_type, &right_type);
@@ -788,10 +866,15 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         let expr_type = expr.get_type(self.schema)?;
                         let subquery_type =
                             new_subquery.subquery.schema().field(0).data_type();
+                        let time_zone = time_zone_of_naive_timestamps(
+                            self.session_time_zone,
+                            [(&expr_type, Some(&expr)), (subquery_type, None)]
+                                .into_iter(),
+                        );
                         let common_type = comparison_coercion_with_session_timezone(
                             &expr_type,
                             subquery_type,
-                            self.session_time_zone,
+                            time_zone,
                         )
                         .ok_or(plan_datafusion_err!(
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
@@ -825,10 +908,15 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         "expr type {expr_type} can't cast to {subquery_type} in SetComparison"
                     );
                 }
+                let time_zone = time_zone_of_naive_timestamps(
+                    self.session_time_zone,
+                    [(&expr_type, Some(expr.as_ref())), (subquery_type, None)]
+                        .into_iter(),
+                );
                 let common_type = comparison_coercion_with_session_timezone(
                     &expr_type,
                     subquery_type,
-                    self.session_time_zone,
+                    time_zone,
                 )
                 .ok_or(plan_datafusion_err!(
                     "expr type {expr_type} can't cast to {subquery_type} in SetComparison"
@@ -956,21 +1044,30 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             }) => {
                 let expr_type = expr.get_type(self.schema)?;
                 let low_type = low.get_type(self.schema)?;
+                let high_type = high.get_type(self.schema)?;
+                let time_zone = time_zone_of_naive_timestamps(
+                    self.session_time_zone,
+                    [
+                        (&expr_type, Some(expr.as_ref())),
+                        (&low_type, Some(low.as_ref())),
+                        (&high_type, Some(high.as_ref())),
+                    ]
+                    .into_iter(),
+                );
                 let low_coerced_type = comparison_coercion_with_session_timezone(
                     &expr_type,
                     &low_type,
-                    self.session_time_zone,
+                    time_zone,
                 )
                 .ok_or_else(|| {
                     internal_datafusion_err!(
                         "Failed to coerce types {expr_type} and {low_type} in BETWEEN expression"
                     )
                 })?;
-                let high_type = high.get_type(self.schema)?;
                 let coercion_type = comparison_coercion_with_session_timezone(
                     &low_coerced_type,
                     &high_type,
-                    self.session_time_zone,
+                    time_zone,
                 )
                     .ok_or_else(|| {
                         internal_datafusion_err!(
@@ -994,13 +1091,18 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .iter()
                     .map(|list_expr| list_expr.get_type(self.schema))
                     .collect::<Result<Vec<_>>>()?;
+                let time_zone = time_zone_of_naive_timestamps(
+                    self.session_time_zone,
+                    std::iter::once((&expr_data_type, Some(expr.as_ref())))
+                        .chain(list_data_types.iter().zip(list.iter().map(Some))),
+                );
                 let result_type = list_data_types.iter().try_fold(
                     expr_data_type.clone(),
                     |coerced_type, list_data_type| {
                         comparison_coercion_with_session_timezone(
                             &coerced_type,
                             list_data_type,
-                            self.session_time_zone,
+                            time_zone,
                         )
                     },
                 );
@@ -1587,13 +1689,23 @@ fn coerce_case_expression(
                 .iter()
                 .map(|(when, _then)| when.get_type(schema))
                 .collect::<Result<Vec<_>>>()?;
+            let time_zone = time_zone_of_naive_timestamps(
+                session_time_zone,
+                std::iter::once((case_type, case.expr.as_deref())).chain(
+                    when_types.iter().zip(
+                        case.when_then_expr
+                            .iter()
+                            .map(|(when, _then)| Some(when.as_ref())),
+                    ),
+                ),
+            );
             let coerced_type = when_types.iter().try_fold(
                 case_type.clone(),
                 |coerced_type, when_type| {
                     comparison_coercion_with_session_timezone(
                         &coerced_type,
                         when_type,
-                        session_time_zone,
+                        time_zone,
                     )
                 },
             );
@@ -1801,10 +1913,14 @@ fn coerce_multi_column_in_subquery(
     for (arg, field) in func.args.into_iter().zip(subquery_schema.fields()) {
         let expr_type = arg.get_type(schema)?;
         let subquery_type = field.data_type();
+        let time_zone = time_zone_of_naive_timestamps(
+            session_time_zone,
+            [(&expr_type, Some(&arg)), (subquery_type, None)].into_iter(),
+        );
         let common_type = comparison_coercion_with_session_timezone(
             &expr_type,
             subquery_type,
-            session_time_zone,
+            time_zone,
         )
         .ok_or(plan_datafusion_err!(
             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
@@ -3594,6 +3710,94 @@ mod test {
           EmptyRelation: rows=0
         "#,
         )
+    }
+
+    #[test]
+    fn naive_timestamp_is_read_in_utc_when_compared_with_a_zoned_constant() -> Result<()>
+    {
+        let zone: Option<Arc<str>> = Some("America/Los_Angeles".into());
+        let zoned_type = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
+        let schema = DFSchema::from_unqualified_fields(
+            vec![
+                Field::new("n", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+                Field::new("z", zoned_type.clone(), true),
+            ]
+            .into(),
+            std::collections::HashMap::new(),
+        )?;
+        let instant = lit(ScalarValue::TimestampMicrosecond(Some(0), zone));
+        let naive = lit(ScalarValue::TimestampMicrosecond(Some(0), None));
+        // Not folded to a literal when types are coerced
+        let call = cast(lit("1970-01-01T00:00:00Z"), zoned_type.clone());
+        let parameter = Expr::Placeholder(expr::Placeholder::new_with_field(
+            "$1".to_string(),
+            Some(Arc::new(Field::new("$1", zoned_type, true))),
+        ));
+        let case = |when: Vec<Expr>| {
+            Expr::Case(Case::new(
+                Some(Box::new(col("n"))),
+                when.into_iter()
+                    .map(|when| (Box::new(when), Box::new(lit(true))))
+                    .collect(),
+                None,
+            ))
+        };
+
+        // The time zone that the naive operand is read in
+        for (expr, expected) in [
+            (col("n").eq(instant.clone()), "UTC"),
+            (instant.clone().lt(col("n")), "UTC"),
+            (col("n").eq(call.clone()), "UTC"),
+            (col("n").eq(parameter), "UTC"),
+            (col("n") - instant.clone(), "UTC"),
+            (col("n").between(instant.clone(), call.clone()), "UTC"),
+            (
+                col("n").in_list(vec![instant.clone(), call.clone()], false),
+                "UTC",
+            ),
+            (case(vec![instant.clone(), call.clone()]), "UTC"),
+            // The zone of a column is a property of the data
+            (col("n").eq(col("z")), "America/Los_Angeles"),
+            (col("z").eq(naive.clone()), "America/Los_Angeles"),
+            (col("z") - naive.clone(), "America/Los_Angeles"),
+            (
+                col("z").between(naive.clone(), naive.clone()),
+                "America/Los_Angeles",
+            ),
+            (
+                col("z").in_list(vec![naive.clone()], false),
+                "America/Los_Angeles",
+            ),
+            // One member with a column decides for the whole list
+            (
+                col("n").between(instant.clone(), col("z")),
+                "America/Los_Angeles",
+            ),
+            (
+                col("n").in_list(vec![instant.clone(), col("z")], false),
+                "America/Los_Angeles",
+            ),
+            (case(vec![instant, col("z")]), "America/Los_Angeles"),
+        ] {
+            let description = expr.to_string();
+            let coerced = expr.rewrite(&mut TypeCoercionRewriter::new(&schema))?.data;
+            let mut zones = vec![];
+            coerced.apply(|expr| {
+                if let Expr::Cast(expr::Cast { expr, field }) = expr
+                    && let DataType::Timestamp(_, None) = expr.get_type(&schema)?
+                    && let DataType::Timestamp(_, Some(zone)) = field.data_type()
+                {
+                    zones.push(zone.to_string());
+                }
+                Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+            })?;
+            assert!(!zones.is_empty(), "{description}: {coerced}");
+            assert!(
+                zones.iter().all(|zone| zone == expected),
+                "{description}: {coerced}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

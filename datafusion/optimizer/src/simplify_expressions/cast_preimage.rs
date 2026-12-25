@@ -523,8 +523,9 @@ mod tests {
         // IN-list shapes: Arrow reads the naive value as local wall-clock time in
         // the target timezone and shifts it to UTC, which the unit arithmetic does
         // not model.
-        let aware_type = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
-        let aware_literal = ScalarValue::TimestampNanosecond(Some(0), Some("UTC".into()));
+        let zone: Option<Arc<str>> = Some("America/New_York".into());
+        let aware_type = DataType::Timestamp(TimeUnit::Nanosecond, zone.clone());
+        let aware_literal = ScalarValue::TimestampNanosecond(Some(0), zone.clone());
         let expr = cast(col("ts"), aware_type.clone()).eq(lit(aware_literal.clone()));
         assert_eq!(optimize_test(expr.clone(), &schema), expr);
 
@@ -535,13 +536,33 @@ mod tests {
             cast(col("ts"), aware_type),
             vec![
                 lit(aware_literal.clone()),
-                lit(ScalarValue::TimestampNanosecond(
-                    Some(1_000_000_000),
-                    Some("UTC".into()),
-                )),
+                lit(ScalarValue::TimestampNanosecond(Some(1_000_000_000), zone)),
             ],
             false,
         );
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
+
+        // In UTC the shift is zero, so the column is compared without the cast. A
+        // TRY_CAST is NULL for a value outside the range of calendar dates and stays.
+        let utc: Option<Arc<str>> = Some("UTC".into());
+        let utc_type = DataType::Timestamp(TimeUnit::Nanosecond, utc.clone());
+        let utc_literal =
+            |value| lit(ScalarValue::TimestampNanosecond(Some(value), utc.clone()));
+        let expr = cast(col("ts"), utc_type.clone()).gt(utc_literal(5));
+        assert_eq!(
+            optimize_test(expr, &schema),
+            col("ts").gt(lit_timestamp_nano(5))
+        );
+        let expr = in_list(
+            cast(col("ts"), utc_type.clone()),
+            (1..=4).map(utc_literal).collect(),
+            false,
+        );
+        assert_eq!(
+            optimize_test(expr, &schema),
+            in_list(col("ts"), (1..=4).map(lit_timestamp_nano).collect(), false)
+        );
+        let expr = try_cast(col("ts"), utc_type).gt(utc_literal(5));
         assert_eq!(optimize_test(expr.clone(), &schema), expr);
     }
 
