@@ -94,10 +94,11 @@ EXECUTE page(1);
 statement ok
 DEALLOCATE page;
 
+# A cast types its parameter, so every use of `$1` below is an integer.
 statement ok
 PREPARE page AS SELECT $1 AS value LIMIT CAST($1 AS INT);
 
-query T
+query I
 EXECUTE page('1');
 ----
 1
@@ -108,7 +109,7 @@ DEALLOCATE page;
 statement ok
 PREPARE page AS SELECT $1 AS value LIMIT CAST($1 AS BIGINT);
 
-query T
+query I
 EXECUTE page('1');
 ----
 1
@@ -119,7 +120,7 @@ DEALLOCATE page;
 statement ok
 PREPARE page AS SELECT $1 AS value FROM (VALUES (1), (2)) AS t(v) OFFSET CAST($1 AS BIGINT);
 
-query T
+query I
 EXECUTE page('1');
 ----
 1
@@ -130,7 +131,7 @@ DEALLOCATE page;
 statement ok
 PREPARE page AS SELECT $1 AS value FROM (SELECT 1 LIMIT CAST($1 AS BIGINT)) AS t;
 
-query T
+query I
 EXECUTE page('1');
 ----
 1

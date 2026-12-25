@@ -15,8 +15,8 @@ Limit: skip=0, fetch=CAST($1 AS Int32)
   Projection: $1 AS value
     EmptyRelation: rows=1
 ** Final Plan:
-Limit: skip=0, fetch=CAST(Utf8("1") AS Int32)
-  Projection: Utf8("1") AS value
+Limit: skip=0, fetch=CAST(Int32(1) AS Int32)
+  Projection: Int32(1) AS value
     EmptyRelation: rows=1
 SELECT $1 AS value LIMIT CAST($1 AS BIGINT)
 ** Initial Plan:
@@ -24,8 +24,8 @@ Limit: skip=0, fetch=CAST($1 AS Int64)
   Projection: $1 AS value
     EmptyRelation: rows=1
 ** Final Plan:
-Limit: skip=0, fetch=CAST(Utf8("1") AS Int64)
-  Projection: Utf8("1") AS value
+Limit: skip=0, fetch=CAST(Int64(1) AS Int64)
+  Projection: Int64(1) AS value
     EmptyRelation: rows=1
 SELECT $1 AS value FROM (VALUES (1), (2)) AS t(v) OFFSET CAST($1 AS BIGINT)
 ** Initial Plan:
@@ -35,8 +35,8 @@ Limit: skip=CAST($1 AS Int64), fetch=None
       Projection: column1 AS v
         Values: (Int64(1)), (Int64(2))
 ** Final Plan:
-Limit: skip=CAST(Utf8("1") AS Int64), fetch=None
-  Projection: Utf8("1") AS value
+Limit: skip=CAST(Int64(1) AS Int64), fetch=None
+  Projection: Int64(1) AS value
     SubqueryAlias: t
       Projection: column1 AS v
         Values: (Int64(1)), (Int64(2))
@@ -48,8 +48,8 @@ Projection: $1 AS value
       Projection: Int64(1)
         EmptyRelation: rows=1
 ** Final Plan:
-Projection: Utf8("1") AS value
+Projection: Int64(1) AS value
   SubqueryAlias: t
-    Limit: skip=0, fetch=CAST(Utf8("1") AS Int64)
+    Limit: skip=0, fetch=CAST(Int64(1) AS Int64)
       Projection: Int64(1)
         EmptyRelation: rows=1

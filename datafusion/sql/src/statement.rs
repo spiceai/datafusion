@@ -31,7 +31,7 @@ use datafusion_expr::expr_rewriter::normalize_col_with_schemas_and_ambiguity_che
 use datafusion_expr::logical_plan::DdlStatement;
 use datafusion_expr::logical_plan::builder::project;
 use datafusion_expr::logical_plan::information_schema::ColumnsDetail;
-use datafusion_expr::utils::expr_to_columns;
+use datafusion_expr::utils::{expr_to_columns, is_volatile_over};
 use datafusion_expr::{
     Analyze, Cast, CreateCatalog, CreateCatalogSchema,
     CreateExternalCatalog as PlanCreateExternalCatalog,
@@ -1486,9 +1486,22 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     None => None,
                 };
 
+                // A call becomes the body with the defaults in it, so it is volatile
+                // when one of these is, whatever the statement declares.
+                let mut calls_volatile = false;
+                for expr in args
+                    .iter()
+                    .flatten()
+                    .filter_map(|arg| arg.default_expr.as_ref())
+                    .chain(&function_body)
+                {
+                    calls_volatile |= is_volatile_over(expr, &[])?;
+                }
+
                 let params = CreateFunctionBody {
                     language,
                     behavior: behavior.map(|b| match b {
+                        _ if calls_volatile => Volatility::Volatile,
                         ast::FunctionBehavior::Immutable => Volatility::Immutable,
                         ast::FunctionBehavior::Stable => Volatility::Stable,
                         ast::FunctionBehavior::Volatile => Volatility::Volatile,

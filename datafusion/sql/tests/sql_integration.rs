@@ -448,6 +448,28 @@ fn cast_to_invalid_decimal_type_precision_lt_scale() {
 }
 
 #[test]
+fn cast_to_nested_type_depth_limit() {
+    // Each wrapper adds one level around `INT` and 63 `[]` levels.
+    let inner = format!("INT{}", "[]".repeat(63));
+    for wrapper in ["{}[]", "ARRAY<{}>", "STRUCT<a {}>"] {
+        let at_limit = wrapper.replace("{}", &inner);
+        let sql = format!("SELECT CAST(NULL AS {at_limit})");
+        logical_plan(&sql).expect("64 levels should plan");
+
+        let sql = format!(
+            "SELECT CAST(NULL AS {})",
+            wrapper.replace("{}", &format!("{inner}[]"))
+        );
+        let err = logical_plan(&sql).expect_err("65 levels should fail");
+        assert_eq!(
+            err.strip_backtrace(),
+            "Error during planning: SQL data type nesting depth exceeds the maximum of 64",
+            "{wrapper}"
+        );
+    }
+}
+
+#[test]
 fn plan_create_table_with_pk() {
     let sql = "create table person (id int, name string, primary key(id))";
     let plan = logical_plan(sql).unwrap();
@@ -1220,6 +1242,37 @@ fn natural_right_join() {
 }
 
 #[test]
+fn natural_join_without_common_columns() {
+    // An inner NATURAL join with no common column is a cross join; an outer one joins
+    // ON true, so it keeps its preserved rows when the other side is empty.
+    let plan = logical_plan("SELECT a.id FROM person a NATURAL JOIN lineitem b").unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: a.id
+      Cross Join:
+        SubqueryAlias: a
+          TableScan: person
+        SubqueryAlias: b
+          TableScan: lineitem
+    "
+    );
+    let plan =
+        logical_plan("SELECT a.id FROM person a NATURAL LEFT JOIN lineitem b").unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: a.id
+      Left Join:  Filter: Boolean(true)
+        SubqueryAlias: a
+          TableScan: person
+        SubqueryAlias: b
+          TableScan: lineitem
+    "
+    );
+}
+
+#[test]
 fn select_with_having() {
     let sql = "SELECT id, age
                    FROM person
@@ -1255,7 +1308,7 @@ fn select_with_having_refers_to_invalid_column() {
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in HAVING must be in GROUP BY or an aggregate function: While expanding wildcard, column "person.first_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.id, max(person.age)" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in HAVING must be in GROUP BY or an aggregate function: column "person.first_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.id, max(person.age)" appears in the SELECT clause satisfies this requirement"#
     );
 }
 
@@ -1281,7 +1334,7 @@ fn select_with_having_with_aggregate_not_in_select() {
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "person.first_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "max(person.age)" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: column "person.first_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "max(person.age)" appears in the SELECT clause satisfies this requirement"#
     );
 }
 
@@ -1328,7 +1381,7 @@ fn select_aggregate_with_having_referencing_column_not_in_select() {
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in HAVING must be in GROUP BY or an aggregate function: While expanding wildcard, column "person.first_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "count(*)" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in HAVING must be in GROUP BY or an aggregate function: column "person.first_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "count(*)" appears in the SELECT clause satisfies this requirement"#
     );
 }
 
@@ -1490,7 +1543,7 @@ fn select_aggregate_with_group_by_with_having_referencing_column_not_in_group_by
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in HAVING must be in GROUP BY or an aggregate function: While expanding wildcard, column "person.last_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.first_name, max(person.age)" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in HAVING must be in GROUP BY or an aggregate function: column "person.last_name" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.first_name, max(person.age)" appears in the SELECT clause satisfies this requirement"#
     );
 }
 
@@ -2299,7 +2352,7 @@ fn select_simple_aggregate_with_groupby_non_column_expression_nested_and_not_res
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "person.age" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.age + Int64(1), min(person.first_name)" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: column "person.age" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.age + Int64(1), min(person.first_name)" appears in the SELECT clause satisfies this requirement"#
     );
 }
 
@@ -2310,7 +2363,7 @@ fn select_simple_aggregate_with_groupby_non_column_expression_and_its_column_sel
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "person.age" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.age + Int64(1), min(person.first_name)" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: column "person.age" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.age + Int64(1), min(person.first_name)" appears in the SELECT clause satisfies this requirement"#
     );
 }
 
@@ -2688,7 +2741,7 @@ fn select_7480_2() {
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "aggregate_test_100.c13" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "aggregate_test_100.c1, min(aggregate_test_100.c12)" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: column "aggregate_test_100.c13" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "aggregate_test_100.c1, min(aggregate_test_100.c12)" appears in the SELECT clause satisfies this requirement"#
     );
 }
 
@@ -5209,7 +5262,7 @@ fn test_select_qualify_aggregate_invalid_column_reference() {
     let err = logical_plan(sql).unwrap_err();
     assert_snapshot!(
         err.strip_backtrace(),
-        @r#"Error during planning: Column in QUALIFY must be in GROUP BY or an aggregate function: While expanding wildcard, column "person.age" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.id" appears in the SELECT clause satisfies this requirement"#
+        @r#"Error during planning: Column in QUALIFY must be in GROUP BY or an aggregate function: column "person.age" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "person.id" appears in the SELECT clause satisfies this requirement"#
     );
 }
 

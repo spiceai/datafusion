@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use std::collections::BTreeMap;
 
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{
@@ -14,8 +15,8 @@ use datafusion_expr::{
     WindowFunctionDefinition,
     arguments::ArgumentName,
     expr::{
-        self, HigherOrderFunction, Lambda, NullTreatment, ScalarFunction, Unnest,
-        WildcardOptions, WindowFunction,
+        self, FieldMetadata, HigherOrderFunction, Lambda, NullTreatment, ScalarFunction,
+        Unnest, WildcardOptions, WindowFunction,
     },
     planner::{PlannerResult, RawAggregateExpr, RawScalarExpr, RawWindowExpr},
     type_coercion::functions::value_fields_with_higher_order_udf,
@@ -317,7 +318,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
             let resolved_args = if arg_names.iter().any(|name| name.is_some()) {
                 if let Some(param_names) = &fm.signature().parameter_names {
-                    datafusion_expr::arguments::resolve_function_arguments(
+                    datafusion_expr::arguments::resolve_arguments_for_scalar(
+                        &fm,
                         param_names,
                         args,
                         arg_names,
@@ -639,7 +641,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     };
 
                     if let Some(param_names) = &signature.parameter_names {
-                        datafusion_expr::arguments::resolve_function_arguments(
+                        datafusion_expr::arguments::resolve_arguments_for_signature(
+                            signature,
                             param_names,
                             args,
                             arg_names,
@@ -659,6 +662,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .map(|e| self.sql_expr_to_logical_expr(*e, schema, planner_context))
                     .transpose()?
                     .map(Box::new);
+
+                check_count_wildcard_on_nullable_side(
+                    fun.name(),
+                    &resolved_args,
+                    function_args.distinct,
+                    schema,
+                    planner_context,
+                )?;
 
                 let mut window_expr = RawWindowExpr {
                     func_def: fun,
@@ -810,7 +821,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
                 let resolved_args = if arg_names.iter().any(|name| name.is_some()) {
                     if let Some(param_names) = &fm.signature().parameter_names {
-                        datafusion_expr::arguments::resolve_function_arguments(
+                        datafusion_expr::arguments::resolve_arguments_for_signature(
+                            fm.signature(),
                             param_names,
                             args,
                             arg_names,
@@ -824,6 +836,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 } else {
                     args
                 };
+
+                check_count_wildcard_on_nullable_side(
+                    fm.name(),
+                    &resolved_args,
+                    distinct,
+                    schema,
+                    planner_context,
+                )?;
 
                 let mut aggregate_expr = RawAggregateExpr {
                     func: fm,
@@ -1030,6 +1050,29 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 };
                 Ok((expr, Some(arg_name)))
             }
+            FunctionArg::ExprNamed {
+                name: SQLExpr::Identifier(ident),
+                arg: FunctionArgExpr::Expr(arg),
+                operator: _,
+            } => {
+                let arg_name = ArgumentName {
+                    value: ident.value.clone(),
+                    is_quoted: ident.quote_style.is_some(),
+                };
+                match self.sql_expr_to_logical_expr(arg, schema, planner_context) {
+                    Ok(Expr::Literal(scalar, meta)) => {
+                        let spice_metadata = FieldMetadata::new(BTreeMap::from([(
+                            "spice.parameter_name".to_string(),
+                            arg_name.value.clone(),
+                        )]));
+                        let mut meta = meta.unwrap_or_else(FieldMetadata::default);
+                        meta.extend(spice_metadata);
+                        Ok((Expr::Literal(scalar, Some(meta)), Some(arg_name)))
+                    }
+                    Ok(expr) => Ok((expr, Some(arg_name))),
+                    Err(e) => Err(e),
+                }
+            }
             FunctionArg::Named {
                 name,
                 arg: FunctionArgExpr::Wildcard,
@@ -1072,19 +1115,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     options: Box::new(WildcardOptions::default()),
                 };
                 Ok((expr, None))
-            }
-            // PostgreSQL dialect uses ExprNamed variant with expression for name
-            FunctionArg::ExprNamed {
-                name: SQLExpr::Identifier(name),
-                arg: FunctionArgExpr::Expr(arg),
-                operator: _,
-            } => {
-                let expr = self.sql_expr_to_logical_expr(arg, schema, planner_context)?;
-                let arg_name = ArgumentName {
-                    value: name.value,
-                    is_quoted: name.quote_style.is_some(),
-                };
-                Ok((expr, Some(arg_name)))
             }
             FunctionArg::ExprNamed {
                 name: SQLExpr::Identifier(name),
@@ -1186,6 +1216,52 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         }
     }
+}
+
+/// Refuses `count(t.*)` when `t` is on the nullable side of an outer join: it is planned as
+/// `count(1)`, which also counts the rows that the join fills with NULLs for `t`. Also refuses
+/// a qualifier that names no field, as `count(t.*)` does before it gets here.
+/// `count(DISTINCT t.*)` is refused by the count planners.
+fn check_count_wildcard_on_nullable_side(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    schema: &DFSchema,
+    planner_context: &PlannerContext,
+) -> Result<()> {
+    // TODO: remove the next line after `Expr::Wildcard` is removed
+    #[expect(deprecated)]
+    let [
+        Expr::Wildcard {
+            qualifier: Some(qualifier),
+            ..
+        },
+    ] = args
+    else {
+        return Ok(());
+    };
+    if name != "count" || distinct {
+        return Ok(());
+    }
+    // `count((t.*))` reaches here without the qualifier check of `count(t.*)`
+    let fields = schema.fields_indices_with_qualified(qualifier);
+    if fields.is_empty() {
+        return plan_err!("Invalid qualifier {qualifier}");
+    }
+    let nullable = planner_context.outer_join_nullable_relations();
+    let on_nullable_side = fields.into_iter().any(|i| {
+        schema
+            .qualified_field(i)
+            .0
+            .is_some_and(|q| nullable.contains(q))
+    });
+    if on_nullable_side {
+        let relation = qualifier.to_quoted_string();
+        return plan_err!(
+            "count({relation}.*) is not supported when {relation} is on the nullable side of an outer join: it would also count the rows that the join fills with NULLs for {relation}. Count a column of {relation} that is never NULL in {relation}: count({relation}.<column>)"
+        );
+    }
+    Ok(())
 }
 
 /// After normalization with [normalize_ident], check whether all params are unique

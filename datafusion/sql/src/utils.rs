@@ -14,13 +14,14 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{
     Column, DFSchemaRef, Diagnostic, HashMap, HashSet, Result, ScalarValue,
-    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, plan_err,
+    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, not_impl_err,
+    plan_err,
 };
 use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::{
     Alias, GroupingSet, Unnest, WindowFunction, WindowFunctionParams,
 };
-use datafusion_expr::utils::{expr_as_column_expr, find_column_exprs};
+use datafusion_expr::utils::{expr_as_column_expr, find_column_exprs, is_volatile_over};
 use datafusion_expr::{
     ColumnUnnestList, Expr, ExprSchemable, LogicalPlan, SortExpr, col, expr_vec_fmt,
 };
@@ -171,7 +172,7 @@ fn check_column_satisfies_expr(
         .with_help(format!("Either add '{expr}' to GROUP BY clause, or use an aggregate function like ANY_VALUE({expr})"), None);
 
         return plan_err!(
-            "{}: While expanding wildcard, column \"{}\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"{}\" appears in the SELECT clause satisfies this requirement",
+            "{}: column \"{}\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"{}\" appears in the SELECT clause satisfies this requirement",
             purpose.message_prefix(),
             expr,
             expr_vec_fmt!(columns);
@@ -278,6 +279,37 @@ pub(crate) fn references_volatile_alias(
                     && aliases.get(&c.name).is_some_and(Expr::is_volatile)
         ))
     })
+}
+
+/// Refuses `expr` of `clause` if it reads a SELECT alias whose expression holds a subquery
+/// with a volatile function. [`references_volatile_alias`] does not look into subqueries,
+/// so the clause would get a copy of the subquery, which can be evaluated on its own.
+pub(crate) fn refuse_volatile_subquery_alias(
+    expr: &Expr,
+    aliases: &HashMap<String, Expr>,
+    clause: &str,
+) -> Result<()> {
+    let refused = expr.exists(|nested_expr| match nested_expr {
+        Expr::Column(c) if c.relation.is_none() => match aliases.get(&c.name) {
+            Some(aliased) => aliased.exists(|e| {
+                Ok(matches!(
+                    e,
+                    Expr::ScalarSubquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::SetComparison(_)
+                ) && is_volatile_over(e, &[])?)
+            }),
+            None => Ok(false),
+        },
+        _ => Ok(false),
+    })?;
+    if refused {
+        return not_impl_err!(
+            "{clause} that reads the alias of a subquery with a volatile function. Compute the value in a subquery in FROM and use its column"
+        );
+    }
+    Ok(())
 }
 
 /// Rebuilds an `Expr` with columns that refer to aliases replaced by the
@@ -779,7 +811,8 @@ mod tests {
     use arrow::datatypes::{DataType as ArrowDataType, Field, Fields, Schema};
     use datafusion_common::{Column, DFSchema, Result};
     use datafusion_expr::{
-        ColumnUnnestList, EmptyRelation, LogicalPlan, cast, col, lit, try_cast, unnest,
+        ColumnUnnestList, EmptyRelation, Expr, LogicalPlan, cast, col, expr::Alias, lit,
+        try_cast, unnest,
     };
     use datafusion_functions::core::expr_ext::FieldAccessor;
     use datafusion_functions_aggregate::expr_fn::count;
@@ -940,12 +973,17 @@ mod tests {
             &original_expr_2,
         )?;
 
+        // The inner `UNNEST(3d_col)` alias is produced by the unnest rewriter and the
+        // outer `2d_col` alias is re-applied by the tree-node reconstruction, which
+        // wraps (rather than collapses) the existing alias. Build the expected value
+        // explicitly because chaining `.alias().alias()` collapses the two aliases.
         assert_eq!(
             transformed_exprs,
-            vec![
-                (col("__unnest_placeholder(3d_col,depth=1)").alias("UNNEST(3d_col)"))
-                    .alias("2d_col")
-            ]
+            vec![Expr::Alias(Alias::new(
+                col("__unnest_placeholder(3d_col,depth=1)").alias("UNNEST(3d_col)"),
+                None::<&str>,
+                "2d_col",
+            ))]
         );
         column_unnests_eq(
             vec![

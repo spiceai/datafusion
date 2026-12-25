@@ -25,7 +25,9 @@ use datafusion_common::{
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::expr::SetQuantifier;
 use datafusion_expr::expr::{InList, WildcardOptions};
-use datafusion_expr::utils::{find_window_exprs, window_function_not_allowed_err};
+use datafusion_expr::utils::{
+    find_window_exprs, is_volatile_over, window_function_not_allowed_err,
+};
 use datafusion_expr::{
     Between, BinaryExpr, Cast, Expr, ExprSchemable, GetFieldAccess, Like, Literal,
     Operator, TryCast, lit, when,
@@ -33,7 +35,7 @@ use datafusion_expr::{
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_functions_nested::expr_fn::{
-    array_has, array_max, array_min, array_position, cardinality,
+    array_eq_any, array_length, array_max, array_min, array_position, cardinality,
 };
 
 mod binary_op;
@@ -415,7 +417,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 not_impl_err!("Extract not supported by ExprPlanner: {extract_args:?}")
             }
 
-            SQLExpr::Array(arr) => self.sql_array_literal(arr.elem, schema),
+            SQLExpr::Array(arr) => {
+                self.sql_array_literal(arr.elem, schema, planner_context)
+            }
             SQLExpr::Interval(interval) => self.sql_interval_to_expr(false, interval),
             SQLExpr::Identifier(id) => {
                 self.sql_identifier_to_expr(id, schema, planner_context)
@@ -779,6 +783,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 _ => {
                     let left_expr = self.sql_to_expr(*left, schema, planner_context)?;
                     let right_expr = self.sql_to_expr(*right, schema, planner_context)?;
+                    refuse_volatile_array_comparison(&left_expr, &right_expr)?;
                     plan_any_op(left_expr, right_expr, &compare_op)
                 }
             },
@@ -798,6 +803,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 _ => {
                     let left_expr = self.sql_to_expr(*left, schema, planner_context)?;
                     let right_expr = self.sql_to_expr(*right, schema, planner_context)?;
+                    refuse_volatile_array_comparison(&left_expr, &right_expr)?;
                     plan_all_op(&left_expr, &right_expr, &compare_op)
                 }
             },
@@ -1345,12 +1351,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, Vec<AccessExpr>)> {
-        let SQLExpr::Identifier(root_ident) = root else {
-            let root = self.sql_expr_to_logical_expr(root, schema, planner_context)?;
-            return Ok((root, access_chain));
+        // An identifier chain arrives either as a plain or a compound identifier
+        // root followed by `Dot` identifiers; either way the whole chain is one
+        // qualified reference, resolved as the parser's `a.b.c` would be.
+        let mut compound_idents = match root {
+            SQLExpr::Identifier(root_ident) => vec![root_ident],
+            SQLExpr::CompoundIdentifier(idents) => idents,
+            root => {
+                let root =
+                    self.sql_expr_to_logical_expr(root, schema, planner_context)?;
+                return Ok((root, access_chain));
+            }
         };
-
-        let mut compound_idents = vec![root_ident];
         let first_non_ident = access_chain
             .iter()
             .position(|access| !matches!(access, AccessExpr::Dot(SQLExpr::Identifier(_))))
@@ -1543,6 +1555,16 @@ fn any_op_with_null_handling(bound: Expr, comparison: Expr, arr: Expr) -> Result
         .otherwise(lit(ScalarValue::Boolean(None)))
 }
 
+/// `ALL`, and `ANY` with another operator than `=`, write a side more than once, so a
+/// volatile one would be compared with several of its values. `= ANY` is one function
+/// call, but equal scalar subqueries on its two sides would share one evaluation.
+fn refuse_volatile_array_comparison(left: &Expr, right: &Expr) -> Result<()> {
+    if is_volatile_over(left, &[])? || is_volatile_over(right, &[])? {
+        return not_impl_err!("ANY or ALL over an array with a volatile function");
+    }
+    Ok(())
+}
+
 /// Plans a `<left> <op> ANY(<right>)` expression for non-subquery operands.
 fn plan_any_op(
     left_expr: Expr,
@@ -1550,7 +1572,7 @@ fn plan_any_op(
     compare_op: &BinaryOperator,
 ) -> Result<Expr> {
     match compare_op {
-        BinaryOperator::Eq => Ok(array_has(right_expr, left_expr)),
+        BinaryOperator::Eq => Ok(array_eq_any(right_expr, left_expr)),
         BinaryOperator::NotEq => {
             let min = array_min(right_expr.clone());
             let max = array_max(right_expr.clone());
@@ -1584,7 +1606,7 @@ fn plan_any_op(
 
 /// Plans `needle <compare_op> ALL(haystack)` with proper SQL NULL semantics.
 ///
-/// CASE/WHEN structure:
+/// CASE/WHEN structure, for other operators than `<>`:
 ///   WHEN arr IS NULL        → NULL
 ///   WHEN empty              → TRUE
 ///   WHEN lhs IS NULL        → NULL
@@ -1596,6 +1618,13 @@ fn plan_all_op(
     haystack: &Expr,
     compare_op: &BinaryOperator,
 ) -> Result<Expr> {
+    // `<> ALL` is the negation of `= ANY`. The CASE does not evaluate the left side for an
+    // empty or NULL array, as the one below. `cardinality` would take `[[]]` for empty.
+    if *compare_op == BinaryOperator::NotEq {
+        return when(haystack.clone().is_null(), lit(ScalarValue::Boolean(None)))
+            .when(array_length(haystack.clone()).eq(lit(0u64)), lit(true))
+            .otherwise(!array_eq_any(haystack.clone(), needle.clone()));
+    }
     let null_arr_check = haystack.clone().is_null();
     let empty_check = cardinality(haystack.clone()).eq(lit(0u64));
     let null_lhs_check = needle.clone().is_null();
@@ -1605,7 +1634,6 @@ fn plan_all_op(
         array_position(haystack.clone(), lit(ScalarValue::Null), lit(1i64)).is_not_null();
 
     let decisive_condition = match compare_op {
-        BinaryOperator::NotEq => array_has(haystack.clone(), needle.clone()),
         BinaryOperator::Eq => {
             let all_equal = array_min(haystack.clone())
                 .eq(needle.clone())

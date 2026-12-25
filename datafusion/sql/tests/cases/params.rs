@@ -1038,20 +1038,38 @@ fn test_limit_offset_parameters() {
 }
 
 #[test]
-fn test_limit_offset_parameters_leave_cast_inputs_unresolved() {
+fn test_limit_offset_parameters_take_the_type_they_are_cast_to() {
     let mut plans = Vec::new();
-    for sql in [
-        "SELECT $1 AS value",
-        "SELECT $1 AS value LIMIT CAST($1 AS INT)",
-        "SELECT $1 AS value LIMIT CAST($1 AS BIGINT)",
-        "SELECT $1 AS value FROM (VALUES (1), (2)) AS t(v) \
-         OFFSET CAST($1 AS BIGINT)",
-        "SELECT $1 AS value FROM (SELECT 1 LIMIT CAST($1 AS BIGINT)) AS t",
+    let int = ScalarValue::Int32(Some(1));
+    let bigint = ScalarValue::Int64(Some(1));
+    for (sql, expected_type, value) in [
+        ("SELECT $1 AS value", None, ScalarValue::from("1")),
+        (
+            "SELECT $1 AS value LIMIT CAST($1 AS INT)",
+            Some(DataType::Int32),
+            int,
+        ),
+        (
+            "SELECT $1 AS value LIMIT CAST($1 AS BIGINT)",
+            Some(DataType::Int64),
+            bigint.clone(),
+        ),
+        (
+            "SELECT $1 AS value FROM (VALUES (1), (2)) AS t(v) \
+             OFFSET CAST($1 AS BIGINT)",
+            Some(DataType::Int64),
+            bigint.clone(),
+        ),
+        (
+            "SELECT $1 AS value FROM (SELECT 1 LIMIT CAST($1 AS BIGINT)) AS t",
+            Some(DataType::Int64),
+            bigint,
+        ),
     ] {
         let test = ParameterTest {
             sql,
-            expected_types: vec![("$1", None)],
-            param_values: vec![ScalarValue::from("1")],
+            expected_types: vec![("$1", expected_type)],
+            param_values: vec![value],
         };
         plans.push(format!("{sql}\n{}", test.run()));
     }
