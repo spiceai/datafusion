@@ -4,8 +4,30 @@
 
 //! Argument resolution logic for named function parameters
 
+use std::collections::BTreeMap;
+
 use crate::{Expr, ScalarUDF, Signature, TypeSignature};
+use arrow::datatypes::Field;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{Result, ScalarValue, plan_err};
+
+/// Metadata key of the `NULL` argument that stands for a skipped parameter. Its value is
+/// the name of the parameter. See [`skipped_parameter`].
+pub const SKIPPED_PARAMETER_KEY: &str = "datafusion.skipped_parameter";
+
+/// Returns the name of the parameter that a call skipped, if `arg_field` is the field of the
+/// `NULL` that stands for it, and `None` for an argument that the call has, also a `NULL`.
+///
+/// `arg_field` is one of the `arg_fields` of [`ReturnFieldArgs`] or [`ScalarFunctionArgs`].
+/// Only an async function with a `UserDefined` signature gets such an argument, see
+/// [`resolve_arguments_for_scalar`].
+///
+/// [`ReturnFieldArgs`]: crate::ReturnFieldArgs
+/// [`ScalarFunctionArgs`]: crate::ScalarFunctionArgs
+pub fn skipped_parameter(arg_field: &Field) -> Option<&str> {
+    let name = arg_field.metadata().get(SKIPPED_PARAMETER_KEY)?;
+    Some(name.as_str())
+}
 
 /// Represents a named function argument with its original case and quote information.
 ///
@@ -83,7 +105,8 @@ pub fn resolve_arguments_for_signature(
 }
 
 /// Like [`resolve_arguments_for_signature`], for a call of `function`. An async function
-/// reads its arguments by position, so a skipped parameter is a `NULL` there.
+/// reads its arguments by position, so a skipped parameter is a `NULL` there, which
+/// [`skipped_parameter`] tells from a `NULL` in the call.
 pub fn resolve_arguments_for_scalar(
     function: &ScalarUDF,
     param_names: &[String],
@@ -106,7 +129,7 @@ enum Gaps {
     Refused,
     /// It is left out, and the later arguments move up.
     LeftOut,
-    /// It is a `NULL`.
+    /// It is a `NULL` with [`SKIPPED_PARAMETER_KEY`].
     Null,
 }
 
@@ -228,10 +251,15 @@ fn reorder_named_arguments(
 
     if gaps == Gaps::Null {
         while result.pop_if(|last| last.is_none()).is_some() {}
-        let null = || Expr::Literal(ScalarValue::Null, None);
+        let skipped = |name: &String| {
+            let key = SKIPPED_PARAMETER_KEY.to_string();
+            let metadata = FieldMetadata::new(BTreeMap::from([(key, name.clone())]));
+            Expr::Literal(ScalarValue::Null, Some(metadata))
+        };
         return Ok(result
             .into_iter()
-            .map(|arg| arg.unwrap_or_else(null))
+            .zip(param_names)
+            .map(|(arg, name)| arg.unwrap_or_else(|| skipped(name)))
             .collect());
     }
 

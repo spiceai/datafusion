@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use arrow::array::{BooleanArray, Int32Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use async_trait::async_trait;
+use datafusion::physical_plan::displayable;
 use datafusion::prelude::*;
 use datafusion_common::test_util::format_batches;
 use datafusion_common::{Result, ScalarValue, assert_batches_eq, exec_err, plan_err};
+use datafusion_expr::arguments::skipped_parameter;
 use datafusion_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -481,5 +483,121 @@ async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
         error.to_string().contains("`labels` is required"),
         "the function's own error is reported: {error}"
     );
+    Ok(())
+}
+
+/// The NULL that stands for a skipped parameter names the parameter, at planning and in the
+/// call. A NULL that the call has does not, and no other argument is changed.
+#[tokio::test]
+async fn test_async_udf_tells_a_skipped_argument_from_null() -> Result<()> {
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Skipped {
+        signature: Signature,
+    }
+
+    fn skipped(arg_fields: &[FieldRef]) -> String {
+        arg_fields
+            .iter()
+            .map(|field| skipped_parameter(field).unwrap_or("-"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    impl ScalarUDFImpl for Skipped {
+        fn name(&self) -> &str {
+            "skipped"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+            let planned = ("planned".to_string(), skipped(args.arg_fields));
+            let field = Field::new(self.name(), DataType::Utf8, true);
+            Ok(Arc::new(field.with_metadata([planned])))
+        }
+
+        fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+            // An untyped NULL becomes text, so the skipped argument gets a cast.
+            Ok(arg_types
+                .iter()
+                .map(|t| if t.is_null() { &DataType::Utf8 } else { t }.clone())
+                .collect())
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            panic!("Call invoke_async_with_args instead")
+        }
+    }
+
+    #[async_trait]
+    impl AsyncScalarUDFImpl for Skipped {
+        async fn invoke_async_with_args(
+            &self,
+            args: ScalarFunctionArgs,
+        ) -> Result<ColumnarValue> {
+            for (value, field) in args.args.iter().zip(&args.arg_fields) {
+                if skipped_parameter(field).is_some() {
+                    let null = ScalarValue::Utf8(None);
+                    assert!(matches!(value, ColumnarValue::Scalar(v) if *v == null));
+                }
+            }
+            Ok(ColumnarValue::Scalar(ScalarValue::from(skipped(
+                &args.arg_fields,
+            ))))
+        }
+    }
+
+    let ctx = register_table_and_udf()?;
+    let signature = Signature::user_defined(Volatility::Volatile).with_parameter_names(
+        ["input", "labels", "model"].map(str::to_string).to_vec(),
+    )?;
+    ctx.register_udf(
+        AsyncScalarUDF::new(Arc::new(Skipped { signature })).into_scalar_udf(),
+    );
+
+    for (call, expected) in [
+        // The value of the later argument is a scalar, a list, a subquery and a NULL.
+        ("skipped(id, model => 'm')", "-,labels,-"),
+        ("skipped(id, model => ['a', 'b'])", "-,labels,-"),
+        (
+            "skipped(id, model => (SELECT max(id) FROM test_table))",
+            "-,labels,-",
+        ),
+        ("skipped(id, model => NULL)", "-,labels,-"),
+        ("skipped(model => 'm')", "input,labels,-"),
+        ("skipped(id, labels => NULL, model => 'm')", "-,-,-"),
+        ("skipped(id, NULL, 'm')", "-,-,-"),
+        ("skipped(id, NULL)", "-,-"),
+        ("skipped(id, ['a', 'b'])", "-,-"),
+        ("skipped(id, (SELECT max(id) FROM test_table))", "-,-"),
+    ] {
+        let result = ctx
+            .sql(&format!("SELECT {call} AS v FROM test_table LIMIT 1"))
+            .await?
+            .collect()
+            .await?;
+        let field = result[0].schema_ref().field(0);
+        assert_eq!(field.metadata()["planned"], expected, "planning {call}");
+        let value = ScalarValue::try_from_array(result[0].column(0), 0)?;
+        assert_eq!(value, ScalarValue::from(expected), "calling {call}");
+    }
+
+    // Column names and plans show it like any other NULL.
+    let mut shown = vec![];
+    for call in ["skipped(id, model => 'm')", "skipped(id, NULL, 'm')"] {
+        let df = ctx.sql(&format!("SELECT {call} FROM test_table")).await?;
+        let name = df.schema().field(0).name().clone();
+        let logical = df.logical_plan().display_indent().to_string();
+        let physical = df.create_physical_plan().await?;
+        let physical = displayable(physical.as_ref()).indent(true).to_string();
+        shown.push((name, logical, physical));
+    }
+    assert_eq!(shown[0], shown[1]);
     Ok(())
 }
