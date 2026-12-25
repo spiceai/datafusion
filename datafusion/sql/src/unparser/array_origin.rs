@@ -63,7 +63,8 @@ pub(super) fn refusal_beside(
     if is_refusal(&error) {
         return error;
     }
-    refusal_in_plan(&unparser.with_own_render_state(), plan).unwrap_or(error)
+    let unparser = unparser.with_own_render_state();
+    crate::stack::maybe_grow(|| refusal_in_plan(&unparser, plan).unwrap_or(error))
 }
 
 /// [`refusal_beside`] for an expression without a plan.
