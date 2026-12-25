@@ -667,6 +667,7 @@ mod tests {
     use super::*;
     use insta::{Settings, allow_duplicates, assert_snapshot, with_settings};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn make_settings() -> Settings {
         let mut settings = Settings::clone_current();
@@ -742,6 +743,49 @@ mod tests {
         let r4 = MemoryConsumer::new("s4").register(&pool);
         let err = r4.try_grow(30).unwrap_err().strip_backtrace();
         assert_snapshot!(err, @"Resources exhausted: Failed to allocate additional 30.0 B for s4 with 0.0 B already allocated for this reservation - 20.0 B remain available for the total memory pool: fair(pool_size: 100.0 B)");
+    }
+
+    /// Two reservations pass all bytes of a pool to and fro. A pool that frees
+    /// them in between reports less than that as reserved, and would grant them
+    /// to another consumer.
+    #[test]
+    fn test_transfer_to_never_frees_the_bytes() {
+        let pools: [Arc<dyn MemoryPool>; 3] = [
+            Arc::new(GreedyMemoryPool::new(100)),
+            Arc::new(FairSpillPool::new(100)),
+            Arc::new(TrackConsumersPool::new(
+                GreedyMemoryPool::new(100),
+                NonZeroUsize::new(3).unwrap(),
+            )),
+        ];
+        for pool in pools {
+            let from = MemoryConsumer::new("from")
+                .with_can_spill(true)
+                .register(&pool);
+            let to = MemoryConsumer::new("to").register(&pool);
+            from.try_grow(100).unwrap();
+            let (is_watched, is_done) = (AtomicBool::new(false), AtomicBool::new(false));
+            let least_reserved = std::thread::scope(|s| {
+                let watcher = s.spawn(|| {
+                    let mut least = pool.reserved();
+                    is_watched.store(true, Ordering::Relaxed);
+                    while !is_done.load(Ordering::Relaxed) {
+                        least = least.min(pool.reserved());
+                    }
+                    least
+                });
+                while !is_watched.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..200_000 {
+                    from.transfer_to(&to, 100).unwrap();
+                    to.transfer_to(&from, 100).unwrap();
+                }
+                is_done.store(true, Ordering::Relaxed);
+                watcher.join().unwrap()
+            });
+            assert_eq!(least_reserved, 100, "{} freed the bytes", pool.name());
+        }
     }
 
     #[test]
