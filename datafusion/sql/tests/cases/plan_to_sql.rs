@@ -13899,9 +13899,8 @@ fn test_bigquery_timestamp_cast_follows_the_arrow_timezone() -> Result<()> {
 /// `BigQuery` reads neither spelling loosely: an offset-bearing string cast to
 /// `DATETIME` is rejected ("Invalid datetime string"), and a bare civil string cast
 /// to `TIMESTAMP` is silently read as UTC, which is the wrong type to compare
-/// against a `DATETIME` column. Every other dialect must keep the rendering it
-/// had, which is what makes this a `BigQuery` fix and not a change to the shared
-/// literal path.
+/// against a `DATETIME` column. `PostgreSQL`, `DuckDB` and Snowflake keep the zone
+/// too. The other dialects cast both literals to one type.
 #[test]
 fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Result<()> {
     let naive = lit(datafusion_common::ScalarValue::TimestampNanosecond(
@@ -13929,12 +13928,13 @@ fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Resul
         "a literal carrying an offset is the instant type"
     );
 
-    // An offset-bearing literal keeps its zone where the dialect has a zoned
-    // type, and changes nothing where it has none.
+    // PostgreSQL ignores the offset in the text when it casts to `TIMESTAMP`, and
+    // DuckDB compares the result in the zone of the session.
     let cast_target = |sql: String| sql.rsplit_once("' ").map(|(_, t)| t.to_string());
     for dialect in [
-        &UnparserDefaultDialect {} as &dyn UnparserDialect,
-        &UnparserPostgreSqlDialect {},
+        &UnparserPostgreSqlDialect {} as &dyn UnparserDialect,
+        &datafusion_sql::unparser::dialect::DuckDBDialect::new(),
+        &SnowflakeDialect::new(),
     ] {
         let unparser = Unparser::new(dialect);
         assert_eq!(
@@ -13946,17 +13946,38 @@ fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Resul
             Some("AS TIMESTAMP WITH TIME ZONE)")
         );
     }
+
+    // The zone does not reach the cast target in the other dialects.
     for dialect in [
-        &UnparserMySqlDialect {} as &dyn UnparserDialect,
+        &UnparserDefaultDialect {} as &dyn UnparserDialect,
+        &UnparserMySqlDialect {},
         &SqliteDialect {},
     ] {
         let unparser = Unparser::new(dialect);
         assert_eq!(
             cast_target(unparser.expr_to_sql(&naive)?.to_string()),
-            cast_target(unparser.expr_to_sql(&aware)?.to_string())
+            cast_target(unparser.expr_to_sql(&aware)?.to_string()),
+            "the shared literal path must not gain a zone-dependent cast target"
         );
     }
 
+    Ok(())
+}
+
+/// Spark and Databricks have no `TIMESTAMP WITH TIME ZONE` type, and their dialects
+/// set no timestamp type of their own, so the default has to be plain `TIMESTAMP`.
+#[test]
+fn test_default_dialect_casts_a_zoned_timestamp_literal_to_timestamp() -> Result<()> {
+    let literal = lit(datafusion_common::ScalarValue::TimestampSecond(
+        Some(1_704_067_200),
+        Some("+00:00".into()),
+    ));
+    assert_eq!(
+        Unparser::new(&UnparserDefaultDialect {})
+            .expr_to_sql(&literal)?
+            .to_string(),
+        "CAST('2024-01-01T00:00:00+00:00' AS TIMESTAMP)"
+    );
     Ok(())
 }
 

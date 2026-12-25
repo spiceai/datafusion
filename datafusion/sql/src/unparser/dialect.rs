@@ -168,6 +168,23 @@ pub trait Dialect: Send + Sync {
         ast::DataType::Timestamp(None, tz_info)
     }
 
+    /// The SQL type to cast a timestamp *literal* to.
+    ///
+    /// Separate from [`Self::timestamp_cast_dtype`] because a literal is emitted
+    /// as text that either carries a zone offset or does not, so the cast target
+    /// has to agree with the string and not only with the Arrow type.
+    ///
+    /// The default discards `tz`, since not every SQL has a type with a zone, as Spark.
+    /// A dialect whose `TIMESTAMP` does not keep the instant of such a text has to
+    /// override it.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        _tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, &None)
+    }
+
     /// How this dialect spells a decimal of `precision` and `scale`.
     ///
     /// `None` keeps `DECIMAL(precision, scale)`, which is what every dialect has
@@ -882,6 +899,15 @@ impl Dialect for DefaultDialect {
 pub struct PostgreSqlDialect {}
 
 impl Dialect for PostgreSqlDialect {
+    /// `TIMESTAMP` ignores the offset in the text of the literal, which moves the instant.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn use_array_keyword_for_array_literals(&self) -> bool {
         true
     }
@@ -1180,6 +1206,16 @@ impl DuckDBDialect {
 }
 
 impl Dialect for DuckDBDialect {
+    /// `TIMESTAMP` drops the zone, and a comparison then reads the literal in the zone of
+    /// the session.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('"')
     }
@@ -1830,6 +1866,17 @@ impl Dialect for BigQueryDialect {
         }
     }
 
+    /// Without this, the tz-blind default would send a tz-aware literal — which
+    /// renders with its offset — to `DATETIME`, and BigQuery refuses an
+    /// offset-bearing string as a datetime ("Invalid datetime string").
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     /// BigQuery holds microseconds, and its client refuses a longer literal
     /// outright rather than rounding: seven digits or more come back as "Invalid
     /// timestamp: '...'" / "Invalid datetime string ...", failing the statement.
@@ -2154,6 +2201,16 @@ impl SnowflakeDialect {
 }
 
 impl Dialect for SnowflakeDialect {
+    /// `TIMESTAMP` is `TIMESTAMP_NTZ` unless the account maps it otherwise, and that
+    /// ignores the offset in the text of the literal.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('"')
     }
