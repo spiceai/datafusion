@@ -656,7 +656,8 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         "key",
         Arc::new(Int64Array::from_iter_values((0..8 * 4096).rev())) as ArrayRef,
     )])?;
-    // All runs share one input buffer, which must be reserved only once.
+    // Each slice is at most half of its buffer, so the sorter buffers a copy
+    // and every run holds a reservation of its own.
     let batches = (0..8)
         .map(|run| parent.slice(run * 4096, 4096))
         .collect::<Vec<_>>();
@@ -670,7 +671,9 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
             * batches.len();
     // Reserve the merge's cursor memory alongside the sorted batches.
     let merge_workspace = sorted_bytes;
-    let capacity = input_bytes + merge_workspace;
+    // Room for another consumer beside everything the sort holds.
+    let other_bytes = sorted_bytes;
+    let capacity = input_bytes + merge_workspace + other_bytes;
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(capacity)))
         .build_arc()?;
@@ -690,15 +693,18 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     }
     sorter.merge_reservation.free();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
+    // Each run keeps its sorted batch and, until the merge takes that batch, as
+    // much again for the merge's cursor.
     assert_eq!(
         runtime.memory_pool.reserved(),
-        sorted_bytes + merge_workspace
+        2 * sorted_bytes + merge_workspace
     );
 
     // Another consumer can take the released sort scratch space, while prepared
     // batches and merge workspace remain reserved for this sort.
     let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
-    other.try_grow(capacity - runtime.memory_pool.reserved())?;
+    other.try_grow(other_bytes)?;
+    assert_eq!(runtime.memory_pool.reserved(), capacity);
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     let expected = sort_batch(
         &concat_batches(&batches[0].schema(), &batches)?,
@@ -706,6 +712,65 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         None,
     )?;
     assert_eq!(concat_batches(&batches[0].schema(), &output)?, expected);
+    drop(sorter);
+    drop(other);
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    Ok(())
+}
+
+/// Runs that share one input buffer reserve it once, and release it when they are
+/// sorted: a pool that has no free byte before then fits another consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_preparation_releases_shared_input() -> Result<()> {
+    let parent = RecordBatch::try_from_iter([(
+        "key",
+        Arc::new(Int64Array::from_iter_values((0..8192).rev())) as ArrayRef,
+    )])?;
+    // Slices of more than half of `parent` are buffered as they are.
+    let batches = (0..8)
+        .map(|run| parent.slice(run * 256, 6144))
+        .collect::<Vec<_>>();
+    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "key", 0,
+    )))]
+    .into();
+    let shared_bytes = get_record_batch_memory_size(&parent);
+    let sorted_bytes = batches[0].get_sliced_size()? * batches.len();
+    let workspace = sorted_bytes;
+    let capacity = shared_bytes + sorted_bytes + workspace;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(capacity)))
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        batches[0].schema(),
+        ordering.clone(),
+        8192,
+        workspace,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert!(!sorter.spilled_before());
+    assert_eq!(runtime.memory_pool.reserved(), capacity);
+    let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+    other
+        .try_grow(1)
+        .expect_err("the sort holds the whole pool before it sorts the runs");
+
+    sorter.merge_reservation.free();
+    let stream = sorter.in_mem_sort_stream(false, false).await?;
+    other.try_grow(shared_bytes)?;
+    assert_eq!(runtime.memory_pool.reserved(), capacity);
+
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    let schema = batches[0].schema();
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
     drop(sorter);
     drop(other);
     assert_eq!(runtime.memory_pool.reserved(), 0);
@@ -1598,8 +1663,10 @@ async fn check_spill_while_another_consumer_takes_freed_memory(
     let buffered = sorter.reservation.size();
     pool.take_freed(true);
     let shared = &fixture.batches[buffered_batches];
-    let half = shared.num_rows() / 2;
-    let incoming = shared.slice(0, half);
+    // Slices of more than half of `shared` are buffered as they are, sharing its
+    // buffers; smaller ones are copied.
+    let quarter = shared.num_rows() / 4;
+    let incoming = shared.slice(0, 3 * quarter);
     sorter.insert_batch(incoming.clone()).await?;
     assert!(sorter.spilled_before());
     let incoming_bytes = get_reserved_bytes_for_record_batch(&incoming)?;
@@ -1617,9 +1684,9 @@ async fn check_spill_while_another_consumer_takes_freed_memory(
     );
 
     pool.take_freed(false);
-    let rest = shared.slice(half, shared.num_rows() - half);
+    let rest = shared.slice(quarter, shared.num_rows() - quarter);
     let sorted_copy = rest.get_sliced_size()?;
-    sorter.insert_batch(rest).await?;
+    sorter.insert_batch(rest.clone()).await?;
     assert_eq!(sorter.reservation.size(), incoming_bytes + sorted_copy);
 
     let stream = sorter.sort().await?;
@@ -1628,7 +1695,9 @@ async fn check_spill_while_another_consumer_takes_freed_memory(
     let actual = concat_batches(&fixture.parent.schema(), &batches)?;
     let input = concat_batches(
         &fixture.parent.schema(),
-        &fixture.batches[..=buffered_batches],
+        fixture.batches[..buffered_batches]
+            .iter()
+            .chain([&incoming, &rest]),
     )?;
     assert_eq!(actual, sort_batch(&input, &fixture.ordering, None)?);
     assert_released(&pool, &runtime).await;
