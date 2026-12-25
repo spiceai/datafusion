@@ -2398,6 +2398,29 @@ async fn any_over_an_array_that_would_not_replan_is_refused_for_datafusion() -> 
             Some("lose a DISTINCT ON"),
             Some(key),
         ),
+        // Each output is a key, so the body has the same rows without its `DISTINCT ON`. A second
+        // one that matters is not told apart from it.
+        (
+            "SELECT id FROM t WHERE x = ANY(a) INTERSECT SELECT DISTINCT ON (id) id FROM t u".to_string(),
+            None,
+            Some(key),
+        ),
+        (
+            "SELECT id FROM t WHERE x = ANY(a) EXCEPT SELECT DISTINCT ON (x, id) id FROM t u".to_string(),
+            None,
+            Some(key),
+        ),
+        // The key that is not an output can fail, and the SQL would not have it.
+        (
+            "SELECT id FROM t WHERE x = ANY(a) INTERSECT SELECT DISTINCT ON (id, 1 / x) id FROM t u".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
+        (
+            "SELECT id FROM t WHERE x = ANY(a) EXCEPT SELECT DISTINCT ON (id) id FROM t u EXCEPT SELECT DISTINCT ON (x > 0) id FROM t v".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
         // The same names on both sides, a mark that is not read, and a correlated subquery.
         (
             "SELECT x FROM t WHERE x = ANY(a) INTERSECT SELECT x FROM t WHERE id > 1 OR x <> ALL(b)".to_string(),

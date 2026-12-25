@@ -22,7 +22,7 @@ use datafusion_expr::planner::{
     ContextProvider, ExprPlanner, PlannerResult, RawDictionaryExpr,
 };
 use datafusion_expr::{
-    AggregateUDF, Distinct, Expr, HigherOrderUDF, JoinType, LogicalPlan, ScalarUDF,
+    AggregateUDF, Distinct, Expr, HigherOrderUDF, Join, JoinType, LogicalPlan, ScalarUDF,
     TableSource, WindowFunctionDefinition, WindowUDF,
 };
 use datafusion_functions_nested::planner::{FieldAccessPlanner, NestedFunctionPlanner};
@@ -52,7 +52,7 @@ pub(super) fn check(plan: &LogicalPlan, sql: &ast::Statement) -> Result<()> {
     })?;
     let mut counts = Counts::default();
     counts.add(plan)?;
-    if replanned != counts {
+    if !counts.are_kept_by(&replanned) {
         return Err(array_origin::array_refusal(
             " in a query whose SQL would take a column from another subquery, or lose a DISTINCT ON",
         ));
@@ -61,23 +61,59 @@ pub(super) fn check(plan: &LogicalPlan, sql: &ast::Statement) -> Result<()> {
 }
 
 /// What the SQL of a plan has to have as often as the plan.
-#[derive(Default, PartialEq)]
+#[derive(Default)]
 struct Counts {
     outer_references: usize,
     distinct_on: usize,
+    /// How many `DISTINCT ON` the query does not need, see [`has_redundant_distinct_on`].
+    redundant_distinct_on: usize,
 }
 
 impl Counts {
     fn add(&mut self, plan: &LogicalPlan) -> Result<()> {
         self.outer_references += outer_references(plan)?;
         plan.apply_with_subqueries(|node| {
-            if matches!(node, LogicalPlan::Distinct(Distinct::On(_))) {
-                self.distinct_on += 1;
+            match node {
+                LogicalPlan::Distinct(Distinct::On(_)) => self.distinct_on += 1,
+                LogicalPlan::Join(join) if has_redundant_distinct_on(join) => {
+                    self.redundant_distinct_on += 1;
+                }
+                _ => {}
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
         Ok(())
     }
+
+    /// Whether SQL with the counts `sql` lost nothing that matters. The counts do not say
+    /// which `DISTINCT ON` is gone, so one may be only when the query needs none of them.
+    fn are_kept_by(&self, sql: &Counts) -> bool {
+        self.outer_references == sql.outer_references
+            && (self.distinct_on == sql.distinct_on
+                || self.distinct_on == self.redundant_distinct_on)
+    }
+}
+
+/// Whether `join` only asks if a row is among those of a `DISTINCT ON`, as `INTERSECT` and
+/// `EXCEPT` do, and each output of that `DISTINCT ON` is one of its keys. The rows are then
+/// the same without it, except for how often each is there.
+fn has_redundant_distinct_on(join: &Join) -> bool {
+    let searched = match join.join_type {
+        JoinType::LeftSemi | JoinType::LeftAnti => &join.right,
+        JoinType::RightSemi | JoinType::RightAnti => &join.left,
+        _ => return false,
+    };
+    let LogicalPlan::Distinct(Distinct::On(distinct)) = searched.as_ref() else {
+        return false;
+    };
+    let outputs = distinct.select_expr.iter().map(|e| e.clone().unalias());
+    let outputs = outputs.collect::<Vec<_>>();
+    outputs
+        .iter()
+        .all(|output| !output.is_volatile() && distinct.on_expr.contains(output))
+        // Another key is not in the SQL, so it has to be one that cannot fail.
+        && (distinct.on_expr.iter())
+            .all(|key| matches!(key, Expr::Column(_)) || outputs.contains(key))
 }
 
 /// How many columns the subqueries of `plan` take from the queries around them, with the
