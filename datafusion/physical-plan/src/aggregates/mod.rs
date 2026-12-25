@@ -182,7 +182,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     ColumnStatistics, Constraint, Constraints, Result, ScalarValue,
-    assert_eq_or_internal_err, internal_err, not_impl_err,
+    assert_eq_or_internal_err, internal_datafusion_err, internal_err, not_impl_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryLimit;
@@ -191,7 +191,7 @@ use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_expr::{
-    ConstExpr, EquivalenceProperties, physical_exprs_contains,
+    ConstExpr, EquivalenceProperties, PhysicalSortExpr, physical_exprs_contains,
 };
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, fmt_sql};
 use datafusion_physical_expr_common::sort_expr::{
@@ -2800,6 +2800,60 @@ fn get_aggregate_expr_req(
         });
     }
     LexOrdering::new(sort_exprs)
+}
+
+/// The order in which an aggregate writes and merges the groups that it spills.
+///
+/// The merge of the spill files emits the groups, and the plan above relies on every
+/// order that the aggregate declares. So this order starts with the declared ones, each
+/// as far as it consists of group columns. The other group columns follow, so that all
+/// rows of a group are next to each other.
+///
+/// Other expressions are left out, because evaluating them can fail: nothing checks the
+/// types in an order that a table declares.
+fn spill_ordering(
+    agg: &AggregateExec,
+    input_order_mode: &InputOrderMode,
+    group_schema: &Schema,
+) -> Result<LexOrdering> {
+    let eq_properties = agg.cache.equivalence_properties();
+    let eq_group = eq_properties.eq_group();
+    let is_group_column = |expr: &Arc<dyn PhysicalExpr>| {
+        expr.downcast_ref::<Column>()
+            .is_some_and(|column| column.index() < group_schema.fields().len())
+    };
+    let declared = eq_properties.oeq_class().iter().flat_map(|ordering| {
+        eq_group
+            .normalize_sort_exprs(ordering.iter().cloned())
+            .map_while(|PhysicalSortExpr { expr, options }| {
+                if is_group_column(&expr) {
+                    return Some(PhysicalSortExpr { expr, options });
+                }
+                let equal_exprs = eq_group.get_equivalence_class(&expr)?;
+                let column = equal_exprs.iter().find(|expr| is_group_column(expr))?;
+                Some(PhysicalSortExpr::new(Arc::clone(column), options))
+            })
+    });
+
+    let ordered_indices: &[usize] = match input_order_mode {
+        InputOrderMode::PartiallySorted(indices) => indices,
+        InputOrderMode::Linear | InputOrderMode::Sorted => &[],
+    };
+    let output_ordering = agg.cache.output_ordering();
+    let group_columns = ordered_indices
+        .iter()
+        .copied()
+        .chain(0..group_schema.fields().len())
+        .map(|idx| {
+            let column = Column::new(group_schema.field(idx).name(), idx);
+            let options = output_ordering
+                .and_then(|ordering| ordering.get_sort_options(&column))
+                .unwrap_or_default();
+            PhysicalSortExpr::new(Arc::new(column), options)
+        });
+
+    LexOrdering::new(declared.chain(group_columns))
+        .ok_or_else(|| internal_datafusion_err!("Spill expression is empty"))
 }
 
 /// Concatenates the given slices.
