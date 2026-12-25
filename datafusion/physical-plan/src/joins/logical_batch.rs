@@ -304,10 +304,33 @@ impl LogicalBatch {
     }
 }
 
-/// Reads the columns of `batch` with `schema`, by position.
+/// Reads the columns of `batch` with `schema`, by position. A source can name its columns
+/// differently, but one with the name of another column shows that the order differs, and
+/// then neither the position nor the name is safe.
 fn with_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if batch.schema_ref() == schema {
         return Ok(batch);
+    }
+    let sent = batch.schema_ref();
+    for (declared, (sent, column)) in schema
+        .fields()
+        .iter()
+        .zip(sent.fields().iter().zip(batch.columns()))
+    {
+        if declared.name() != sent.name() && schema.index_of(sent.name()).is_ok() {
+            return exec_err!(
+                "LogicalBatch input batch does not fit its schema: column '{}' is in the place of column '{}'",
+                sent.name(),
+                declared.name()
+            );
+        }
+        // Arrow looks for the NULLs of the array itself and not of its dictionary.
+        if !declared.is_nullable() && column.logical_null_count() > 0 {
+            return exec_err!(
+                "LogicalBatch input batch does not fit its schema: column '{}' is declared as non-nullable but contains null values",
+                declared.name()
+            );
+        }
     }
     let (_, columns, num_rows) = batch.into_parts();
     let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
@@ -443,7 +466,7 @@ mod tests {
 
     use std::ops::Range;
 
-    use arrow::array::{AsArray, Int32Array, StringArray};
+    use arrow::array::{AsArray, DictionaryArray, Int32Array, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion_common::DataFusionError;
 
@@ -735,6 +758,55 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("column types must match"), "{error}");
+        Ok(())
+    }
+
+    /// A NULL in the dictionary of a column that is declared without NULLs, and columns in
+    /// another order than the declared one.
+    #[test]
+    fn batches_that_do_not_fit_the_declared_schema() -> Result<()> {
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::new(Int64Array::from(vec![Some(10), None])),
+        )?;
+        let ints = |values: Vec<i64>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
+        let schema = |fields: &[(&str, &DataType, bool)]| {
+            let fields = fields.iter().map(|(name, data_type, nullable)| {
+                Field::new(*name, (*data_type).clone(), *nullable)
+            });
+            Arc::new(Schema::new(fields.collect::<Vec<_>>()))
+        };
+        let (int, encoded) = (&DataType::Int64, dictionary.data_type().clone());
+        let encoded = &encoded;
+        let declared = schema(&[("id", int, false), ("price", encoded, false)]);
+        let build = |declared: &SchemaRef, sent, columns| {
+            LogicalBatch::new(
+                Arc::clone(declared),
+                vec![RecordBatch::try_new(sent, columns)?],
+            )
+        };
+
+        let sent = schema(&[("id", int, true), ("price", encoded, true)]);
+        let columns = vec![ints(vec![1, 2]), Arc::new(dictionary.clone()) as ArrayRef];
+        let error = build(&declared, sent, columns).unwrap_err().to_string();
+        assert!(
+            error.contains("column 'price' is declared as non-nullable"),
+            "{error}"
+        );
+        // The same batch without that row.
+        let sent = schema(&[("id", int, true), ("price", encoded, true)]);
+        let columns = vec![ints(vec![1]), Arc::new(dictionary.slice(0, 1)) as ArrayRef];
+        assert_eq!(build(&declared, sent, columns)?.num_rows(), 1);
+
+        let declared = schema(&[("id", int, true), ("price", int, true)]);
+        let columns = || vec![ints(vec![10]), ints(vec![1])];
+        for names in [["price", "id"], ["cost", "id"]] {
+            let sent = schema(&names.map(|name| (name, int, true)));
+            let error = build(&declared, sent, columns()).unwrap_err().to_string();
+            assert!(error.contains("is in the place of column"), "{error}");
+        }
+        let renamed = schema(&[("remote_id", int, true), ("price", int, true)]);
+        assert_eq!(build(&declared, renamed, columns())?.num_rows(), 1);
         Ok(())
     }
 
