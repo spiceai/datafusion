@@ -7754,6 +7754,9 @@ impl serde::Serialize for FileScanExecConf {
         if self.preserve_order.is_some() {
             len += 1;
         }
+        if self.object_versioning_type.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.FileScanExecConf", len)?;
         if !self.file_groups.is_empty() {
             struct_ser.serialize_field("fileGroups", &self.file_groups)?;
@@ -7801,6 +7804,11 @@ impl serde::Serialize for FileScanExecConf {
         if let Some(v) = self.preserve_order.as_ref() {
             struct_ser.serialize_field("preserveOrder", v)?;
         }
+        if let Some(v) = self.object_versioning_type.as_ref() {
+            let v = ObjectVersionType::try_from(*v)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
+            struct_ser.serialize_field("objectVersioningType", &v)?;
+        }
         struct_ser.end()
     }
 }
@@ -7834,6 +7842,8 @@ impl<'de> serde::Deserialize<'de> for FileScanExecConf {
             "fileCompressionType",
             "preserve_order",
             "preserveOrder",
+            "object_versioning_type",
+            "objectVersioningType",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -7852,6 +7862,7 @@ impl<'de> serde::Deserialize<'de> for FileScanExecConf {
             OutputPartitioning,
             FileCompressionType,
             PreserveOrder,
+            ObjectVersioningType,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -7887,6 +7898,7 @@ impl<'de> serde::Deserialize<'de> for FileScanExecConf {
                             "outputPartitioning" | "output_partitioning" => Ok(GeneratedField::OutputPartitioning),
                             "fileCompressionType" | "file_compression_type" => Ok(GeneratedField::FileCompressionType),
                             "preserveOrder" | "preserve_order" => Ok(GeneratedField::PreserveOrder),
+                            "objectVersioningType" | "object_versioning_type" => Ok(GeneratedField::ObjectVersioningType),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -7920,6 +7932,7 @@ impl<'de> serde::Deserialize<'de> for FileScanExecConf {
                 let mut output_partitioning__ = None;
                 let mut file_compression_type__ = None;
                 let mut preserve_order__ = None;
+                let mut object_versioning_type__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::FileGroups => {
@@ -8011,6 +8024,12 @@ impl<'de> serde::Deserialize<'de> for FileScanExecConf {
                             }
                             preserve_order__ = map_.next_value()?;
                         }
+                        GeneratedField::ObjectVersioningType => {
+                            if object_versioning_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("objectVersioningType"));
+                            }
+                            object_versioning_type__ = map_.next_value::<::std::option::Option<ObjectVersionType>>()?.map(|x| x as i32);
+                        }
                     }
                 }
                 Ok(FileScanExecConf {
@@ -8028,6 +8047,7 @@ impl<'de> serde::Deserialize<'de> for FileScanExecConf {
                     output_partitioning: output_partitioning__,
                     file_compression_type: file_compression_type__,
                     preserve_order: preserve_order__,
+                    object_versioning_type: object_versioning_type__,
                 })
             }
         }
@@ -13210,6 +13230,9 @@ impl serde::Serialize for ListingTableScanNode {
         if self.skip.is_some() {
             len += 1;
         }
+        if self.object_versioning_type.is_some() {
+            len += 1;
+        }
         if self.file_format_type.is_some() {
             len += 1;
         }
@@ -13248,6 +13271,11 @@ impl serde::Serialize for ListingTableScanNode {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("skip", ToString::to_string(&v).as_str())?;
         }
+        if let Some(v) = self.object_versioning_type.as_ref() {
+            let v = ObjectVersionType::try_from(*v)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
+            struct_ser.serialize_field("objectVersioningType", &v)?;
+        }
         if let Some(v) = self.file_format_type.as_ref() {
             match v {
                 listing_table_scan_node::FileFormatType::Csv(v) => {
@@ -13264,6 +13292,9 @@ impl serde::Serialize for ListingTableScanNode {
                 }
                 listing_table_scan_node::FileFormatType::Arrow(v) => {
                     struct_ser.serialize_field("arrow", v)?;
+                }
+                listing_table_scan_node::FileFormatType::Vortex(v) => {
+                    struct_ser.serialize_field("vortex", v)?;
                 }
             }
         }
@@ -13291,11 +13322,14 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             "fileSortOrder",
             "fetch",
             "skip",
+            "object_versioning_type",
+            "objectVersioningType",
             "csv",
             "parquet",
             "avro",
             "json",
             "arrow",
+            "vortex",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -13310,11 +13344,13 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             FileSortOrder,
             Fetch,
             Skip,
+            ObjectVersioningType,
             Csv,
             Parquet,
             Avro,
             Json,
             Arrow,
+            Vortex,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -13346,11 +13382,13 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                             "fileSortOrder" | "file_sort_order" => Ok(GeneratedField::FileSortOrder),
                             "fetch" => Ok(GeneratedField::Fetch),
                             "skip" => Ok(GeneratedField::Skip),
+                            "objectVersioningType" | "object_versioning_type" => Ok(GeneratedField::ObjectVersioningType),
                             "csv" => Ok(GeneratedField::Csv),
                             "parquet" => Ok(GeneratedField::Parquet),
                             "avro" => Ok(GeneratedField::Avro),
                             "json" => Ok(GeneratedField::Json),
                             "arrow" => Ok(GeneratedField::Arrow),
+                            "vortex" => Ok(GeneratedField::Vortex),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -13380,6 +13418,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                 let mut file_sort_order__ = None;
                 let mut fetch__ = None;
                 let mut skip__ = None;
+                let mut object_versioning_type__ = None;
                 let mut file_format_type__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -13447,6 +13486,12 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::ObjectVersioningType => {
+                            if object_versioning_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("objectVersioningType"));
+                            }
+                            object_versioning_type__ = map_.next_value::<::std::option::Option<ObjectVersionType>>()?.map(|x| x as i32);
+                        }
                         GeneratedField::Csv => {
                             if file_format_type__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("csv"));
@@ -13482,6 +13527,13 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                             file_format_type__ = map_.next_value::<::std::option::Option<_>>()?.map(listing_table_scan_node::FileFormatType::Arrow)
 ;
                         }
+                        GeneratedField::Vortex => {
+                            if file_format_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("vortex"));
+                            }
+                            file_format_type__ = map_.next_value::<::std::option::Option<_>>()?.map(listing_table_scan_node::FileFormatType::Vortex)
+;
+                        }
                     }
                 }
                 Ok(ListingTableScanNode {
@@ -13495,6 +13547,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                     file_sort_order: file_sort_order__.unwrap_or_default(),
                     fetch: fetch__,
                     skip: skip__,
+                    object_versioning_type: object_versioning_type__,
                     file_format_type: file_format_type__,
                 })
             }
@@ -16734,6 +16787,77 @@ impl<'de> serde::Deserialize<'de> for NullTreatment {
         deserializer.deserialize_any(GeneratedVisitor)
     }
 }
+impl serde::Serialize for ObjectVersionType {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::ETag => "OBJECT_VERSION_TYPE_E_TAG",
+            Self::Version => "OBJECT_VERSION_TYPE_VERSION",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for ObjectVersionType {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "OBJECT_VERSION_TYPE_E_TAG",
+            "OBJECT_VERSION_TYPE_VERSION",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl serde::de::Visitor<'_> for GeneratedVisitor {
+            type Value = ObjectVersionType;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "OBJECT_VERSION_TYPE_E_TAG" => Ok(ObjectVersionType::ETag),
+                    "OBJECT_VERSION_TYPE_VERSION" => Ok(ObjectVersionType::Version),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
 impl serde::Serialize for OptimizedLogicalPlanType {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -18184,6 +18308,12 @@ impl serde::Serialize for PartitionedFile {
         if self.arrow_schema.is_some() {
             len += 1;
         }
+        if self.e_tag.is_some() {
+            len += 1;
+        }
+        if self.version.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PartitionedFile", len)?;
         if !self.path.is_empty() {
             struct_ser.serialize_field("path", &self.path)?;
@@ -18210,6 +18340,12 @@ impl serde::Serialize for PartitionedFile {
         if let Some(v) = self.arrow_schema.as_ref() {
             struct_ser.serialize_field("arrowSchema", v)?;
         }
+        if let Some(v) = self.e_tag.as_ref() {
+            struct_ser.serialize_field("eTag", v)?;
+        }
+        if let Some(v) = self.version.as_ref() {
+            struct_ser.serialize_field("version", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -18230,6 +18366,9 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             "statistics",
             "arrow_schema",
             "arrowSchema",
+            "e_tag",
+            "eTag",
+            "version",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -18241,6 +18380,8 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             Range,
             Statistics,
             ArrowSchema,
+            ETag,
+            Version,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -18269,6 +18410,8 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             "range" => Ok(GeneratedField::Range),
                             "statistics" => Ok(GeneratedField::Statistics),
                             "arrowSchema" | "arrow_schema" => Ok(GeneratedField::ArrowSchema),
+                            "eTag" | "e_tag" => Ok(GeneratedField::ETag),
+                            "version" => Ok(GeneratedField::Version),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -18295,6 +18438,8 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                 let mut range__ = None;
                 let mut statistics__ = None;
                 let mut arrow_schema__ = None;
+                let mut e_tag__ = None;
+                let mut version__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Path => {
@@ -18343,6 +18488,18 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             }
                             arrow_schema__ = map_.next_value()?;
                         }
+                        GeneratedField::ETag => {
+                            if e_tag__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("eTag"));
+                            }
+                            e_tag__ = map_.next_value()?;
+                        }
+                        GeneratedField::Version => {
+                            if version__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("version"));
+                            }
+                            version__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(PartitionedFile {
@@ -18353,6 +18510,8 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                     range: range__,
                     statistics: statistics__,
                     arrow_schema: arrow_schema__,
+                    e_tag: e_tag__,
+                    version: version__,
                 })
             }
         }

@@ -101,12 +101,17 @@ message ListingTableScanNode {
     datafusion_common.AvroFormat avro = 12;
     datafusion_common.NdJsonFormat json = 15;
     datafusion_common.ArrowFormat arrow = 16;
+    // Fork-only format: numbered well away from upstream's fields so that
+    // an upstream addition cannot reuse the tag.
+    datafusion_common.VortexFormat vortex = 1000;
   }
   repeated SortExprNodeCollection file_sort_order = 13;
   // Optional number of rows to read.
   optional uint64 fetch = 17;
   // Optional number of rows to skip.
   optional uint64 skip = 18;
+  // As in `FileScanExecConf`.
+  optional ObjectVersionType object_versioning_type = 1001;
 }
 
 message ViewTableScanNode {
@@ -1382,6 +1387,14 @@ message FileScanExecConf {
   // Whether file processing order must be preserved. Absent payloads retain the
   // legacy behavior of deriving this from output_ordering.
   optional bool preserve_order = 17;
+  // Which identity a read pins its object to. Absent means unpinned.
+  // Fork-only field, numbered well away from upstream's.
+  optional ObjectVersionType object_versioning_type = 1000;
+}
+
+enum ObjectVersionType {
+  OBJECT_VERSION_TYPE_E_TAG = 0;
+  OBJECT_VERSION_TYPE_VERSION = 1;
 }
 
 message ParquetScanExecNode {
@@ -1756,6 +1769,10 @@ message PartitionedFile {
   FileRange range = 5;
   datafusion_common.Statistics statistics = 6;
   datafusion_common.Schema arrow_schema = 7;
+  // Object identity a pinned read asks the store for.
+  // Fork-only fields, numbered well away from upstream's.
+  optional string e_tag = 1000;
+  optional string version = 1001;
 }
 
 message FileRange {

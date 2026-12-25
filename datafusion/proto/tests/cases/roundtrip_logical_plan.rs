@@ -399,6 +399,50 @@ async fn roundtrip_custom_listing_tables() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_listing_table_keeps_the_object_version_pin() -> Result<()> {
+    use datafusion::datasource::file_format::parquet::ParquetFormat;
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::parquet::arrow::async_reader::ObjectVersionType;
+
+    let ctx = SessionContext::new();
+    for pin in [
+        None,
+        Some(ObjectVersionType::ETag),
+        Some(ObjectVersionType::Version),
+    ] {
+        let config = ListingTableConfig::new(ListingTableUrl::parse("file:///t/")?)
+            .with_listing_options(
+                ListingOptions::new(Arc::new(ParquetFormat::default()))
+                    .with_object_versioning_type(pin.clone()),
+            )
+            .with_schema(Arc::new(Schema::new(vec![Field::new(
+                "v",
+                DataType::Int64,
+                false,
+            )])));
+        let plan = ctx
+            .read_table(Arc::new(ListingTable::try_new(config)?))?
+            .into_unoptimized_plan();
+        let decoded =
+            logical_plan_from_bytes(&logical_plan_to_bytes(&plan)?, &ctx.task_ctx())?;
+        let LogicalPlan::TableScan(scan) = &decoded else {
+            panic!("expected a table scan, got {decoded}");
+        };
+        let provider = datafusion::datasource::source_as_provider(&scan.source)?;
+        let table = provider
+            .downcast_ref::<ListingTable>()
+            .expect("a listing table");
+        assert_eq!(
+            format!("{:?}", table.options().object_versioning_type),
+            format!("{pin:?}")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_create_external_table_multiple_locations() -> Result<()> {
     let ctx = SessionContext::new();
 
@@ -1542,6 +1586,34 @@ async fn roundtrip_logical_plan_unnest() -> Result<()> {
     Ok(())
 }
 
+/// `= ANY` is displayed as `array_has`, so only the rows show which function is read back.
+#[tokio::test]
+async fn roundtrip_eq_any_keeps_null() -> Result<()> {
+    let ctx = SessionContext::new();
+    let sql =
+        "SELECT 3 = ANY(a) AS any, array_has(a, 3) AS has FROM (VALUES ([1, NULL])) t(a)";
+    let expected = "\
++-----+-------+
+| any | has   |
++-----+-------+
+|     | false |
++-----+-------+";
+
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let plan = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let bytes = datafusion_proto::bytes::physical_plan_to_bytes(plan)?;
+    let plan =
+        datafusion_proto::bytes::physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn roundtrip_expr_api() -> Result<()> {
     let ctx = SessionContext::new();
@@ -1568,6 +1640,7 @@ async fn roundtrip_expr_api() -> Result<()> {
             make_array(vec![lit(3), lit(4)]),
         ]),
         make_array(vec![lit(1), lit(2), lit(3)]),
+        array_eq_any(make_array(vec![lit(1), lit(2), lit(3)]), lit(4)),
         array_has(make_array(vec![lit(1), lit(2), lit(3)]), lit(1)),
         array_has_all(
             make_array(vec![lit(1), lit(2), lit(3)]),
@@ -3676,6 +3749,143 @@ async fn roundtrip_custom_listing_tables_schema() -> Result<()> {
     let bytes = logical_plan_to_bytes(&plan)?;
     let new_plan = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
     assert_eq!(plan, new_plan);
+    Ok(())
+}
+
+/// A sender built with the `vortex` feature can send such a scan to a build
+/// without it, which must be an error and not a panic.
+#[cfg(not(feature = "vortex"))]
+#[tokio::test]
+async fn vortex_listing_scan_without_the_feature_is_an_error() -> Result<()> {
+    use protobuf::listing_table_scan_node::FileFormatType;
+    use protobuf::logical_plan_node::LogicalPlanType;
+
+    let ctx = SessionContext::new();
+    ctx.register_csv("t", "tests/testdata/test.csv", CsvReadOptions::default())
+        .await?;
+    let plan = ctx.table("t").await?.into_unoptimized_plan();
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let mut node = protobuf::LogicalPlanNode::decode(bytes.as_ref()).unwrap();
+    let Some(LogicalPlanType::ListingScan(scan)) = node.logical_plan_type.as_mut() else {
+        panic!("expected a listing scan");
+    };
+    scan.file_format_type = Some(FileFormatType::Vortex(Default::default()));
+
+    let err =
+        logical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx()).unwrap_err();
+    assert!(
+        matches!(err.find_root(), DataFusionError::NotImplemented(_)),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "vortex")]
+fn vortex_listing_scan(
+    options: vortex_datafusion::VortexTableOptions,
+) -> Result<LogicalPlan> {
+    use vortex::{VortexSessionDefault, session::VortexSession};
+    use vortex_datafusion::VortexFormat;
+
+    let format = VortexFormat::new_with_options(VortexSession::default(), options);
+    let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+    let config =
+        ListingTableConfig::new(ListingTableUrl::parse("tests/testdata/test.csv")?)
+            .with_listing_options(ListingOptions::new(Arc::new(format)))
+            .with_schema(Arc::new(schema));
+    let table = datafusion::datasource::provider_as_source(Arc::new(
+        ListingTable::try_new(config)?,
+    ));
+    LogicalPlanBuilder::scan("t", table, None)?.build()
+}
+
+#[cfg(feature = "vortex")]
+fn vortex_options(plan: &LogicalPlan) -> Result<vortex_datafusion::VortexTableOptions> {
+    let LogicalPlan::TableScan(scan) = plan else {
+        panic!("expected a table scan, got {plan}");
+    };
+    let provider = datafusion::datasource::source_as_provider(&scan.source)?;
+    let table = provider
+        .downcast_ref::<ListingTable>()
+        .expect("a listing table");
+    let format = table
+        .options()
+        .format
+        .downcast_ref::<vortex_datafusion::VortexFormat>()
+        .expect("the Vortex format");
+    Ok(format.options().clone())
+}
+
+#[cfg(feature = "vortex")]
+#[test]
+fn roundtrip_vortex_listing_scan_keeps_every_option() -> Result<()> {
+    use datafusion_common::config::ExtensionOptions;
+    use vortex_datafusion::VortexTableOptions;
+
+    // The entries list every field, so an option added to Vortex fails here
+    // until it has a value that is not its default.
+    let entries = |options: &VortexTableOptions| {
+        options
+            .entries()
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect::<Vec<_>>()
+    };
+    let defaults = VortexTableOptions::default();
+    let mut options = defaults.clone();
+    options.scan_v2 = !defaults.scan_v2;
+    options.footer_initial_read_size_bytes = 12345;
+    options.projection_pushdown = !defaults.projection_pushdown;
+    options.predicate_pushdown = !defaults.predicate_pushdown;
+    options.scan_concurrency = Some(3);
+    for (default, changed) in entries(&defaults).iter().zip(entries(&options)) {
+        assert_ne!(*default, changed);
+    }
+
+    let ctx = SessionContext::new();
+    // Zero is a value of its own and not an absent field.
+    let mut zero = defaults.clone();
+    zero.footer_initial_read_size_bytes = 0;
+    for options in [defaults, options, zero] {
+        let plan = vortex_listing_scan(options.clone())?;
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        assert_eq!(plan, decoded);
+        assert_eq!(entries(&vortex_options(&decoded)?), entries(&options));
+    }
+    Ok(())
+}
+
+/// An option that the sender does not know keeps its default.
+#[cfg(feature = "vortex")]
+#[test]
+fn vortex_listing_scan_without_options_keeps_the_defaults() -> Result<()> {
+    use protobuf::listing_table_scan_node::FileFormatType;
+    use protobuf::logical_plan_node::LogicalPlanType;
+    use vortex_datafusion::VortexTableOptions;
+
+    let mut options = VortexTableOptions::default();
+    options.footer_initial_read_size_bytes = 12345;
+    options.predicate_pushdown = !options.predicate_pushdown;
+    let bytes = logical_plan_to_bytes(&vortex_listing_scan(options)?)?;
+    let ctx = SessionContext::new();
+    for options in [None, Some(protobuf::VortexOptions::default())] {
+        let mut node = protobuf::LogicalPlanNode::decode(bytes.as_ref()).unwrap();
+        let Some(LogicalPlanType::ListingScan(scan)) = node.logical_plan_type.as_mut()
+        else {
+            panic!("expected a listing scan");
+        };
+        scan.file_format_type =
+            Some(FileFormatType::Vortex(protobuf::VortexFormat { options }));
+        let decoded = logical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx())?;
+        let decoded = vortex_options(&decoded)?;
+        let defaults = VortexTableOptions::default();
+        assert_eq!(
+            decoded.footer_initial_read_size_bytes,
+            defaults.footer_initial_read_size_bytes
+        );
+        assert_eq!(decoded.predicate_pushdown, defaults.predicate_pushdown);
+    }
     Ok(())
 }
 

@@ -10649,3 +10649,310 @@ impl<'de> serde::Deserialize<'de> for UniqueConstraint {
         deserializer.deserialize_struct("datafusion_common.UniqueConstraint", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for VortexFormat {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.options.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion_common.VortexFormat", len)?;
+        if let Some(v) = self.options.as_ref() {
+            struct_ser.serialize_field("options", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for VortexFormat {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "options",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Options,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "options" => Ok(GeneratedField::Options),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = VortexFormat;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion_common.VortexFormat")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<VortexFormat, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut options__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Options => {
+                            if options__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("options"));
+                            }
+                            options__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(VortexFormat {
+                    options: options__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion_common.VortexFormat", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for VortexOptions {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.footer_cache_size_mb != 0 {
+            len += 1;
+        }
+        if self.segment_cache_size_mb != 0 {
+            len += 1;
+        }
+        if self.footer_initial_read_size_bytes.is_some() {
+            len += 1;
+        }
+        if self.scan_v2.is_some() {
+            len += 1;
+        }
+        if self.projection_pushdown.is_some() {
+            len += 1;
+        }
+        if self.predicate_pushdown.is_some() {
+            len += 1;
+        }
+        if self.scan_concurrency.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion_common.VortexOptions", len)?;
+        if self.footer_cache_size_mb != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("footerCacheSizeMb", ToString::to_string(&self.footer_cache_size_mb).as_str())?;
+        }
+        if self.segment_cache_size_mb != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("segmentCacheSizeMb", ToString::to_string(&self.segment_cache_size_mb).as_str())?;
+        }
+        if let Some(v) = self.footer_initial_read_size_bytes.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("footerInitialReadSizeBytes", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.scan_v2.as_ref() {
+            struct_ser.serialize_field("scanV2", v)?;
+        }
+        if let Some(v) = self.projection_pushdown.as_ref() {
+            struct_ser.serialize_field("projectionPushdown", v)?;
+        }
+        if let Some(v) = self.predicate_pushdown.as_ref() {
+            struct_ser.serialize_field("predicatePushdown", v)?;
+        }
+        if let Some(v) = self.scan_concurrency.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("scanConcurrency", ToString::to_string(&v).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for VortexOptions {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "footer_cache_size_mb",
+            "footerCacheSizeMb",
+            "segment_cache_size_mb",
+            "segmentCacheSizeMb",
+            "footer_initial_read_size_bytes",
+            "footerInitialReadSizeBytes",
+            "scan_v2",
+            "scanV2",
+            "projection_pushdown",
+            "projectionPushdown",
+            "predicate_pushdown",
+            "predicatePushdown",
+            "scan_concurrency",
+            "scanConcurrency",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            FooterCacheSizeMb,
+            SegmentCacheSizeMb,
+            FooterInitialReadSizeBytes,
+            ScanV2,
+            ProjectionPushdown,
+            PredicatePushdown,
+            ScanConcurrency,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "footerCacheSizeMb" | "footer_cache_size_mb" => Ok(GeneratedField::FooterCacheSizeMb),
+                            "segmentCacheSizeMb" | "segment_cache_size_mb" => Ok(GeneratedField::SegmentCacheSizeMb),
+                            "footerInitialReadSizeBytes" | "footer_initial_read_size_bytes" => Ok(GeneratedField::FooterInitialReadSizeBytes),
+                            "scanV2" | "scan_v2" => Ok(GeneratedField::ScanV2),
+                            "projectionPushdown" | "projection_pushdown" => Ok(GeneratedField::ProjectionPushdown),
+                            "predicatePushdown" | "predicate_pushdown" => Ok(GeneratedField::PredicatePushdown),
+                            "scanConcurrency" | "scan_concurrency" => Ok(GeneratedField::ScanConcurrency),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = VortexOptions;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion_common.VortexOptions")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<VortexOptions, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut footer_cache_size_mb__ = None;
+                let mut segment_cache_size_mb__ = None;
+                let mut footer_initial_read_size_bytes__ = None;
+                let mut scan_v2__ = None;
+                let mut projection_pushdown__ = None;
+                let mut predicate_pushdown__ = None;
+                let mut scan_concurrency__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::FooterCacheSizeMb => {
+                            if footer_cache_size_mb__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("footerCacheSizeMb"));
+                            }
+                            footer_cache_size_mb__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::SegmentCacheSizeMb => {
+                            if segment_cache_size_mb__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("segmentCacheSizeMb"));
+                            }
+                            segment_cache_size_mb__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::FooterInitialReadSizeBytes => {
+                            if footer_initial_read_size_bytes__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("footerInitialReadSizeBytes"));
+                            }
+                            footer_initial_read_size_bytes__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::ScanV2 => {
+                            if scan_v2__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scanV2"));
+                            }
+                            scan_v2__ = map_.next_value()?;
+                        }
+                        GeneratedField::ProjectionPushdown => {
+                            if projection_pushdown__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projectionPushdown"));
+                            }
+                            projection_pushdown__ = map_.next_value()?;
+                        }
+                        GeneratedField::PredicatePushdown => {
+                            if predicate_pushdown__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("predicatePushdown"));
+                            }
+                            predicate_pushdown__ = map_.next_value()?;
+                        }
+                        GeneratedField::ScanConcurrency => {
+                            if scan_concurrency__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scanConcurrency"));
+                            }
+                            scan_concurrency__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(VortexOptions {
+                    footer_cache_size_mb: footer_cache_size_mb__.unwrap_or_default(),
+                    segment_cache_size_mb: segment_cache_size_mb__.unwrap_or_default(),
+                    footer_initial_read_size_bytes: footer_initial_read_size_bytes__,
+                    scan_v2: scan_v2__,
+                    projection_pushdown: projection_pushdown__,
+                    predicate_pushdown: predicate_pushdown__,
+                    scan_concurrency: scan_concurrency__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion_common.VortexOptions", FIELDS, GeneratedVisitor)
+    }
+}

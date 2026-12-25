@@ -28,7 +28,7 @@ use datafusion_common::{
     arrow_datafusion_err,
     config::{
         CsvOptions, JsonOptions, MaxRowGroupBytes, ParquetCdcOptions,
-        ParquetColumnOptions, ParquetOptions, TableParquetOptions,
+        ParquetColumnOptions, ParquetOptions, TableParquetOptions, VortexOptions,
     },
     file_options::{csv_writer::CsvWriterOptions, json_writer::JsonWriterOptions},
     parquet_config::RowGroupRangeAssignment,
@@ -1408,6 +1408,25 @@ impl TryFrom<&protobuf::JsonOptions> for JsonOptions {
     }
 }
 
+impl TryFrom<&protobuf::VortexOptions> for VortexOptions {
+    type Error = DataFusionError;
+
+    fn try_from(
+        proto_opts: &protobuf::VortexOptions,
+    ) -> datafusion_common::Result<Self, Self::Error> {
+        Ok(VortexOptions {
+            footer_cache_size_mb: proto_opts.footer_cache_size_mb as usize,
+            segment_cache_size_mb: proto_opts.segment_cache_size_mb as usize,
+            footer_initial_read_size_bytes: match proto_opts
+                .footer_initial_read_size_bytes
+            {
+                Some(bytes) => bytes as usize,
+                None => VortexOptions::default().footer_initial_read_size_bytes,
+            },
+        })
+    }
+}
+
 pub fn parse_i32_to_time_unit(value: &i32) -> datafusion_common::Result<TimeUnit, Error> {
     protobuf::TimeUnit::try_from(*value)
         .map(|t| t.into())
@@ -1450,6 +1469,24 @@ mod tests {
         DFParquetCompression, DFParquetEncoding, DFParquetStatistics, DFTimeUnit,
         RowGroupRangeAssignment,
     };
+
+    #[test]
+    fn vortex_footer_read_size_that_is_not_set_keeps_the_default() {
+        use datafusion_common::config::VortexOptions;
+
+        let read_size = |bytes| {
+            let options = crate::protobuf_common::VortexOptions {
+                footer_initial_read_size_bytes: bytes,
+                ..Default::default()
+            };
+            VortexOptions::try_from(&options)
+                .unwrap()
+                .footer_initial_read_size_bytes
+        };
+        assert_eq!(read_size(None), 65536);
+        assert_eq!(read_size(Some(0)), 0);
+        assert_eq!(read_size(Some(12345)), 12345);
+    }
 
     #[test]
     fn constraint_requires_mode() {

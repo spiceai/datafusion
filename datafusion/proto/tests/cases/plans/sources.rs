@@ -309,6 +309,120 @@ fn roundtrip_parquet_exec_attaches_cached_reader_factory_after_roundtrip() -> Re
     Ok(())
 }
 
+/// A decoded scan reads the listed version of each object, or fails.
+#[tokio::test]
+async fn roundtrip_parquet_exec_keeps_the_object_version_pin() -> Result<()> {
+    use datafusion::arrow::array::{AsArray, Int64Array};
+    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::arrow::async_reader::ObjectVersionType;
+    use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let file = |v: i64| -> Result<Vec<u8>> {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![v]))],
+        )?;
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+        Ok(bytes)
+    };
+    let path = Path::from("t.parquet");
+    let codec = DefaultPhysicalExtensionCodec {};
+    let url = ObjectStoreUrl::parse("memory://pins")?;
+
+    for pin in [
+        None,
+        Some(ObjectVersionType::ETag),
+        // The store has no version ids, so this pin uses the ETag too.
+        Some(ObjectVersionType::Version),
+    ] {
+        let store = Arc::new(InMemory::new());
+        let ctx = SessionContext::new();
+        ctx.register_object_store(url.as_ref(), Arc::clone(&store) as _);
+        store.put(&path, file(1)?.into()).await?;
+        let mut meta = store.head(&path).await?;
+        meta.version = None;
+        assert!(meta.e_tag.is_some());
+
+        let plan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                url.clone(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file_group(FileGroup::new(vec![PartitionedFile::new_from_meta(meta)]))
+            .with_object_versioning_type(pin.clone())
+            .build(),
+        );
+        let bytes = physical_plan_to_bytes_with_proto_converter(
+            plan,
+            &codec,
+            &DefaultPhysicalProtoConverter {},
+        )?;
+        let decode = || {
+            physical_plan_from_bytes_with_proto_converter(
+                &bytes,
+                &ctx.task_ctx(),
+                &codec,
+                &DefaultPhysicalProtoConverter {},
+            )
+        };
+        let read = async |plan| -> Result<i64> {
+            let batches =
+                datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+            Ok(batches[0].column(0).as_primitive::<Int64Type>().value(0))
+        };
+
+        store.put(&path, file(2)?.into()).await?;
+        let replaced = read(decode()?).await;
+        match pin {
+            None => assert_eq!(replaced?, 2),
+            Some(_) => {
+                datafusion_common::assert_contains!(
+                    replaced.unwrap_err().to_string(),
+                    "precondition"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn file_scan_rejects_an_unknown_object_version_type() -> Result<()> {
+    let scan_config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::local_filesystem(),
+        Arc::new(ParquetSource::new(Arc::new(Schema::empty()))),
+    )
+    .build();
+    let codec = DefaultPhysicalExtensionCodec {};
+    let mut node = PhysicalPlanNode::try_from_physical_plan(
+        DataSourceExec::from_data_source(scan_config),
+        &codec,
+    )?;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetScan(scan)) =
+        node.physical_plan_type.as_mut()
+    else {
+        return internal_err!("Expected ParquetScan node");
+    };
+    scan.base_conf
+        .as_mut()
+        .expect("Parquet scan has a base config")
+        .object_versioning_type = Some(7);
+
+    let err = node
+        .try_into_physical_plan(&SessionContext::new().task_ctx(), &codec)
+        .unwrap_err();
+    datafusion_common::assert_contains!(
+        err.to_string(),
+        "Unknown object version type: 7"
+    );
+    Ok(())
+}
+
 /// Returns `FileSource::file_type` of a `DataSourceExec` file scan, e.g.
 /// "arrow" vs "arrow_stream". The two Arrow IPC formats print identically in
 /// plan debug output, so roundtrip tests must inspect the source directly.

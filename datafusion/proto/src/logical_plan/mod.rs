@@ -69,6 +69,7 @@ use datafusion_catalog::default_table_source::{provider_as_source, source_as_pro
 use datafusion_catalog::view::ViewTable;
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
 use datafusion_datasource::ListingTableUrl;
+use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_execution::TaskContext;
 use prost::Message;
 use prost::bytes::BufMut;
@@ -603,7 +604,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 Arc::new(parquet)
                             }
                             #[cfg(not(feature = "parquet"))]
-                            panic!("Unable to process parquet file since `parquet` feature is not enabled");
+                            return not_impl_err!(
+                                "Unable to decode a Parquet file scan since the `parquet` feature is not enabled"
+                            );
                         }
                         FileFormatType::Csv(protobuf::CsvFormat {
                             options
@@ -613,6 +616,39 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 csv = csv.with_options(options.try_into()?)
                             }
                             Arc::new(csv)
+                        },
+                        #[cfg_attr(not(feature = "vortex"), expect(unused_variables))]
+                        FileFormatType::Vortex(protobuf::VortexFormat {
+                            options
+                        }) => {
+                            #[cfg(feature = "vortex")]
+                            {
+                                use vortex::VortexSessionDefault;
+                                let mut opts = vortex_datafusion::VortexTableOptions::default();
+                                if let Some(options) = options {
+                                    if let Some(bytes) = options.footer_initial_read_size_bytes {
+                                        opts.footer_initial_read_size_bytes = bytes as usize;
+                                    }
+                                    if let Some(scan_v2) = options.scan_v2 {
+                                        opts.scan_v2 = scan_v2;
+                                    }
+                                    if let Some(pushdown) = options.projection_pushdown {
+                                        opts.projection_pushdown = pushdown;
+                                    }
+                                    if let Some(pushdown) = options.predicate_pushdown {
+                                        opts.predicate_pushdown = pushdown;
+                                    }
+                                    opts.scan_concurrency = options.scan_concurrency.map(|n| n as usize);
+                                }
+                                Arc::new(vortex_datafusion::VortexFormat::new_with_options(
+                                    vortex::session::VortexSession::default(),
+                                    opts,
+                                ))
+                            }
+                            #[cfg(not(feature = "vortex"))]
+                            return not_impl_err!(
+                                "Unable to decode a Vortex file scan since the `vortex` feature is not enabled"
+                            );
                         },
                         FileFormatType::Json(protobuf::NdJsonFormat {
                             options
@@ -630,8 +666,8 @@ impl AsLogicalPlan for LogicalPlanNode {
                             }
                             #[cfg(not(feature = "avro"))]
                             {
-                                panic!(
-                                    "Unable to process avro file since `avro` feature is not enabled"
+                                return not_impl_err!(
+                                    "Unable to decode an Avro file scan since the `avro` feature is not enabled"
                                 );
                             }
                         }
@@ -665,7 +701,12 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let options = ListingOptions::new(file_format)
                     .with_file_extension(&scan.file_extension)
                     .with_table_partition_cols(partition_columns)
-                    .with_file_sort_order(all_sort_orders);
+                    .with_file_sort_order(all_sort_orders)
+                    .with_object_versioning_type(
+                        FileScanConfig::parse_object_versioning_type_from_proto(
+                            scan.object_versioning_type,
+                        )?,
+                    );
 
                 let config =
                     ListingTableConfig::new_with_multi_paths(table_paths.clone())
@@ -1451,10 +1492,46 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let filters: Vec<protobuf::LogicalExprNode> =
                     serialize_exprs(filters, extension_codec)?;
 
-                if let Some(listing_table) = provider.downcast_ref::<ListingTable>() {
+                // `ListingTableScanNode` has no field for a `ListingFileFilter`
+                // (Spice extension), and a table rebuilt without its filter reads
+                // every object the filter excludes. A filtered table is therefore
+                // encoded by the extension codec, like any custom table.
+                if let Some(listing_table) = provider.downcast_ref::<ListingTable>()
+                    && listing_table.options().file_filter.is_none()
+                {
                     let format = listing_table.options().format.as_ref();
                     let file_format_type = {
                         let mut maybe_some_type = None;
+
+                        #[cfg(feature = "vortex")]
+                        if let Some(vortex) =
+                            format.downcast_ref::<vortex_datafusion::VortexFormat>()
+                        {
+                            let options = vortex.options();
+                            maybe_some_type =
+                                Some(FileFormatType::Vortex(protobuf::VortexFormat {
+                                    options: Some(protobuf::VortexOptions {
+                                        // footer_cache_size_mb / segment_cache_size_mb were removed
+                                        // in vortex 0.74 (cache is no longer configured per-format);
+                                        // keep proto wire-compat by zeroing them.
+                                        footer_cache_size_mb: 0,
+                                        segment_cache_size_mb: 0,
+                                        footer_initial_read_size_bytes: Some(
+                                            options.footer_initial_read_size_bytes as u64,
+                                        ),
+                                        scan_v2: Some(options.scan_v2),
+                                        projection_pushdown: Some(
+                                            options.projection_pushdown,
+                                        ),
+                                        predicate_pushdown: Some(
+                                            options.predicate_pushdown,
+                                        ),
+                                        scan_concurrency: options
+                                            .scan_concurrency
+                                            .map(|n| n as u64),
+                                    }),
+                                }));
+                        };
 
                         #[cfg(feature = "parquet")]
                         if let Some(parquet) = format.downcast_ref::<ParquetFormat>() {
@@ -1565,6 +1642,8 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 file_sort_order: exprs_vec,
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
+                                object_versioning_type:
+                                    options.object_versioning_type.as_ref().map(FileScanConfig::object_versioning_type_to_proto),
                             },
                         )),
                     })
@@ -1625,10 +1704,22 @@ impl AsLogicalPlan for LogicalPlanNode {
                     })
                 } else {
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
+                    let filtered_listing_table =
+                        provider.downcast_ref::<ListingTable>().is_some();
                     let mut bytes = vec![];
                     extension_codec
                         .try_encode_table_provider(table_name, provider, &mut bytes)
-                        .map_err(|e| context!("Error serializing custom table", e))?;
+                        .map_err(|e| {
+                            if filtered_listing_table {
+                                e.context(format!(
+                                    "Error serializing ListingTable {table_name}: \
+                                    ListingTableScanNode cannot encode its ListingFileFilter, \
+                                    so the LogicalExtensionCodec must encode the table"
+                                ))
+                            } else {
+                                context!("Error serializing custom table", e)
+                            }
+                        })?;
                     let scan = LogicalPlanType::CustomScan(CustomTableScanNode {
                         table_name: Some(protobuf::TableReference::from(
                             table_name.clone(),

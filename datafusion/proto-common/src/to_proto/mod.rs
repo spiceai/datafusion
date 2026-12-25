@@ -25,7 +25,7 @@ use datafusion_common::{
     DataFusionError, JoinSide, ScalarValue, Statistics,
     config::{
         CsvOptions, JsonOptions, ParquetCdcOptions, ParquetColumnOptions, ParquetOptions,
-        TableParquetOptions,
+        TableParquetOptions, VortexOptions,
     },
     file_options::{csv_writer::CsvWriterOptions, json_writer::JsonWriterOptions},
     parsers::CompressionTypeVariant,
@@ -1094,6 +1094,21 @@ impl TryFrom<&JsonOptions> for protobuf::JsonOptions {
             schema_infer_max_rec: opts.schema_infer_max_rec.map(|h| h as u64),
             compression_level: opts.compression_level,
             newline_delimited: Some(opts.newline_delimited),
+        })
+    }
+}
+
+impl TryFrom<&VortexOptions> for protobuf::VortexOptions {
+    type Error = DataFusionError;
+
+    fn try_from(opts: &VortexOptions) -> datafusion_common::Result<Self, Self::Error> {
+        Ok(protobuf::VortexOptions {
+            footer_cache_size_mb: opts.footer_cache_size_mb as u64,
+            segment_cache_size_mb: opts.segment_cache_size_mb as u64,
+            footer_initial_read_size_bytes: Some(
+                opts.footer_initial_read_size_bytes as u64,
+            ),
+            ..Default::default()
         })
     }
 }

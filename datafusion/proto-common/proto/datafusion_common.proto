@@ -58,6 +58,21 @@ message NdJsonFormat {
 
 message ArrowFormat {}
 
+message VortexFormat {
+  VortexOptions options = 1;
+}
+
+// Options controlling Vortex format
+message VortexOptions {
+  uint64 footer_cache_size_mb = 1; // default = 64
+  uint64 segment_cache_size_mb = 2; // default = 0
+  // A field that is not set keeps the reader's default.
+  optional uint64 footer_initial_read_size_bytes = 3;
+  optional bool scan_v2 = 4;
+  optional bool projection_pushdown = 5;
+  optional bool predicate_pushdown = 6;
+  optional uint64 scan_concurrency = 7;
+}
 
 message PrimaryKeyConstraint{
   repeated uint64 indices = 1;

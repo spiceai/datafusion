@@ -49,6 +49,32 @@ pub struct NdJsonFormat {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ArrowFormat {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VortexFormat {
+    #[prost(message, optional, tag = "1")]
+    pub options: ::core::option::Option<VortexOptions>,
+}
+/// Options controlling Vortex format
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VortexOptions {
+    /// default = 64
+    #[prost(uint64, tag = "1")]
+    pub footer_cache_size_mb: u64,
+    /// default = 0
+    #[prost(uint64, tag = "2")]
+    pub segment_cache_size_mb: u64,
+    /// A field that is not set keeps the reader's default.
+    #[prost(uint64, optional, tag = "3")]
+    pub footer_initial_read_size_bytes: ::core::option::Option<u64>,
+    #[prost(bool, optional, tag = "4")]
+    pub scan_v2: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "5")]
+    pub projection_pushdown: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "6")]
+    pub predicate_pushdown: ::core::option::Option<bool>,
+    #[prost(uint64, optional, tag = "7")]
+    pub scan_concurrency: ::core::option::Option<u64>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PrimaryKeyConstraint {
     #[prost(uint64, repeated, tag = "1")]
