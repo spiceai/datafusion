@@ -2495,6 +2495,33 @@ async fn any_over_an_array_that_would_not_replan_is_refused_for_datafusion() -> 
             Some("lose a DISTINCT ON"),
             Some(key),
         ),
+        // Its SQL has the join in a `WHERE`, so before the window, or the limit in another query.
+        (
+            "SELECT id FROM t WHERE x = ANY(a) OR id > 1 QUALIFY row_number() OVER (ORDER BY id DESC) = 1 INTERSECT SELECT DISTINCT ON (id) id FROM t u WHERE id < 5".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
+        (
+            "SELECT id FROM t WHERE x = ANY(a) INTERSECT SELECT DISTINCT ON (id) id FROM t u QUALIFY row_number() OVER (ORDER BY id) = 2".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
+        (
+            "SELECT id FROM t WHERE x = ANY(a) INTERSECT ALL SELECT DISTINCT ON (x, id) id FROM t u ORDER BY x, id LIMIT 1".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
+        (
+            "SELECT id FROM t WHERE x = ANY(a) INTERSECT ALL SELECT DISTINCT ON (id) id FROM t u LIMIT 1".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
+        // The name of the computed output is the one of a column too.
+        (
+            "SELECT 1 FROM (SELECT id AS \"Int64(1)\", x, a FROM t) s WHERE x = ANY(a) INTERSECT SELECT DISTINCT ON (id) id FROM t u".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
         // The same names on both sides, a mark that is not read, and a correlated subquery.
         (
             "SELECT x FROM t WHERE x = ANY(a) INTERSECT SELECT x FROM t WHERE id > 1 OR x <> ALL(b)".to_string(),
