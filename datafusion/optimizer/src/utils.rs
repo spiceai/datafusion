@@ -243,6 +243,10 @@ pub fn evaluates_to_null<'a>(
     if matches!(predicate, Expr::Column(_)) {
         return Ok(true);
     }
+    // A subquery has no value until the query runs.
+    if predicate.exists(|expr| Ok(matches!(expr, Expr::ScalarSubquery(_))))? {
+        return Ok(false);
+    }
 
     Ok(
         match evaluate_expr_with_null_column(predicate, null_columns)? {

@@ -1127,12 +1127,25 @@ impl OptimizerRule for PushDownFilter {
                     replace_map.insert(Column::new(relation, name), unalias(expr));
                 }
 
+                // Without GROUP BY, or with an empty grouping set, the aggregate has a
+                // row over no input too, so a filter below cannot stand for one above.
+                let may_emit_over_no_input = agg.group_expr.is_empty()
+                    || agg
+                        .group_expr
+                        .iter()
+                        .any(|expr| matches!(expr, Expr::GroupingSet(_)));
+
                 let predicates = split_conjunction_owned(filter.predicate);
                 let mut keep_predicates = vec![];
                 let mut push_predicates = vec![];
                 for expr in predicates {
                     let cols = expr.column_refs();
-                    if cols.iter().all(|c| group_expr_columns.contains(c)) {
+                    // A volatile predicate below the aggregate would drop rows of a
+                    // group instead of the group.
+                    if !may_emit_over_no_input
+                        && !expr.is_volatile()
+                        && cols.iter().all(|c| group_expr_columns.contains(c))
+                    {
                         push_predicates.push(replace_cols_by_column(expr, &replace_map)?);
                     } else {
                         keep_predicates.push(expr);
@@ -4202,6 +4215,46 @@ mod tests {
         )
     }
 
+    /// Regression test for a null-aware LeftAnti join whose join filter only
+    /// references the subquery side, the shape produced by
+    /// `<constant> NOT IN (<subquery>)`. Pushing that filter into the right
+    /// input would drop the subquery's NULL rows before the join can observe
+    /// them, so `NOT IN` would wrongly evaluate to TRUE instead of UNKNOWN.
+    #[test]
+    fn null_aware_left_anti_join_keeps_right_only_join_filter() -> Result<()> {
+        let table_scan = test_table_scan_with_name("test1")?;
+        let left = LogicalPlanBuilder::from(table_scan)
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let right_table_scan = test_table_scan_with_name("test2")?;
+        let right = LogicalPlanBuilder::from(right_table_scan)
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join_detailed_with_options(
+                right,
+                JoinType::LeftAnti,
+                (Vec::<Column>::new(), Vec::<Column>::new()),
+                Some(lit(3u32).eq(col("test2.a"))),
+                datafusion_common::NullEquality::NullEqualsNothing,
+                true,
+            )?
+            .build()?;
+
+        // `UInt32(3) = test2.a` stays on the join: it must not become a
+        // `TableScan: test2, full_filters=[...]`.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        LeftAnti Join:  Filter: UInt32(3) = test2.a null_aware
+          Projection: test1.a, test1.b
+            TableScan: test1
+          Projection: test2.a, test2.b
+            TableScan: test2
+        "
+        )
+    }
+
     /// Regression test: for a null-aware LeftAnti join (the shape produced by
     /// `NOT IN` with a nullable subquery), a right-side predicate must NOT be
     /// inferred onto the join. Inference would push a null-rejecting predicate
@@ -4241,46 +4294,6 @@ mod tests {
         LeftAnti Join: test1.a = test2.a null_aware
           Projection: test1.a, test1.b
             TableScan: test1, full_filters=[test1.a > UInt32(2)]
-          Projection: test2.a, test2.b
-            TableScan: test2
-        "
-        )
-    }
-
-    /// Regression test for a null-aware LeftAnti join whose join filter only
-    /// references the subquery side, the shape produced by
-    /// `<constant> NOT IN (<subquery>)`. Pushing that filter into the right
-    /// input would drop the subquery's NULL rows before the join can observe
-    /// them, so `NOT IN` would wrongly evaluate to TRUE instead of UNKNOWN.
-    #[test]
-    fn null_aware_left_anti_join_keeps_right_only_join_filter() -> Result<()> {
-        let table_scan = test_table_scan_with_name("test1")?;
-        let left = LogicalPlanBuilder::from(table_scan)
-            .project(vec![col("a"), col("b")])?
-            .build()?;
-        let right_table_scan = test_table_scan_with_name("test2")?;
-        let right = LogicalPlanBuilder::from(right_table_scan)
-            .project(vec![col("a"), col("b")])?
-            .build()?;
-        let plan = LogicalPlanBuilder::from(left)
-            .join_detailed_with_options(
-                right,
-                JoinType::LeftAnti,
-                (Vec::<Column>::new(), Vec::<Column>::new()),
-                Some(lit(3u32).eq(col("test2.a"))),
-                datafusion_common::NullEquality::NullEqualsNothing,
-                true,
-            )?
-            .build()?;
-
-        // `UInt32(3) = test2.a` stays on the join: it must not become a
-        // `TableScan: test2, full_filters=[...]`.
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        LeftAnti Join:  Filter: UInt32(3) = test2.a null_aware
-          Projection: test1.a, test1.b
-            TableScan: test1
           Projection: test2.a, test2.b
             TableScan: test2
         "

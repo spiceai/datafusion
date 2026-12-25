@@ -431,7 +431,7 @@ fn eliminate_redundant_null_check_on_count() {
     assert_snapshot!(
     format!("{plan}"),
     @r"
-    Projection: test.col_int32, count(Int64(1)) AS count(*) AS c
+    Projection: test.col_int32, count(Int64(1)) AS c
       Aggregate: groupBy=[[test.col_int32]], aggr=[[count(Int64(1))]]
         TableScan: test projection=[col_int32]
     "
@@ -674,19 +674,31 @@ fn limit_offset_parameters_keep_type_after_optimization() -> Result<()> {
 }
 
 #[test]
-fn limit_offset_parameters_leave_cast_inputs_unresolved_after_optimization() -> Result<()>
-{
-    for sql in [
-        "SELECT $1 AS value",
-        "SELECT $1 AS value LIMIT CAST($1 AS INT)",
-        "SELECT $1 AS value LIMIT CAST($1 AS BIGINT)",
-        "SELECT $1 AS value FROM (VALUES (1), (2)) AS t(v) OFFSET CAST($1 AS BIGINT)",
-        "SELECT $1 AS value FROM (SELECT 1 LIMIT CAST($1 AS BIGINT)) AS t",
+fn limit_offset_parameters_take_the_type_they_are_cast_to_after_optimization()
+-> Result<()> {
+    for (sql, expected) in [
+        ("SELECT $1 AS value", None),
+        (
+            "SELECT $1 AS value LIMIT CAST($1 AS INT)",
+            Some(DataType::Int32),
+        ),
+        (
+            "SELECT $1 AS value LIMIT CAST($1 AS BIGINT)",
+            Some(DataType::Int64),
+        ),
+        (
+            "SELECT $1 AS value FROM (VALUES (1), (2)) AS t(v) OFFSET CAST($1 AS BIGINT)",
+            Some(DataType::Int64),
+        ),
+        (
+            "SELECT $1 AS value FROM (SELECT 1 LIMIT CAST($1 AS BIGINT)) AS t",
+            Some(DataType::Int64),
+        ),
     ] {
         let optimized = test_sql(sql)?;
         assert_eq!(
             optimized.get_parameter_types()?,
-            HashMap::from([("$1".to_string(), None)]),
+            HashMap::from([("$1".to_string(), expected)]),
             "{sql}"
         );
     }

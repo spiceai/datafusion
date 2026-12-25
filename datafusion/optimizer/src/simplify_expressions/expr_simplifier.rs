@@ -20,6 +20,7 @@ use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::nested_struct::has_one_of_more_common_fields;
 use datafusion_common::{
     DFSchema, DataFusionError, Result, ScalarValue, exec_datafusion_err, internal_err,
+    not_impl_err,
 };
 use datafusion_common::{
     HashMap,
@@ -40,7 +41,7 @@ use datafusion_expr::{
 use datafusion_expr::{expr::ScalarFunction, interval_arithmetic::NullableInterval};
 use datafusion_expr::{
     expr::{InList, InSubquery},
-    utils::{iter_conjunction, iter_conjunction_owned},
+    utils::{is_volatile_over, iter_conjunction, iter_conjunction_owned},
 };
 use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionProps};
 
@@ -1432,12 +1433,9 @@ impl TreeNodeRewriter for Simplifier<'_> {
             //
             // Rules for Negative
             //
-            // Preserve the existing double-negation simplification without
-            // applying bitwise-complement identities to arithmetic negation.
-            Expr::Negative(inner) => match *inner {
-                Expr::Negative(inner) => Transformed::yes(*inner),
-                inner => Transformed::no(Expr::Negative(Box::new(inner))),
-            },
+            // `Expr::Negative` has no rules. Checked negation can fail on the
+            // minimum signed value, so removing nested negations would remove
+            // that error as well as the operators.
 
             //
             // Rules for Case
@@ -1786,6 +1784,19 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 negated: _,
             }) if is_null(expr.as_ref()) && !list.is_empty() => {
                 Transformed::yes(lit_bool_null())
+            }
+
+            // The next arm makes this an `IN (subquery)`, which `RewriteSetComparison`
+            // refuses for a volatile function, but it may have run already.
+            Expr::InList(InList { expr, list, .. })
+                if list.len() == 1
+                    && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
+                    && (is_volatile_over(&expr, &[])?
+                        || is_volatile_over(&list[0], &[])?) =>
+            {
+                return not_impl_err!(
+                    "IN over a list of one subquery with a volatile function on either side. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+                );
             }
 
             // expr IN ((subquery)) -> expr IN (subquery), see ##5529
@@ -3359,14 +3370,13 @@ mod tests {
             c3.clone() ^ (-c3.clone()),
             -bitwise_and(col("c3"), c3.clone()),
             -bitwise_or(col("c3"), c3.clone()),
+            // Negating the minimum value fails, so a double negation is not a no-op.
+            -(-c3.clone()),
         ];
 
         for expr in expressions {
             assert_eq!(simplify(expr.clone()), expr);
         }
-
-        // Keep the pre-existing arithmetic double-negation simplification.
-        assert_eq!(simplify(-(-c3.clone())), c3);
     }
 
     #[test]
@@ -3551,6 +3561,10 @@ mod tests {
         let expr = col("c3").not().not();
         let expected = col("c3");
         assert_eq!(simplify(expr), expected);
+
+        // Checked arithmetic negation must retain a possible overflow.
+        let expr = -(-col("c3"));
+        assert_eq!(simplify(expr.clone()), expr);
     }
 
     #[test]
@@ -3656,6 +3670,11 @@ mod tests {
         assert_no_change(regex_match(col("c1"), lit("f%o")));
         assert_no_change(regex_match(col("c1"), lit("^f%o")));
         assert_no_change(regex_match(col("c1"), lit("f_o")));
+        // `\` is LIKE's escape character
+        assert_no_change(regex_match(col("c1"), lit(r"\\")));
+        assert_no_change(regex_match(col("c1"), lit(r"a\\b")));
+        assert_no_change(regex_match(col("c1"), lit(r"^a\\")));
+        assert_no_change(regex_imatch(col("c1"), lit(r"a\\b")));
 
         // empty cases
         assert_change(

@@ -409,14 +409,14 @@ EXPLAIN SELECT g.x, count(*) AS c
   GROUP BY g.x, g.cnt;
 ----
 logical_plan
-01)Projection: g.x, count(Int64(1)) AS count(*) AS c
+01)Projection: g.x, count(Int64(1)) AS c
 02)--Aggregate: groupBy=[[g.x, g.cnt]], aggr=[[count(Int64(1))]]
 03)----Projection: g.x, g.cnt
 04)------Left Join: CAST(a.z AS Int64) = g.cnt
 05)--------SubqueryAlias: a
 06)----------TableScan: t_probe projection=[z]
 07)--------SubqueryAlias: g
-08)----------Projection: t_null.x, count(Int64(1)) AS count(*) AS cnt
+08)----------Projection: t_null.x, count(Int64(1)) AS cnt
 09)------------Aggregate: groupBy=[[t_null.x]], aggr=[[count(Int64(1))]]
 10)--------------TableScan: t_null projection=[x]
 
@@ -702,7 +702,7 @@ FROM (SELECT x, count(*) AS cnt FROM t_uniq GROUP BY x);
 logical_plan
 01)Projection: sum(cnt) ORDER BY [t_uniq.x ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
 02)--WindowAggr: windowExpr=[[sum(cnt) ORDER BY [t_uniq.x ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-03)----Projection: t_uniq.x, count(Int64(1)) AS count(*) AS cnt
+03)----Projection: t_uniq.x, count(Int64(1)) AS cnt
 04)------Aggregate: groupBy=[[t_uniq.x]], aggr=[[count(Int64(1))]]
 05)--------TableScan: t_uniq projection=[x]
 

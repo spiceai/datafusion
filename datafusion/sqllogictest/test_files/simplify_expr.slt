@@ -51,6 +51,24 @@ foo true
 (empty) true
 NULL NULL
 
+# `col ~ '.*'` is TRUE for any non-NULL string and NULL for a NULL input.
+# The `.*` -> IS NOT NULL simplification must preserve that NULL (returning
+# `false` for the NULL row would be wrong in a projection context).
+query TB
+WITH vals(id, col) AS (
+    VALUES
+      (1, 'foo'::text),
+      (2, ''::text),
+      (3, NULL::text)
+)
+SELECT col, col ~ '.*'
+FROM vals
+ORDER BY id
+----
+foo true
+(empty) true
+NULL NULL
+
 query TB
 WITH vals(id, col) AS (
     VALUES
@@ -461,8 +479,8 @@ drop table decimal_negative_scale;
 
 # Integer -> decimal scale-up is admitted by the same type-based rule: the
 # rewrite compares the integer column directly, so a source value that Arrow's
-# strict cast rejects (and TRY_CAST renders NULL) simply fails the predicate
-# instead of raising an error.
+# strict cast rejects simply fails the predicate instead of raising an error. A
+# TRY_CAST that can overflow is not rewritten.
 statement ok
 create table int_prices(v int) as values (4), (2147483647), (-2000000000), (NULL);
 
@@ -479,9 +497,8 @@ NULL NULL
 
 # Newly admitted overflow policy: the strict comparison compares the integer
 # column directly, so the rows whose cast would overflow are TRUE/FALSE instead
-# of a cast error. The TRY_CAST comparison is rewritten the same way and so no
-# longer NULL for those rows; only the NULL source row stays NULL. A plain
-# TRY_CAST projection above still yields NULL, since it is not a comparison.
+# of a cast error. The TRY_CAST comparison is NULL for those rows, as the plain
+# TRY_CAST projection above is.
 query BBB
 select
   cast(v as decimal(10,2)) > cast(4 as decimal(10,2)) as strict_gt,
@@ -490,9 +507,9 @@ select
     from cast(null as decimal(10,2)) as try_distinct
 from int_prices order by v nulls last;
 ----
+false NULL false
 false false true
-false false true
-true true true
+true NULL false
 NULL NULL false
 
 query I
@@ -830,6 +847,142 @@ select id from date_unwrap where cast(d64 as date) = DATE '1970-01-01' order by 
 
 statement ok
 drop table date_unwrap;
+
+# ------------------------------------------------------------------------
+# Unwrapping a decimal cast in comparison predicates.
+#
+# A decimal with fractional digits cast to an integer truncates them, and a
+# cast to a decimal of smaller scale rounds them, so both casts map many
+# column values to one target value. `CAST(price AS BIGINT) = 173665` over a
+# `DECIMAL(15, 2)` column matches every price in [173665, 173666) and must NOT
+# be rewritten to `price = 173665.00`, which matches one value
+# (apache/datafusion#23095). Casting to a decimal of larger scale is injective
+# and still folds onto the bare column.
+statement ok
+create table decimal_unwrap(k int, price decimal(15, 2)) as values
+  (1, 173664.94),
+  (2, 173665.29),
+  (3, 173665.47),
+  (4, 173665.73),
+  (5, 173665.91),
+  (6, 173666.04),
+  (7, 205623.50),
+  (8, 193846.25),
+  (9, NULL);
+
+query IRI
+select k, price, cast(price as bigint) as p from decimal_unwrap order by k;
+----
+1 173664.94 173664
+2 173665.29 173665
+3 173665.47 173665
+4 173665.73 173665
+5 173665.91 173665
+6 173666.04 173666
+7 205623.50 205623
+8 193846.25 193846
+9 NULL NULL
+
+# --- Narrowing decimal -> integer: must NOT fold (soundness) ---------------
+query TT
+explain select k from decimal_unwrap where cast(price as bigint) = 173665;
+----
+logical_plan
+01)Projection: decimal_unwrap.k
+02)--Filter: CAST(decimal_unwrap.price AS Int64) = Int64(173665)
+03)----TableScan: decimal_unwrap projection=[k, price]
+physical_plan
+01)FilterExec: CAST(price@1 AS Int64) = 173665, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query I
+select k from decimal_unwrap where cast(price as bigint) = 173665 order by k;
+----
+2
+3
+4
+5
+
+query I
+select k from decimal_unwrap where cast(price as bigint) > 173664 and cast(price as bigint) < 173666 order by k;
+----
+2
+3
+4
+5
+
+# `<=` disagrees with the folded form on 173665.29 .. 173665.91, and `>` on
+# the same rows the other way: `price > 173665.00` would also keep 2 .. 5.
+query I
+select k from decimal_unwrap where cast(price as bigint) <= 173665 order by k;
+----
+1
+2
+3
+4
+5
+
+query I
+select k from decimal_unwrap where cast(price as bigint) > 173665 order by k;
+----
+6
+7
+8
+
+query I
+select k from decimal_unwrap where cast(price as int) in (173665) order by k;
+----
+2
+3
+4
+5
+
+# --- Narrowing decimal -> decimal of smaller scale: must NOT fold ---------
+query TT
+explain select k from decimal_unwrap where cast(price as decimal(15, 0)) = 173665;
+----
+logical_plan
+01)Projection: decimal_unwrap.k
+02)--Filter: CAST(decimal_unwrap.price AS Decimal128(15, 0)) = Decimal128(173665,15,0)
+03)----TableScan: decimal_unwrap projection=[k, price]
+physical_plan
+01)FilterExec: CAST(price@1 AS Decimal128(15, 0)) = 173665, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Arrow rounds half away from zero when it drops decimal digits, so 173664.94,
+# 173665.29 and 173665.47 round to 173665, and 173665.73 to 173666.
+query I
+select k from decimal_unwrap where cast(price as decimal(15, 0)) = 173665 order by k;
+----
+1
+2
+3
+
+# At scale 1 only 173665.47 rounds to 173665.5; 173665.73 rounds to 173665.7.
+query I
+select k from decimal_unwrap where cast(price as decimal(15, 1)) = cast(173665.5 as decimal(15, 1)) order by k;
+----
+3
+
+# --- Widening decimal -> larger scale: folds onto the bare column ----------
+query TT
+explain select k from decimal_unwrap where cast(price as decimal(20, 4)) = cast(173665.29 as decimal(20, 4));
+----
+logical_plan
+01)Projection: decimal_unwrap.k
+02)--Filter: decimal_unwrap.price = Decimal128(173665.29,15,2)
+03)----TableScan: decimal_unwrap projection=[k, price]
+physical_plan
+01)FilterExec: price@1 = 173665.29, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query I
+select k from decimal_unwrap where cast(price as decimal(20, 4)) = cast(173665.29 as decimal(20, 4)) order by k;
+----
+2
+
+statement ok
+drop table decimal_unwrap;
 
 # IN-list and array_has simplifications must preserve SQL NULL semantics.
 query BBB

@@ -8,10 +8,10 @@ use crate::optimizer::{ApplyOrder, ApplyOrder::BottomUp};
 use crate::{OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
-use datafusion_common::tree_node::Transformed;
-use datafusion_common::{Column, Dependency, Result};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, DataFusionError, Dependency, Result, not_impl_err};
 use datafusion_expr::expr_rewriter::normalize_cols;
-use datafusion_expr::utils::expand_wildcard;
+use datafusion_expr::utils::{expand_wildcard, is_volatile_over};
 use datafusion_expr::{Aggregate, Distinct, DistinctOn, Expr, LogicalPlan};
 use datafusion_expr::{ExprFunctionExt, Limit, LogicalPlanBuilder, col, lit};
 
@@ -112,13 +112,15 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
                 )?);
                 Ok(Transformed::yes(aggr_plan))
             }
-            LogicalPlan::Distinct(Distinct::On(DistinctOn {
-                select_expr,
-                on_expr,
-                sort_expr,
-                input,
-                schema,
-            })) => {
+            LogicalPlan::Distinct(Distinct::On(on)) => {
+                refuse_volatile_copies(&on)?;
+                let DistinctOn {
+                    select_expr,
+                    on_expr,
+                    sort_expr,
+                    input,
+                    schema,
+                } = on;
                 let expr_cnt = on_expr.len();
 
                 // Construct the aggregation expression to be used to fetch the selected expressions.
@@ -192,6 +194,61 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(BottomUp)
     }
+}
+
+/// Each selected value of `DISTINCT ON` becomes a `first_value` with its own copy of the
+/// sort, and the plan sorts the groups again. So a volatile sort would be evaluated more
+/// than once for a row.
+///
+/// The keys, the sort and the selected values also become separate expressions of the
+/// aggregate. A volatile call that is in two of them, as with the alias `b` in
+/// `SELECT DISTINCT ON (b) random() < 0.5 AS b`, would have two values. Two selected values
+/// do not read each other, so they can have the same call.
+pub(crate) fn refuse_volatile_copies(on: &DistinctOn) -> Result<()> {
+    let volatile_calls = |expr: &Expr| {
+        let mut calls = vec![];
+        expr.apply(|e| {
+            let is_subquery = matches!(
+                e,
+                Expr::ScalarSubquery(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+            );
+            if e.is_volatile_node() || is_subquery && is_volatile_over(e, &[])? {
+                calls.push(e.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok::<_, DataFusionError>(calls)
+    };
+    let sort_expr = on.sort_expr.iter().flatten().map(|s| &s.expr);
+    for expr in sort_expr.clone() {
+        if is_volatile_over(expr, &[])? {
+            return not_impl_err!(
+                "DISTINCT ON with a volatile function in its ORDER BY. Compute the function in a subquery in FROM and sort by its column"
+            );
+        }
+    }
+    let mut read = vec![];
+    for (expr, is_selected) in on
+        .on_expr
+        .iter()
+        .chain(sort_expr)
+        .map(|e| (e, false))
+        .chain(on.select_expr.iter().map(|e| (e, true)))
+    {
+        let calls = volatile_calls(expr)?;
+        if calls.iter().any(|call| read.contains(call)) {
+            return not_impl_err!(
+                "DISTINCT ON with the same volatile function in two of its keys, its sort and its selected values. Compute the value in a subquery in FROM and use its column"
+            );
+        }
+        if !is_selected {
+            read.extend(calls);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

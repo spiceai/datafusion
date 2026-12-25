@@ -41,9 +41,7 @@ use datafusion_expr::type_coercion::functions::{
 use datafusion_expr::type_coercion::other::{
     coerce_union_type, get_coerce_type_for_case_expression,
 };
-use datafusion_expr::type_coercion::{
-    is_datetime, is_interval, is_signed_numeric, is_timestamp,
-};
+use datafusion_expr::type_coercion::{is_datetime, is_interval, negation_coercion};
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit,
@@ -220,6 +218,12 @@ fn analyze_internal(
         schema.merge(&source_schema);
     }
 
+    if let Some(call) =
+        datafusion_expr::table_function::TableFunctionApply::from_plan(&plan)
+    {
+        schema.merge(&call.schema);
+    }
+
     // MERGE expressions (ON / WHEN clauses) reference the target table, which
     // is not one of `plan.inputs()`. Use the operation's visible qualifier
     // when adding its target schema.
@@ -305,6 +309,18 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// Refer to [`TypeCoercionRewriter::coerce_join`] and [`TypeCoercionRewriter::coerce_union`]
     /// for type-coercion approach.
     pub fn coerce_plan(&mut self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        if let Some(call) =
+            datafusion_expr::table_function::TableFunctionApply::from_plan(&plan)
+            && let Some(predicate) = &call.predicate
+        {
+            let mut call = call.clone();
+            call.predicate =
+                Some(self.coerce_predicate(
+                    predicate.clone(),
+                    "Table function join condition",
+                )?);
+            return Ok(call.into_plan());
+        }
         match plan {
             LogicalPlan::Join(join) => self.coerce_join(join),
             LogicalPlan::AsOfJoin(join) => self.coerce_asof_join(join),
@@ -853,16 +869,25 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             ))),
             Expr::Negative(expr) => {
                 let data_type = expr.get_type(self.schema)?;
-                if data_type.is_null()
-                    || is_signed_numeric(&data_type)
-                    || is_interval(&data_type)
-                    || is_timestamp(&data_type)
-                {
-                    Ok(Transformed::no(Expr::Negative(expr)))
-                } else {
-                    plan_err!(
+                let target = negation_coercion(&data_type).ok_or_else(|| {
+                    plan_datafusion_err!(
                         "Negation only supports numeric, interval and timestamp types"
                     )
+                })?;
+                if target == data_type {
+                    Ok(Transformed::no(Expr::Negative(expr)))
+                } else {
+                    // UInt64's negated value may fit Int64 even when the positive
+                    // operand does not. Negate exactly before checking the result.
+                    let operand_type = if data_type == DataType::UInt64 {
+                        DataType::Decimal128(20, 0)
+                    } else {
+                        target.clone()
+                    };
+                    let negative = Expr::Negative(Box::new(
+                        (*expr).cast_to(&operand_type, self.schema)?,
+                    ));
+                    Ok(Transformed::yes(negative.cast_to(&target, self.schema)?))
                 }
             }
             Expr::Like(Like {

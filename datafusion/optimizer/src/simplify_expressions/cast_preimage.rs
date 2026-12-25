@@ -16,7 +16,8 @@ use datafusion_expr::{
     BinaryExpr, Cast, Expr, Operator, TryCast, lit, simplify::SimplifyContext,
 };
 use datafusion_expr_common::casts::{
-    CastPredicatePreimage, cast_predicate_preimage, exact_preimage_cast,
+    CastPredicatePreimage, admitted_cast_can_overflow, cast_predicate_preimage,
+    exact_preimage_cast,
 };
 
 use super::udf_preimage::rewrite_with_preimage;
@@ -84,6 +85,9 @@ pub(super) fn supports_cast_predicate_for_binary(
     let Ok(source_type) = info.get_data_type(inner_expr) else {
         return false;
     };
+    if try_cast_can_overflow(expr, &source_type, target_type) {
+        return false;
+    }
 
     let Ok(preimage) = cast_predicate_preimage(&source_type, target_type, op, lit_value)
     else {
@@ -104,6 +108,9 @@ pub(super) fn supports_cast_predicate_for_inlist(
     let Ok(source_type) = info.get_data_type(inner_expr) else {
         return false;
     };
+    if try_cast_can_overflow(expr, &source_type, target_type) {
+        return false;
+    }
 
     // IN-list rewrites only support singleton exact cast preimages. They do
     // not use range preimages (for example timestamp precision narrowing) or
@@ -154,6 +161,17 @@ pub(super) fn rewrite_cast_predicate_for_inlist(
         list,
         negated,
     })))
+}
+
+/// Whether `expr` is a `TRY_CAST` that is NULL for some non-NULL input. The
+/// rewritten predicate would be TRUE or FALSE for that input.
+fn try_cast_can_overflow(
+    expr: &Expr,
+    source_type: &DataType,
+    target_type: &DataType,
+) -> bool {
+    matches!(expr, Expr::TryCast(_))
+        && admitted_cast_can_overflow(source_type, target_type)
 }
 
 fn cast_input_and_type(cast_expr: Expr) -> Option<(Box<Expr>, DataType)> {
@@ -385,10 +403,23 @@ mod tests {
         let expected = col("ts_milli").gt_eq(lit_timestamp_millis(123));
         assert_eq!(optimize_test(expr, &schema), expected);
 
-        let expr = try_cast(col("ts_milli"), timestamp_nano_type())
+        let expr = cast(col("ts_milli"), timestamp_nano_type())
             .gt_eq(lit_timestamp_nano(123_456_789));
         let expected = col("ts_milli").gt_eq(lit_timestamp_millis(124));
         assert_eq!(optimize_test(expr, &schema), expected);
+
+        // A TRY_CAST that can overflow is NULL there, so it stays.
+        for literal in [123_000_000, 123_456_789] {
+            let expr = try_cast(col("ts_milli"), timestamp_nano_type())
+                .gt_eq(lit_timestamp_nano(literal));
+            assert_eq!(optimize_test(expr.clone(), &schema), expr);
+        }
+        let expr = in_list(
+            try_cast(col("ts_milli"), timestamp_nano_type()),
+            (0..5).map(|i| lit_timestamp_nano(i * 1_000_000)).collect(),
+            true,
+        );
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
 
         let expr = cast(col("ts_milli"), timestamp_nano_type())
             .eq(lit_timestamp_nano(123_456_789));
@@ -428,7 +459,7 @@ mod tests {
         let expr = binary_expr(
             lit_timestamp_nano(-123_456_789),
             Operator::GtEq,
-            try_cast(col("ts_milli"), timestamp_nano_type()),
+            cast(col("ts_milli"), timestamp_nano_type()),
         );
         let expected = col("ts_milli").lt(lit_timestamp_millis(-123));
         assert_eq!(optimize_test(expr, &schema), expected);

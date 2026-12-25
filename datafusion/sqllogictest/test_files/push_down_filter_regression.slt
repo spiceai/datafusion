@@ -686,7 +686,7 @@ logical_plan
 01)Projection: random() < Float64(0.5) AS k, count(Int64(1)) AS c
 02)--Filter: random() < Float64(0.5)
 03)----Aggregate: groupBy=[[random() < Float64(0.5)]], aggr=[[count(Int64(1))]]
-04)------TableScan: generate_series() projection=[]
+04)------TableScan: generate_series(Int64(1), Int64(10000)) projection=[]
 physical_plan
 01)ProjectionExec: expr=[random() < Float64(0.5)@0 as k, count(Int64(1))@1 as c]
 02)--FilterExec: random() < Float64(0.5)@0

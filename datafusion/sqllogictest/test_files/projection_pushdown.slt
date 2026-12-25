@@ -2164,7 +2164,7 @@ FROM (SELECT named_struct('a', random()) AS s FROM generate_series(1, 3));
 logical_plan
 01)Projection: s, get_field(s, Utf8("a")) AS field
 02)--Projection: named_struct(Utf8("a"), random()) AS s
-03)----TableScan: generate_series() projection=[]
+03)----TableScan: generate_series(Int64(1), Int64(3)) projection=[]
 
 # Same for an extraction out of a Filter: the predicate must test the struct
 # that is returned, not a second draw.
@@ -2176,7 +2176,7 @@ WHERE s['a'] > 0.5;
 logical_plan
 01)Filter: get_field(s, Utf8("a")) > Float64(0.5)
 02)--Projection: named_struct(Utf8("a"), random()) AS s
-03)----TableScan: generate_series() projection=[]
+03)----TableScan: generate_series(Int64(1), Int64(3)) projection=[]
 
 statement ok
 set datafusion.explain.logical_plan_only = false;
