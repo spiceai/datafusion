@@ -1354,6 +1354,68 @@ mod tests {
         Ok(())
     }
 
+    /// An outer join pads the unmatched rows of a side with NULLs. Columns of
+    /// that side stay equal to each other, but its constants and computed
+    /// equalities do not hold in the join output.
+    #[test]
+    fn test_join_null_pads_optional_side() -> Result<()> {
+        let fields = ["a", "b", "c", "d", "e", "a", "b", "c", "d", "e"]
+            .map(|name| Field::new(name, DataType::Int32, true));
+        let schema = Arc::new(Schema::new(fields.to_vec()));
+        let column = |index: usize| {
+            Arc::new(Column::new(schema.field(index).name(), index))
+                as Arc<dyn PhysicalExpr>
+        };
+        let plus_one =
+            |index: usize| binary(column(index), Operator::Plus, lit(1), schema.as_ref());
+
+        // `a` is constant, `b = 10`, `c = d`, `e = c + 1`
+        let mut side = EquivalenceGroup::default();
+        side.add_constant(ConstExpr::from(column(0)));
+        side.add_equal_conditions(column(1), lit(10));
+        side.add_equal_conditions(column(2), column(3));
+        side.add_equal_conditions(column(4), plus_one(2)?);
+
+        let all_columns =
+            ProjectionMapping::from_indices(&(0..10).collect::<Vec<_>>(), &schema)?;
+        for (join_type, left_holds, right_holds) in [
+            (JoinType::Inner, true, true),
+            (JoinType::Left, true, false),
+            (JoinType::Right, false, true),
+            (JoinType::Full, false, false),
+        ] {
+            let joined = side.join(&side, &join_type, 5, &[])?;
+            for (offset, holds) in [(0, left_holds), (5, right_holds)] {
+                assert_eq!(
+                    joined.exprs_equal(&column(offset + 4), &plus_one(offset + 2)?),
+                    holds,
+                    "e = c + 1 at offset {offset}, {join_type}: {joined}"
+                );
+            }
+            // A projection rebuilds the classes from their expressions.
+            for group in [&joined, &joined.project(&all_columns)] {
+                assert_eq!(
+                    group.is_expr_constant(&column(0)).is_some(),
+                    left_holds,
+                    "a, {join_type}: {group}"
+                );
+                for (offset, holds) in [(0, left_holds), (5, right_holds)] {
+                    assert_eq!(
+                        group.is_expr_constant(&column(offset + 1)).is_some(),
+                        holds,
+                        "b at offset {offset}, {join_type}: {group}"
+                    );
+                    assert!(
+                        group.exprs_equal(&column(offset + 2), &column(offset + 3)),
+                        "c = d at offset {offset}, {join_type}: {group}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn test_project_preserves_constant_metadata() -> Result<()> {
         let schema = abc_schema();

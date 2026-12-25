@@ -788,13 +788,17 @@ impl ProjectionExprs {
                 project_column_statistics_through_expr(
                     expr.as_ref(),
                     &stats.column_statistics,
+                    &stats.num_rows,
                     input_schema,
                 )
             };
             column_statistics.push(col_stats);
         }
-        stats.calculate_total_byte_size(output_schema);
+        // Assign the projected per-column statistics first so
+        // `calculate_total_byte_size` sums the projected columns' own `byte_size`
+        // (aligned with `output_schema`)
         stats.column_statistics = column_statistics;
+        stats.calculate_total_byte_size(output_schema);
         Ok(stats)
     }
 
@@ -853,6 +857,35 @@ impl ProjectionExprs {
     }
 }
 
+/// Conservative estimate of the distinct values produced by `mod(_, k)` for a
+/// positive integer literal `k`. For a non-negative dividend (the targeted
+/// `mod(id * id, k)` join keys) the result lies in `{0, …, k-1}`, so `k` is an
+/// exact upper bound. Truncated-remainder semantics allow `{-(k-1), …, k-1}`
+/// for negative dividends; there `k` under-counts the NDV, which only
+/// over-estimates cardinality (the safe direction — never collapses the join).
+/// Reported as `Inexact` either way.
+fn modulo_result_distinct_count(expr: &dyn PhysicalExpr) -> Option<usize> {
+    let func = expr.downcast_ref::<ScalarFunctionExpr>()?;
+    if !func.name().eq_ignore_ascii_case("mod") || func.args().len() != 2 {
+        return None;
+    }
+    let divisor = func.args()[1].as_ref().downcast_ref::<Literal>()?;
+    // Normalize the positive literal to u64, then do a single fallible
+    // conversion to usize (guards against truncation on 32-bit targets).
+    let k: u64 = match divisor.value() {
+        ScalarValue::Int8(Some(k)) if *k > 0 => *k as u64,
+        ScalarValue::Int16(Some(k)) if *k > 0 => *k as u64,
+        ScalarValue::Int32(Some(k)) if *k > 0 => *k as u64,
+        ScalarValue::Int64(Some(k)) if *k > 0 => *k as u64,
+        ScalarValue::UInt8(Some(k)) if *k > 0 => u64::from(*k),
+        ScalarValue::UInt16(Some(k)) if *k > 0 => u64::from(*k),
+        ScalarValue::UInt32(Some(k)) if *k > 0 => u64::from(*k),
+        ScalarValue::UInt64(Some(k)) if *k > 0 => *k,
+        _ => return None,
+    };
+    usize::try_from(k).ok()
+}
+
 /// Propagate column statistics through CAST projections. Other expressions
 /// return unknown — generalizing via [`PhysicalExpr::evaluate_bounds`] is
 /// unsafe for aggregate folding since many impls (e.g. `sin`) return a fixed
@@ -860,10 +893,19 @@ impl ProjectionExprs {
 fn project_column_statistics_through_expr(
     expr: &dyn PhysicalExpr,
     column_stats: &[ColumnStatistics],
+    num_rows: &Precision<usize>,
     input_schema: Option<&Schema>,
 ) -> ColumnStatistics {
     if let Some(col) = expr.downcast_ref::<Column>() {
         return column_statistics_at(column_stats, col.index());
+    }
+    // A `mod(.., k)` result takes at most `k` distinct values.  Otherwise the join
+    // cardinality falls back to row-count and JoinSelection picks the wrong (huge) build side.
+    if let Some(k) = modulo_result_distinct_count(expr) {
+        return ColumnStatistics {
+            distinct_count: Precision::Inexact(k),
+            ..ColumnStatistics::new_unknown()
+        };
     }
     let Some(cast_expr) = expr.downcast_ref::<CastExpr>() else {
         return ColumnStatistics::new_unknown();
@@ -871,6 +913,7 @@ fn project_column_statistics_through_expr(
     let inner_stats = project_column_statistics_through_expr(
         cast_expr.expr.as_ref(),
         column_stats,
+        num_rows,
         input_schema,
     );
     let target_type = cast_expr.cast_type();
@@ -914,26 +957,121 @@ fn project_column_statistics_through_expr(
     // or fail within the input domain. Copying string endpoints into a numeric
     // domain, for example, does not bound the converted column. Merely casting
     // a failing endpoint to NULL also cannot establish the remaining extrema.
-    let preserves_values = source_type.is_some_and(|source_type| {
-        CastExpr::check_bigger_cast(target_type, &source_type)
-            || is_within_extrema(
-                &inner_stats.min_value,
-                &inner_stats.max_value,
-                &min_value,
-                &max_value,
-            )
+    let encoding_only = source_type.as_ref().is_some_and(|source_type| {
+        changes_only_dictionary_encoding(source_type, target_type)
     });
+    let preserves_values = encoding_only
+        || source_type.is_some_and(|source_type| {
+            CastExpr::check_bigger_cast(target_type, &source_type)
+                || is_within_extrema(
+                    &inner_stats.min_value,
+                    &inner_stats.max_value,
+                    &min_value,
+                    &max_value,
+                )
+        });
     if !preserves_values {
         return ColumnStatistics::new_unknown();
     }
 
-    ColumnStatistics {
+    let statistics = ColumnStatistics {
         min_value,
         max_value,
         null_count: inner_stats.null_count,
         distinct_count: inner_stats.distinct_count,
         sum_value: Precision::Absent,
-        byte_size: Precision::Absent,
+        // The same values in another encoding: their size is still the estimate
+        // of the column's, which a plan's size estimates need (left absent, the
+        // column would size its whole input instead).
+        byte_size: if encoding_only {
+            inner_stats.byte_size.to_inexact()
+        } else {
+            Precision::Absent
+        },
+    };
+    // A cast that packs values into a dictionary fails on a batch with more
+    // distinct values than its keys index (`Dictionary(Int8, _)` indexes 128).
+    // Exact statistics let the optimizer answer a query from them without
+    // running the cast (`COUNT` from the NULL count, for one), which would turn
+    // that failure into an answer, so they stay exact only where the keys
+    // index every value the batch can hold.
+    match target_type {
+        DataType::Dictionary(key_type, values)
+            if !dictionary_keys_index_every_value(
+                key_type,
+                values,
+                num_rows,
+                &statistics.distinct_count,
+            ) =>
+        {
+            statistics.to_inexact()
+        }
+        _ => statistics,
+    }
+}
+
+/// Whether a cast that packs a column into a dictionary with `key_type` keys
+/// and `values` values cannot run out of keys. A dictionary indexes as many
+/// distinct values as its key type has non-negative values, and the cast fails
+/// on a batch with more. That cannot happen when:
+/// - the keys are 64 bits wide: no batch holds 2^63 values;
+/// - the keys are 32 bits wide and the values `Utf8` or `Binary`: every
+///   distinct value but the empty one takes at least one of the array's at
+///   most `i32::MAX` bytes, so a batch holds at most 2^31 distinct values, as
+///   many as `Int32` keys index;
+/// - the column's exact row count or exact distinct count is within the keys'
+///   range, since no batch holds more distinct values than the column.
+fn dictionary_keys_index_every_value(
+    key_type: &DataType,
+    values: &DataType,
+    num_rows: &Precision<usize>,
+    distinct_count: &Precision<usize>,
+) -> bool {
+    let indexed: u64 = match key_type {
+        DataType::Int8 => 1 << 7,
+        DataType::UInt8 => 1 << 8,
+        DataType::Int16 => 1 << 15,
+        DataType::UInt16 => 1 << 16,
+        DataType::Int32 => 1 << 31,
+        DataType::UInt32 => 1 << 32,
+        DataType::Int64 | DataType::UInt64 => return true,
+        _ => return false,
+    };
+    if indexed >= 1 << 31 && matches!(values, DataType::Utf8 | DataType::Binary) {
+        return true;
+    }
+    [num_rows, distinct_count].into_iter().any(|count| {
+        matches!(count, Precision::Exact(count)
+            if u64::try_from(*count).is_ok_and(|count| count <= indexed))
+    })
+}
+
+fn column_statistics_at(
+    column_stats: &[ColumnStatistics],
+    index: usize,
+) -> ColumnStatistics {
+    column_stats
+        .get(index)
+        .cloned()
+        .unwrap_or_else(ColumnStatistics::new_unknown)
+}
+
+/// Whether a cast from `source` to `target` changes only how the values are
+/// encoded: it packs values into a dictionary whose values are of the same type,
+/// or unpacks such a dictionary into its values. Every row keeps its value, or
+/// its NULL, and values compare as before, so the column's bounds, NULL count
+/// and distinct count are the cast's too (exact only where packing cannot run
+/// out of keys: [`dictionary_keys_index_every_value`]). Only its size in memory
+/// changes, so the column's size in bytes is no more than an estimate of the
+/// cast's.
+fn changes_only_dictionary_encoding(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        // A cast between dictionaries can narrow the key type, which a
+        // dictionary of many values does not fit.
+        (DataType::Dictionary(..), DataType::Dictionary(..)) => false,
+        (DataType::Dictionary(_, values), other)
+        | (other, DataType::Dictionary(_, values)) => values.as_ref() == other,
+        _ => false,
     }
 }
 
@@ -952,16 +1090,6 @@ fn is_within_extrema(
         matches!(bound, Precision::Exact(value)
             if value.data_type().is_integer() && !value.is_null())
     })
-}
-
-fn column_statistics_at(
-    column_stats: &[ColumnStatistics],
-    index: usize,
-) -> ColumnStatistics {
-    column_stats
-        .get(index)
-        .cloned()
-        .unwrap_or_else(ColumnStatistics::new_unknown)
 }
 
 impl<'a> IntoIterator for &'a ProjectionExprs {
@@ -1512,8 +1640,44 @@ pub(crate) mod tests {
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, TimeUnit};
     use datafusion_common::config::ConfigOptions;
-    use datafusion_expr::{Operator, ScalarUDF};
+    use datafusion_expr::{
+        ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        Volatility,
+    };
     use insta::assert_snapshot;
+
+    /// Minimal `mod(a, b)` UDF used only to drive statistics propagation in
+    /// tests — it is never executed, so `invoke_with_args` is unreachable.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ModUdf {
+        signature: Signature,
+    }
+
+    impl ModUdf {
+        fn new() -> Self {
+            Self {
+                signature: Signature::exact(
+                    vec![DataType::Int64, DataType::Int64],
+                    Volatility::Immutable,
+                ),
+            }
+        }
+    }
+
+    impl ScalarUDFImpl for ModUdf {
+        fn name(&self) -> &str {
+            "mod"
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            unimplemented!("mod UDF is statistics-only in tests and never invoked")
+        }
+    }
 
     pub(crate) fn output_schema(
         mapping: &ProjectionMapping,
@@ -2347,6 +2511,352 @@ pub(crate) mod tests {
         );
     }
 
+    /// The statistics of `CAST(a AS to)` for a column `a` of type `from`
+    /// with `stats`, with and without the input schema.
+    fn cast_statistics(
+        from: DataType,
+        to: DataType,
+        stats: ColumnStatistics,
+    ) -> (ColumnStatistics, ColumnStatistics) {
+        cast_statistics_over_rows(from, to, Precision::Exact(10), stats)
+    }
+
+    /// [`cast_statistics`] over an input of `num_rows` rows.
+    fn cast_statistics_over_rows(
+        from: DataType,
+        to: DataType,
+        num_rows: Precision<usize>,
+        stats: ColumnStatistics,
+    ) -> (ColumnStatistics, ColumnStatistics) {
+        let input_schema = Schema::new(vec![Field::new("a", from, true)]);
+        let input = Statistics {
+            num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![stats],
+        };
+        let projection = ProjectionExprs::new(vec![ProjectionExpr::new(
+            Arc::new(CastExpr::new(Arc::new(Column::new("a", 0)), to, None)),
+            "a",
+        )]);
+        let output_schema = projection
+            .project_schema(&input_schema)
+            .expect("valid projection schema");
+        let with_schema = projection
+            .project_statistics_with_input_schema(
+                input.clone(),
+                &input_schema,
+                &output_schema,
+            )
+            .expect("statistics projection succeeds");
+        let without_schema = projection
+            .project_statistics(input, &output_schema)
+            .expect("statistics projection succeeds");
+        (
+            with_schema.column_statistics[0].clone(),
+            without_schema.column_statistics[0].clone(),
+        )
+    }
+
+    /// Packing a column into a dictionary of its own type changes no value, so
+    /// the dictionary keeps the column's NULL count, distinct count and bounds,
+    /// the bounds as dictionary values, exact where the column's are, and its
+    /// size in bytes as an estimate.
+    #[test]
+    fn test_project_statistics_cast_into_a_dictionary_of_the_same_values() {
+        let dictionary = DataType::Dictionary(
+            Box::new(DataType::UInt32),
+            Box::new(DataType::Utf8View),
+        );
+        let as_dictionary = |value: &str| {
+            ScalarValue::Dictionary(
+                Box::new(DataType::UInt32),
+                Box::new(ScalarValue::Utf8View(Some(value.to_string()))),
+            )
+        };
+        let stats = ColumnStatistics {
+            null_count: Precision::Exact(1),
+            distinct_count: Precision::Inexact(3),
+            min_value: Precision::Exact(ScalarValue::Utf8View(Some("F".to_string()))),
+            max_value: Precision::Exact(ScalarValue::Utf8View(Some("P".to_string()))),
+            sum_value: Precision::Absent,
+            byte_size: Precision::Exact(90),
+        };
+        let expected = ColumnStatistics {
+            null_count: Precision::Exact(1),
+            distinct_count: Precision::Inexact(3),
+            min_value: Precision::Exact(as_dictionary("F")),
+            max_value: Precision::Exact(as_dictionary("P")),
+            sum_value: Precision::Absent,
+            byte_size: Precision::Inexact(90),
+        };
+        let (with_schema, without_schema) =
+            cast_statistics(DataType::Utf8View, dictionary.clone(), stats.clone());
+        assert_eq!(with_schema, expected);
+        // The bounds' type is the column's, so the schema is not needed.
+        assert_eq!(without_schema, expected);
+
+        // Without bounds, the input schema says the cast packs the column.
+        let unbounded = ColumnStatistics {
+            min_value: Precision::Absent,
+            max_value: Precision::Absent,
+            ..stats
+        };
+        let (with_schema, without_schema) =
+            cast_statistics(DataType::Utf8View, dictionary, unbounded);
+        assert_eq!(
+            with_schema,
+            ColumnStatistics {
+                min_value: Precision::Absent,
+                max_value: Precision::Absent,
+                ..expected
+            }
+        );
+        assert_eq!(without_schema, ColumnStatistics::new_unknown());
+    }
+
+    /// Unpacking a dictionary into its values changes no value either, so the
+    /// values keep the dictionary's statistics, the bounds as values.
+    #[test]
+    fn test_project_statistics_cast_out_of_a_dictionary_into_its_values() {
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let as_dictionary = |value: &str| {
+            ScalarValue::Dictionary(
+                Box::new(DataType::UInt32),
+                Box::new(ScalarValue::Utf8(Some(value.to_string()))),
+            )
+        };
+        let stats = ColumnStatistics {
+            null_count: Precision::Inexact(2),
+            distinct_count: Precision::Exact(4),
+            min_value: Precision::Inexact(as_dictionary("a")),
+            max_value: Precision::Inexact(as_dictionary("d")),
+            sum_value: Precision::Absent,
+            byte_size: Precision::Exact(40),
+        };
+        let expected = ColumnStatistics {
+            null_count: Precision::Inexact(2),
+            distinct_count: Precision::Exact(4),
+            min_value: Precision::Inexact(ScalarValue::from("a")),
+            max_value: Precision::Inexact(ScalarValue::from("d")),
+            sum_value: Precision::Absent,
+            byte_size: Precision::Inexact(40),
+        };
+        let (with_schema, without_schema) =
+            cast_statistics(dictionary.clone(), DataType::Utf8, stats.clone());
+        assert_eq!(with_schema, expected);
+        assert_eq!(without_schema, expected);
+
+        let unbounded = ColumnStatistics {
+            min_value: Precision::Absent,
+            max_value: Precision::Absent,
+            ..stats
+        };
+        let (with_schema, _) = cast_statistics(dictionary, DataType::Utf8, unbounded);
+        assert_eq!(
+            with_schema,
+            ColumnStatistics {
+                min_value: Precision::Absent,
+                max_value: Precision::Absent,
+                ..expected
+            }
+        );
+    }
+
+    /// A cast that changes more than the encoding keeps nothing: a dictionary
+    /// into another value type, values into a dictionary of another value type,
+    /// and a dictionary into a dictionary of a narrower key, which a dictionary
+    /// of many values does not fit.
+    #[test]
+    fn test_project_statistics_other_dictionary_casts_keep_nothing() {
+        let dictionary = |key: DataType, values: DataType| {
+            DataType::Dictionary(Box::new(key), Box::new(values))
+        };
+        let stats = ColumnStatistics {
+            null_count: Precision::Exact(0),
+            distinct_count: Precision::Exact(300),
+            ..ColumnStatistics::new_unknown()
+        };
+        for (from, to) in [
+            (
+                dictionary(DataType::UInt32, DataType::Utf8),
+                DataType::LargeUtf8,
+            ),
+            (dictionary(DataType::Int32, DataType::Utf8), DataType::Int64),
+            (
+                DataType::Utf8,
+                dictionary(DataType::Int32, DataType::LargeUtf8),
+            ),
+            (
+                dictionary(DataType::Int32, DataType::Utf8),
+                dictionary(DataType::Int8, DataType::Utf8),
+            ),
+        ] {
+            let (with_schema, _) =
+                cast_statistics(from.clone(), to.clone(), stats.clone());
+            assert_eq!(
+                with_schema,
+                ColumnStatistics::new_unknown(),
+                "CAST from {from} to {to}"
+            );
+        }
+    }
+
+    /// Packing values into a dictionary fails on a batch with more distinct
+    /// values than the keys index, so the cast's statistics stay exact only
+    /// where the keys provably index every value, and are estimates elsewhere:
+    /// the optimizer must not answer a `COUNT` from them without running a cast
+    /// that fails. Unpacking a dictionary cannot fail.
+    #[test]
+    fn test_project_statistics_cast_into_a_dictionary_whose_keys_may_overflow() {
+        let dictionary = |key: DataType, values: DataType| {
+            DataType::Dictionary(Box::new(key), Box::new(values))
+        };
+        let stats = |distinct_count| ColumnStatistics {
+            null_count: Precision::Exact(0),
+            distinct_count,
+            ..ColumnStatistics::new_unknown()
+        };
+        let packed = |key: DataType,
+                      values: DataType,
+                      num_rows: Precision<usize>,
+                      distinct_count: Precision<usize>| {
+            let (with_schema, _) = cast_statistics_over_rows(
+                values.clone(),
+                dictionary(key, values),
+                num_rows,
+                stats(distinct_count),
+            );
+            (with_schema.null_count, with_schema.distinct_count)
+        };
+        let exact = Precision::Exact(0);
+        let estimated = Precision::Inexact(0);
+        for (key, values, num_rows, distinct_count, null_count) in [
+            // `Int8` keys index 128 values, which 129 rows can exceed.
+            (
+                DataType::Int8,
+                DataType::Utf8,
+                Precision::Exact(129),
+                Precision::Absent,
+                estimated,
+            ),
+            (
+                DataType::Int8,
+                DataType::Utf8,
+                Precision::Exact(128),
+                Precision::Absent,
+                exact,
+            ),
+            // An estimated row count proves nothing.
+            (
+                DataType::Int8,
+                DataType::Utf8,
+                Precision::Inexact(10),
+                Precision::Absent,
+                estimated,
+            ),
+            // An exact distinct count within the keys' range does.
+            (
+                DataType::UInt8,
+                DataType::Utf8,
+                Precision::Exact(1000),
+                Precision::Exact(256),
+                exact,
+            ),
+            (
+                DataType::UInt8,
+                DataType::Utf8,
+                Precision::Exact(1000),
+                Precision::Exact(257),
+                estimated,
+            ),
+            (
+                DataType::Int16,
+                DataType::Int64,
+                Precision::Exact(40_000),
+                Precision::Absent,
+                estimated,
+            ),
+            (
+                DataType::UInt16,
+                DataType::Int64,
+                Precision::Exact(40_000),
+                Precision::Absent,
+                exact,
+            ),
+            // 32-bit keys index every value of a `Utf8` or `Binary` array,
+            // whatever the row count...
+            (
+                DataType::Int32,
+                DataType::Utf8,
+                Precision::Absent,
+                Precision::Absent,
+                exact,
+            ),
+            (
+                DataType::UInt32,
+                DataType::Binary,
+                Precision::Inexact(10),
+                Precision::Absent,
+                exact,
+            ),
+            // ...but not of every array.
+            (
+                DataType::UInt32,
+                DataType::Utf8View,
+                Precision::Inexact(10),
+                Precision::Absent,
+                estimated,
+            ),
+            (
+                DataType::Int32,
+                DataType::LargeUtf8,
+                Precision::Absent,
+                Precision::Absent,
+                estimated,
+            ),
+            // 64-bit keys index every value a batch can hold.
+            (
+                DataType::Int64,
+                DataType::LargeUtf8,
+                Precision::Absent,
+                Precision::Absent,
+                exact,
+            ),
+            (
+                DataType::UInt64,
+                DataType::Utf8View,
+                Precision::Absent,
+                Precision::Absent,
+                exact,
+            ),
+        ] {
+            let case = format!(
+                "CAST from {values} to {}, {num_rows:?} rows, {distinct_count:?} distinct",
+                dictionary(key.clone(), values.clone())
+            );
+            let expected_distinct_count = if null_count == estimated {
+                distinct_count.to_inexact()
+            } else {
+                distinct_count
+            };
+            assert_eq!(
+                packed(key, values, num_rows, distinct_count),
+                (null_count, expected_distinct_count),
+                "{case}"
+            );
+        }
+
+        let (unpacked, _) = cast_statistics_over_rows(
+            dictionary(DataType::Int8, DataType::Utf8),
+            DataType::Utf8,
+            Precision::Absent,
+            stats(Precision::Exact(3)),
+        );
+        assert_eq!(unpacked.null_count, Precision::Exact(0));
+        assert_eq!(unpacked.distinct_count, Precision::Exact(3));
+    }
+
     #[test]
     fn test_project_statistics_non_monotonic_cast() {
         let input_schema = Schema::new(vec![Field::new("a", DataType::Utf8, false)]);
@@ -2543,8 +3053,12 @@ pub(crate) mod tests {
                         target.clone(),
                         None,
                     );
-                    let output =
-                        project_column_statistics_through_expr(&expr, &[input], None);
+                    let output = project_column_statistics_through_expr(
+                        &expr,
+                        &[input],
+                        &Absent,
+                        None,
+                    );
                     assert_eq!(
                         output,
                         ColumnStatistics {
@@ -2782,6 +3296,44 @@ pub(crate) mod tests {
         };
 
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_stats_projection_sums_per_column_byte_size() {
+        // Wide source: [c_id Int32, c_state Utf8 (narrow), c_data Utf8 (fat)].
+        let schema = Schema::new(vec![
+            Field::new("c_id", DataType::Int32, false),
+            Field::new("c_state", DataType::Utf8, false),
+            Field::new("c_data", DataType::Utf8, false),
+        ]);
+        let source = Statistics {
+            num_rows: Precision::Exact(1_000_000),
+            total_byte_size: Precision::Exact(744_000_000), // full row incl. c_data
+            column_statistics: vec![
+                ColumnStatistics::new_unknown()
+                    .with_byte_size(Precision::Exact(4_000_000)),
+                ColumnStatistics::new_unknown()
+                    .with_byte_size(Precision::Exact(6_000_000)),
+                ColumnStatistics::new_unknown()
+                    .with_byte_size(Precision::Exact(734_000_000)),
+            ],
+        };
+        // Project [c_id, c_state] (drop the fat c_data column).
+        let projection = ProjectionExprs::new(vec![
+            ProjectionExpr {
+                expr: Arc::new(Column::new("c_id", 0)),
+                alias: "c_id".to_string(),
+            },
+            ProjectionExpr {
+                expr: Arc::new(Column::new("c_state", 1)),
+                alias: "c_state".to_string(),
+            },
+        ]);
+        let result = projection
+            .project_statistics(source, &projection.project_schema(&schema).unwrap())
+            .unwrap();
+        // Sum of the two surviving columns' byte_size, not the 744MB full row.
+        assert_eq!(result.total_byte_size, Precision::Exact(10_000_000));
     }
 
     // Tests for Projection struct
@@ -3323,6 +3875,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_project_statistics_column_index_beyond_input_stats() -> Result<()> {
+        // File-level statistics only cover the three file columns.
+        let input_stats = get_stats();
+        assert_eq!(input_stats.column_statistics.len(), 3);
+
+        // The table schema additionally exposes a metadata column at index 3.
+        let table_schema = Schema::new(vec![
+            Field::new("col0", DataType::Int64, false),
+            Field::new("col1", DataType::Utf8, false),
+            Field::new("col2", DataType::Float32, false),
+            Field::new("_location", DataType::Utf8, true),
+        ]);
+
+        // SELECT col0, _location — the metadata column (index 3) is beyond the
+        // input statistics width (3).
+        let projection = ProjectionExprs::new(vec![
+            ProjectionExpr {
+                expr: Arc::new(Column::new("col0", 0)),
+                alias: "col0".to_string(),
+            },
+            ProjectionExpr {
+                expr: Arc::new(Column::new("_location", 3)),
+                alias: "_location".to_string(),
+            },
+        ]);
+
+        let output_stats = projection.project_statistics(
+            input_stats,
+            &projection.project_schema(&table_schema)?,
+        )?;
+
+        assert_eq!(output_stats.num_rows, Precision::Exact(5));
+        assert_eq!(output_stats.column_statistics.len(), 2);
+
+        // col0 keeps its known statistics.
+        assert_eq!(
+            output_stats.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::Int64(Some(21)))
+        );
+
+        // The metadata column has no upstream statistics -> unknown, not a panic.
+        assert_eq!(
+            output_stats.column_statistics[1],
+            ColumnStatistics::new_unknown()
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn test_project_statistics_with_same_type_cast_is_exact_passthrough() -> Result<()> {
         // A cast to the column's own `DataType` (e.g. one that only re-stamps
         // nullability via `CastExpr::new_with_target_field`, as `UnionExec`/
@@ -3378,6 +3980,47 @@ pub(crate) mod tests {
         assert_eq!(
             output_stats.column_statistics[0].max_value,
             Precision::Exact(ScalarValue::Int32(Some(21)))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_statistics_modulo_distinct_count() -> Result<()> {
+        let input_stats = get_stats();
+        let input_schema = get_schema();
+
+        // SELECT mod(col0, 10) AS bucket
+        //
+        // col0 is Int64 with distinct_count=Exact(5). A `mod(_, 10)` result has
+        // at most 10 distinct values, so the projected column reports
+        // distinct_count = Inexact(10) instead of the Absent it would otherwise
+        // get for an arbitrary scalar function. Keeping an NDV on modulo join
+        // keys stops join planning from falling back to row counts.
+        let mod_udf = Arc::new(ScalarUDF::new_from_impl(ModUdf::new()));
+        let mod_expr = Arc::new(ScalarFunctionExpr::try_new(
+            mod_udf,
+            vec![
+                Arc::new(Column::new("col0", 0)),
+                Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
+            ],
+            &input_schema,
+            Arc::new(ConfigOptions::default()),
+        )?) as PhysicalExprRef;
+
+        let projection = ProjectionExprs::new(vec![ProjectionExpr {
+            expr: mod_expr,
+            alias: "bucket".to_string(),
+        }]);
+
+        let output_stats = projection.project_statistics(
+            input_stats,
+            &projection.project_schema(&input_schema)?,
+        )?;
+
+        assert_eq!(
+            output_stats.column_statistics[0].distinct_count,
+            Precision::Inexact(10)
         );
 
         Ok(())

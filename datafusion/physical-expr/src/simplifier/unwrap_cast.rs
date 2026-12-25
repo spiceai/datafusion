@@ -23,7 +23,9 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Schema};
 use datafusion_common::{Result, ScalarValue, internal_err, tree_node::Transformed};
 use datafusion_expr::Operator;
-use datafusion_expr_common::casts::{CastPredicatePreimage, cast_predicate_preimage};
+use datafusion_expr_common::casts::{
+    CastPredicatePreimage, admitted_cast_can_overflow, cast_predicate_preimage,
+};
 
 use crate::PhysicalExpr;
 use crate::expressions::{
@@ -51,7 +53,7 @@ fn try_unwrap_cast_binary(
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     // Case 1: cast(left_expr) op literal
     if let (Some((inner_expr, cast_type)), Some(literal)) = (
-        extract_cast_info(binary.left()),
+        extract_cast_info(binary.left(), schema)?,
         binary.right().downcast_ref::<Literal>(),
     ) && binary.op().supports_propagation()
         && let Some(unwrapped) = try_unwrap_cast_comparison(
@@ -68,7 +70,7 @@ fn try_unwrap_cast_binary(
     // Case 2: literal op cast(right_expr)
     if let (Some(literal), Some((inner_expr, cast_type))) = (
         binary.left().downcast_ref::<Literal>(),
-        extract_cast_info(binary.right()),
+        extract_cast_info(binary.right(), schema)?,
     ) {
         // For literal op cast(expr), we need to swap the operator
         if let Some(swapped_op) = binary.op().swap()
@@ -90,20 +92,29 @@ fn try_unwrap_cast_binary(
     Ok(None)
 }
 
-/// Extract cast information from a physical expression
-///
-/// If the expression is a CAST(expr, datatype) or TRY_CAST(expr, datatype),
-/// returns Some((inner_expr, target_datatype)). Otherwise returns None.
-fn extract_cast_info(
-    expr: &Arc<dyn PhysicalExpr>,
-) -> Option<(&Arc<dyn PhysicalExpr>, &DataType)> {
+/// Returns the input and target type of a CAST, or of a TRY_CAST that cannot
+/// overflow: an overflow is NULL, which a comparison without the cast is not.
+fn extract_cast_info<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> Result<Option<(&'a Arc<dyn PhysicalExpr>, &'a DataType)>> {
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
-        Some((cast.expr(), cast.cast_type()))
-    } else if let Some(try_cast) = expr.downcast_ref::<TryCastExpr>() {
-        Some((try_cast.expr(), try_cast.cast_type()))
-    } else {
-        None
+        // A safe cast gives NULL on overflow, as a TRY_CAST does.
+        let source_type = cast.expr().data_type(schema)?;
+        if cast.cast_options().safe
+            && admitted_cast_can_overflow(&source_type, cast.cast_type())
+        {
+            return Ok(None);
+        }
+        return Ok(Some((cast.expr(), cast.cast_type())));
     }
+    if let Some(try_cast) = expr.downcast_ref::<TryCastExpr>() {
+        let source_type = try_cast.expr().data_type(schema)?;
+        if !admitted_cast_can_overflow(&source_type, try_cast.cast_type()) {
+            return Ok(Some((try_cast.expr(), try_cast.cast_type())));
+        }
+    }
+    Ok(None)
 }
 
 /// Try to unwrap a cast in comparison by moving the cast to the literal
@@ -200,7 +211,7 @@ fn binary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expressions::col;
+    use crate::expressions::{Column, col};
     use arrow::datatypes::{Field, TimeUnit};
     use datafusion_common::tree_node::TreeNode;
 
@@ -682,6 +693,72 @@ mod tests {
     }
 
     #[test]
+    fn test_not_unwrap_decimal_scale_narrowing() {
+        // A Decimal128(15, 2) column cast to an integer, or to a decimal of a
+        // smaller scale, maps many values to one; the comparison keeps the cast
+        // (apache/datafusion#23095).
+        let schema = Schema::new(vec![Field::new(
+            "price",
+            DataType::Decimal128(15, 2),
+            false,
+        )]);
+        let narrowing: Vec<(DataType, ScalarValue)> = vec![
+            (DataType::Int64, ScalarValue::Int64(Some(173665))),
+            (DataType::Int32, ScalarValue::Int32(Some(173665))),
+            (
+                DataType::Decimal128(15, 0),
+                ScalarValue::Decimal128(Some(173665), 15, 0),
+            ),
+            (
+                DataType::Decimal128(15, 1),
+                ScalarValue::Decimal128(Some(1736655), 15, 1),
+            ),
+        ];
+        for (cast_type, literal) in narrowing {
+            for op in [Operator::Eq, Operator::Lt, Operator::LtEq, Operator::Gt] {
+                let cast_expr = Arc::new(CastExpr::new(
+                    col("price", &schema).unwrap(),
+                    cast_type.clone(),
+                    None,
+                ));
+                let binary_expr =
+                    Arc::new(BinaryExpr::new(cast_expr, op, lit(literal.clone())));
+                let result = unwrap_cast_in_comparison(binary_expr, &schema).unwrap();
+                assert!(
+                    !result.transformed,
+                    "CAST(price AS {cast_type}) {op} {literal} must keep its cast"
+                );
+            }
+        }
+
+        // The widening direction still unwraps: 173665.2900 at scale 4 is
+        // exactly 173665.29 at scale 2.
+        let cast_expr = Arc::new(CastExpr::new(
+            col("price", &schema).unwrap(),
+            DataType::Decimal128(20, 4),
+            None,
+        ));
+        let binary_expr = Arc::new(BinaryExpr::new(
+            cast_expr,
+            Operator::Eq,
+            lit(ScalarValue::Decimal128(Some(1736652900), 20, 4)),
+        ));
+        let result = unwrap_cast_in_comparison(binary_expr, &schema).unwrap();
+        assert!(result.transformed);
+        let unwrapped = result.data.downcast_ref::<BinaryExpr>().unwrap();
+        assert_eq!(
+            unwrapped.left().downcast_ref::<Column>().unwrap().name(),
+            "price",
+            "the cast comes off the column"
+        );
+        assert_eq!(unwrapped.op(), &Operator::Eq);
+        assert_eq!(
+            unwrapped.right().downcast_ref::<Literal>().unwrap().value(),
+            &ScalarValue::Decimal128(Some(17366529), 15, 2)
+        );
+    }
+
+    #[test]
     fn test_unwrap_cast_with_null_literals() {
         // Test with NULL literals to ensure they're handled correctly
         let schema = Schema::new(vec![Field::new("int_col", DataType::Int32, true)]);
@@ -930,14 +1007,15 @@ mod tests {
             }
         }
 
-        let try_cast_expr = Arc::new(TryCastExpr::new(
+        let cast_expr = Arc::new(CastExpr::new(
             col("ts", &schema).unwrap(),
             DataType::Timestamp(TimeUnit::Nanosecond, None),
+            None,
         ));
         assert_timestamp_widening_rewrite(
             &schema,
             Arc::new(BinaryExpr::new(
-                try_cast_expr,
+                cast_expr,
                 Operator::GtEq,
                 lit(ScalarValue::TimestampNanosecond(Some(123_456_789), None)),
             )),
@@ -956,6 +1034,55 @@ mod tests {
         )
         .unwrap();
         assert!(!result.transformed);
+    }
+
+    /// A TRY_CAST is NULL for a value that overflows, and the comparison without
+    /// the cast would be TRUE or FALSE, so the cast stays.
+    #[test]
+    fn test_no_unwrap_try_cast_that_can_overflow() {
+        let schema = Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new("i", DataType::Int32, true),
+        ]);
+        let ts_literal = lit(ScalarValue::TimestampNanosecond(Some(1_000_000), None));
+        let ts_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let decimal = |precision| {
+            (
+                "i",
+                DataType::Decimal128(precision, 0),
+                lit(ScalarValue::Decimal128(Some(1), precision, 0)),
+            )
+        };
+        for ((column, target, literal), unwraps) in [
+            (("ts", ts_type, ts_literal), false),
+            (decimal(3), false),
+            (decimal(10), true),
+        ] {
+            for op in [Operator::Gt, Operator::NotEq] {
+                for (literal_left, safe_cast) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let input = col(column, &schema).unwrap();
+                    let cast: Arc<dyn PhysicalExpr> = if safe_cast {
+                        let options = arrow::compute::CastOptions {
+                            safe: true,
+                            ..Default::default()
+                        };
+                        Arc::new(CastExpr::new(input, target.clone(), Some(options)))
+                    } else {
+                        Arc::new(TryCastExpr::new(input, target.clone()))
+                    };
+                    let (left, right) = if literal_left {
+                        (Arc::clone(&literal), cast)
+                    } else {
+                        (cast, Arc::clone(&literal))
+                    };
+                    let expr = Arc::new(BinaryExpr::new(left, op, right));
+                    let result = unwrap_cast_in_comparison(expr, &schema).unwrap();
+                    assert_eq!(result.transformed, unwraps, "{}", result.data);
+                }
+            }
+        }
     }
 
     #[test]
@@ -980,16 +1107,17 @@ mod tests {
             assert_timestamp_widening_rewrite(&schema, binary_expr, expected_op, 124);
         }
 
-        let try_cast_expr = Arc::new(TryCastExpr::new(
+        let cast_expr = Arc::new(CastExpr::new(
             col("ts", &schema).unwrap(),
             DataType::Timestamp(TimeUnit::Nanosecond, None),
+            None,
         ));
         assert_timestamp_widening_rewrite(
             &schema,
             Arc::new(BinaryExpr::new(
                 lit(ScalarValue::TimestampNanosecond(Some(-123_456_789), None)),
                 Operator::GtEq,
-                try_cast_expr,
+                cast_expr,
             )),
             Operator::Lt,
             -123,
@@ -1092,6 +1220,53 @@ mod tests {
             gte_literal.value(),
             &ScalarValue::TimestampNanosecond(Some(1_000_000_000), None)
         );
+    }
+
+    #[test]
+    fn test_unwrap_timestamp_rounds_literal_by_operator() {
+        let schema = Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+        let ts: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            col("ts", &schema).unwrap(),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            None,
+        ));
+        let literal = lit(ScalarValue::TimestampNanosecond(Some(1_600_000), None));
+
+        for (op, swapped, rounded) in [
+            (Operator::Lt, Operator::Gt, Some(2)),
+            (Operator::GtEq, Operator::LtEq, Some(2)),
+            // No value lies between the literal and the next millisecond, so
+            // `<=` and `>` also round up, as `<` and `>=`.
+            (Operator::LtEq, Operator::GtEq, Some(2)),
+            (Operator::Gt, Operator::Lt, Some(2)),
+            (Operator::Eq, Operator::Eq, None),
+        ] {
+            let rounded_op = match op {
+                Operator::LtEq => Operator::Lt,
+                Operator::Gt => Operator::GtEq,
+                op => op,
+            };
+            for expr in [
+                BinaryExpr::new(Arc::clone(&ts), op, Arc::clone(&literal)),
+                BinaryExpr::new(Arc::clone(&literal), swapped, Arc::clone(&ts)),
+            ] {
+                let result = unwrap_cast_in_comparison(Arc::new(expr), &schema).unwrap();
+                assert_eq!(result.transformed, rounded.is_some());
+                if result.transformed {
+                    let expected = lit(ScalarValue::TimestampMillisecond(rounded, None));
+                    let expected = BinaryExpr::new(
+                        col("ts", &schema).unwrap(),
+                        rounded_op,
+                        expected,
+                    );
+                    assert_eq!(result.data.downcast_ref(), Some(&expected));
+                }
+            }
+        }
     }
 
     #[test]
