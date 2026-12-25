@@ -906,3 +906,476 @@ drop table floats;
 #####
 # End of lookup table CASE tests
 #####
+
+# A condition or result of a boolean CASE that can fail is only evaluated for
+# the rows that reach it.
+statement ok
+CREATE TABLE guarded_cast(s VARCHAR) AS VALUES ('1'), ('abc'), ('2'), (NULL);
+
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE false END;
+----
+1
+2
+
+query TBBB rowsort
+SELECT s,
+  CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE true END,
+  CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE NULL END,
+  CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 END
+FROM guarded_cast;
+----
+1 true true true
+2 true true true
+NULL true NULL NULL
+abc true NULL NULL
+
+# The ELSE
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[a-z]+$' THEN false ELSE CAST(s AS INT) > 0 END;
+----
+1
+2
+
+# A later WHEN
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[a-z]+$' THEN false
+           WHEN CAST(s AS INT) > 0 THEN true ELSE false END;
+----
+1
+2
+
+# More than two WHENs
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[a-z]+$' THEN false
+           WHEN CAST(s AS INT) = 1 THEN false
+           WHEN CAST(s AS INT) = 2 THEN true ELSE false END;
+----
+2
+
+# A nested CASE
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s IS NOT NULL
+           THEN CASE WHEN s <> 'abc' THEN CAST(s AS INT) > 1 ELSE false END
+           ELSE true END;
+----
+2
+NULL
+
+# A nested CASE in a WHEN
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN CASE WHEN s <> 'abc' THEN CAST(s AS INT) > 1 ELSE false END
+           THEN CAST(s AS INT) < 5 ELSE false END;
+----
+2
+
+# A row that reaches the cast still raises its error
+query error Cannot cast string 'abc' to value of Int32 type
+SELECT CASE WHEN s ~ '^[a-z]+$' THEN CAST(s AS INT) > 0 ELSE false END
+FROM guarded_cast;
+
+statement ok
+CREATE TABLE guarded(n INT, p DECIMAL(12, 2)) AS VALUES (2, 1.00), (0, 3000000000.00), (NULL, NULL);
+
+query I
+SELECT n FROM guarded WHERE CASE WHEN n <> 0 THEN 10 / n = 5 ELSE false END;
+----
+2
+
+query IB rowsort
+SELECT n, CASE WHEN n <> 0 THEN CAST(p AS INT) = 1 ELSE false END FROM guarded;
+----
+0 false
+2 true
+NULL false
+
+# The guard is a filter of its own, so it can be pushed down and prune
+query TT
+EXPLAIN SELECT n FROM guarded WHERE CASE WHEN n > 0 THEN 10 / n = 5 ELSE false END;
+----
+logical_plan
+01)Projection: guarded.n
+02)--Filter: __common_expr_3 AND CASE __common_expr_3 WHEN Boolean(true) THEN Int64(10) / CAST(guarded.n AS Int64) = Int64(5) ELSE __common_expr_3 END
+03)----Projection: (guarded.n > Int32(0)) IS NOT DISTINCT FROM Boolean(true) AS __common_expr_3, guarded.n
+04)------TableScan: guarded projection=[n]
+physical_plan
+01)FilterExec: __common_expr_3@0 AND CASE __common_expr_3@0 WHEN true THEN 10 / CAST(n@1 AS Int64) = 5 ELSE __common_expr_3@0 END, projection=[n@1]
+02)--ProjectionExec: expr=[(n@0 > 0) IS NOT DISTINCT FROM true as __common_expr_3, n@0 as n]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A cast that a simplification removes needs no guard
+query TT
+EXPLAIN SELECT n FROM guarded WHERE CASE WHEN n > 0 THEN CAST(n AS SMALLINT) = 2 ELSE false END;
+----
+logical_plan
+01)Filter: (guarded.n > Int32(0)) IS NOT DISTINCT FROM Boolean(true) AND guarded.n = Int32(2)
+02)--TableScan: guarded projection=[n]
+physical_plan
+01)FilterExec: (n@0 > 0) IS NOT DISTINCT FROM true AND n@0 = 2
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A condition that is true for all rows needs no guard
+query TT
+EXPLAIN SELECT n FROM guarded WHERE CASE WHEN n = NULL THEN false ELSE -n < 0 END;
+----
+logical_plan
+01)Filter: (- guarded.n) < Int32(0)
+02)--TableScan: guarded projection=[n]
+physical_plan
+01)FilterExec: (- n@0) < 0
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A cast of a constant that fails, in a part that a simplification drops
+query B
+SELECT CASE WHEN NULL THEN CAST(CASE WHEN (n = NULL) IS UNKNOWN THEN 'abc' ELSE CAST(n AS VARCHAR) END AS BIGINT) = 1 ELSE false END
+FROM (VALUES (1), (2)) t(n);
+----
+false
+false
+
+query B
+SELECT false AND CASE WHEN n > 0 THEN arrow_cast('abc', 'Int64') = 1 ELSE false END
+FROM (VALUES (1), (2)) t(n);
+----
+false
+false
+
+query B
+SELECT CASE WHEN n IS TRUE THEN true WHEN n IS TRUE THEN arrow_cast('abc', 'Int64') = 1 ELSE false END
+FROM (VALUES (true), (false)) t(n);
+----
+true
+false
+
+# A result that cannot fail is a plain condition
+query TT
+EXPLAIN SELECT n FROM guarded WHERE CASE WHEN n > 0 THEN p = 1 ELSE false END;
+----
+logical_plan
+01)Projection: guarded.n
+02)--Filter: (guarded.n > Int32(0)) IS NOT DISTINCT FROM Boolean(true) AND guarded.p = Decimal128(1.00,12,2)
+03)----TableScan: guarded projection=[n, p]
+physical_plan
+01)FilterExec: (n@0 > 0) IS NOT DISTINCT FROM true AND p@1 = 1.00, projection=[n@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A result that cannot fail stays outside, where it can contradict the condition
+query TT
+EXPLAIN FORMAT INDENT SELECT v FROM (VALUES ('number', '1'), ('text', 'abc')) t(kind, v)
+WHERE CASE WHEN kind = 'number' THEN CAST(v AS INT) <> 5 AND kind = 'text' ELSE false END;
+----
+logical_plan EmptyRelation: rows=0
+physical_plan EmptyExec
+
+# No row passes a CASE without a true result, so nothing else in the condition is evaluated
+statement ok
+CREATE TABLE case_never_true(ok BOOLEAN, n INT) AS VALUES (true, 2), (false, 0), (NULL, NULL);
+
+query II rowsort
+SELECT l.n, r.n FROM case_never_true l LEFT JOIN case_never_true r
+ON CASE WHEN l.ok THEN l.n = r.n WHEN r.n <> 0 THEN 10 / r.n > l.n ELSE false END
+AND CASE WHEN l.n = 0 THEN false WHEN 10 / l.n > 0 THEN false WHEN l.n <> 0 THEN false END;
+----
+0 NULL
+2 NULL
+NULL NULL
+
+statement ok
+DROP TABLE case_never_true;
+
+# The logical and the physical planner agree on whether a guard is nullable
+query BI rowsort
+SELECT v, count(*) FROM (
+  SELECT (b IS NOT NULL) AND CASE WHEN a IS NOT NULL AND s IS NOT NULL THEN CAST(s AS BOOLEAN) ELSE false END AS v
+  FROM (VALUES (true, 1, 'true'), (true, 0, 'false'), (true, 1, NULL), (NULL, NULL, 'true')) t(b, a, s)
+) u GROUP BY v;
+----
+false 3
+true 1
+
+# A comparison of such a CASE with a boolean is a sort key, also if the ELSE repeats the WHEN
+query II rowsort
+SELECT id, row_number() OVER (PARTITION BY (CASE WHEN a THEN CAST(s AS INT) = 1 ELSE a END) > false ORDER BY id)
+FROM (VALUES (1, true, '1'), (2, false, '2'), (3, false, 'abc')) t(id, a, s);
+----
+1 1
+2 1
+3 2
+
+query II rowsort
+SELECT id, row_number() OVER (PARTITION BY (CASE WHEN random() = 2 THEN id > 1 ELSE false END) > false ORDER BY id)
+FROM (VALUES (1), (2), (3)) t(id);
+----
+1 1
+2 2
+3 3
+
+# An aggregate over a condition that the logical plan calls not nullable and the physical
+# plan nullable
+statement ok
+CREATE TABLE guarded_flags(a BOOLEAN, s VARCHAR, n INT) AS VALUES (true, '1', 2), (false, '1', 0), (NULL, '1', 0);
+
+query IIII
+SELECT
+  count(*) FILTER (WHERE CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE false END),
+  sum(CASE WHEN CASE WHEN a IS UNKNOWN THEN false WHEN a IS NOT FALSE THEN 10 / n = 5 ELSE false END THEN n ELSE 1 END),
+  sum(CASE WHEN CASE WHEN NOT (a IS NOT TRUE) THEN 10 / n = 5 ELSE false END THEN n ELSE 1 END),
+  count(*)
+FROM guarded_flags;
+----
+1 4 4 3
+
+query BI rowsort
+SELECT CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE false END AS k, count(*) FROM guarded_flags
+GROUP BY CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE false END;
+----
+false 2
+true 1
+
+query I
+SELECT count(*) FILTER (WHERE
+  CASE WHEN CASE WHEN a IS NOT NULL AND s IS NOT NULL THEN CAST(s AS INT) ELSE 0 END > 0 THEN -n = -2 ELSE false END)
+FROM guarded_flags;
+----
+1
+
+statement ok
+DROP TABLE guarded_flags;
+
+# The same without a guard, since no result can fail or a condition has a CASE
+statement ok
+CREATE TABLE unguarded_flags(a BOOLEAN, s VARCHAR, n INT, b BOOLEAN) AS VALUES (true, '1', 2, false), (NULL, NULL, 2, true);
+
+query II
+SELECT
+  count(*) FILTER (WHERE CASE WHEN a IS TRUE AND n IS DISTINCT FROM 1 THEN a ELSE b END),
+  count(*)
+FROM unguarded_flags;
+----
+2 2
+
+query II
+SELECT
+  count(*) FILTER (WHERE
+    CASE WHEN CASE WHEN a IS NOT NULL AND s IS NOT NULL THEN CAST(s AS INT) ELSE 0 END > 0 AND n IS DISTINCT FROM 1
+    THEN 10 / n = 5 ELSE b END),
+  count(*)
+FROM unguarded_flags;
+----
+2 2
+
+# An aggregate that needs a condition such as IS TRUE more than once, with and without a guard
+query III
+SELECT
+  count(*) FILTER (WHERE CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE b END),
+  sum(n) FILTER (WHERE a IS TRUE AND 10 / n = 5),
+  count(*) FILTER (WHERE a IS TRUE)
+FROM unguarded_flags;
+----
+2 2 1
+
+query I
+SELECT count(*) FILTER (WHERE CASE WHEN a IS TRUE THEN a IS TRUE OR 10 / n = 5 ELSE false END) FROM unguarded_flags;
+----
+1
+
+statement ok
+DROP TABLE unguarded_flags;
+
+# A date outside of the range of a calendar has no text
+query B
+SELECT CASE WHEN ok THEN CAST(d AS VARCHAR) LIKE '1970%' ELSE false END
+FROM (VALUES (true, CAST(CAST(0 AS INT) AS DATE)), (false, CAST(CAST(2147483647 AS INT) AS DATE))) t(ok, d);
+----
+true
+false
+
+query BB
+SELECT CASE ok WHEN true THEN CAST(d AS VARCHAR) LIKE '1970%' ELSE ok END AS x,
+  CASE ok WHEN true THEN TRY_CAST(d AS VARCHAR) LIKE '1970%' ELSE ok END AS y
+FROM (SELECT coalesce(ok, false) AS ok, d
+  FROM (VALUES (true, CAST(CAST(0 AS INT) AS DATE)), (false, CAST(CAST(2147483647 AS INT) AS DATE))) t(ok, d));
+----
+true true
+false false
+
+# A field of a struct
+statement ok
+CREATE TABLE guarded_struct AS SELECT s = '1' AS ok, named_struct('v', s) AS u FROM guarded_cast;
+
+query B
+SELECT ok FROM guarded_struct WHERE CASE WHEN ok THEN CAST(u['v'] AS INT) = 1 ELSE false END;
+----
+true
+
+statement ok
+DROP TABLE guarded_struct;
+
+# The column of a UNION stays not nullable
+query BI rowsort
+SELECT v, count(*) FROM (
+  SELECT CASE WHEN n <> 0 THEN 10 / n = 5 ELSE false END AS v FROM (VALUES (2), (0)) t(n)
+  UNION ALL SELECT false
+) u GROUP BY v;
+----
+false 2
+true 1
+
+statement ok
+CREATE TABLE case_outer(k INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE case_inner(k INT, v INT) AS VALUES (1, 10), (1, NULL), (2, NULL), (NULL, 20);
+
+# A subquery in a CASE is decorrelated
+query I
+SELECT k FROM case_outer
+WHERE CASE WHEN k > 0 THEN k NOT IN (SELECT k FROM case_inner) ELSE false END;
+----
+
+query I
+SELECT k FROM case_outer
+WHERE CASE WHEN k > 0 THEN k IN (SELECT max(k) FROM case_inner) ELSE false END;
+----
+2
+
+query I rowsort
+SELECT k FROM case_outer o
+WHERE CASE WHEN k > 0 THEN k IN (SELECT max(i.k) AS m FROM case_inner i WHERE i.k = o.k) ELSE false END;
+----
+1
+2
+
+query I
+SELECT n FROM guarded
+WHERE CASE WHEN n <> 0 THEN 10 / n IN (SELECT v / 2 FROM case_inner) ELSE false END;
+----
+2
+
+query I
+SELECT n FROM guarded
+WHERE CASE WHEN n <> 0 THEN 10 / n > ANY (SELECT k FROM case_inner) ELSE false END;
+----
+2
+
+# A correlated predicate in a CASE is decorrelated
+query II rowsort
+SELECT k, (SELECT count(*) FROM case_inner i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END)
+FROM case_outer o;
+----
+1 1
+2 0
+3 0
+NULL 0
+
+query I rowsort
+SELECT k FROM case_outer o
+WHERE EXISTS (
+  SELECT count(*) FROM case_inner i
+  WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END HAVING count(*) = 0
+);
+----
+2
+3
+NULL
+
+# A CASE whose results are all false is false, also beside a correlated predicate
+query II rowsort
+SELECT k, (
+  SELECT count(*) FROM case_inner i
+  WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END
+    AND CASE WHEN i.v = 0 THEN false WHEN 10 / i.v > 4 THEN false WHEN i.k > 0 THEN false ELSE false END
+)
+FROM case_outer o;
+----
+1 0
+2 0
+3 0
+NULL 0
+
+# A CASE over two relations is a join condition
+query II
+SELECT g.n, i.k FROM guarded g JOIN case_inner i
+ON CASE WHEN g.n <> 0 THEN 10 / g.n = i.v / 2 ELSE false END;
+----
+2 1
+
+# Above an outer join the results stay bare, so that a CASE that rejects NULLs
+# turns it into an inner join
+query TT
+EXPLAIN SELECT o.k, g.n FROM case_outer o LEFT JOIN guarded g ON o.k = g.n
+WHERE CASE WHEN g.n > 0 THEN 10 / g.n > 4 ELSE false END;
+----
+logical_plan
+01)Inner Join: o.k = g.n
+02)--SubqueryAlias: o
+03)----Filter: (case_outer.k > Int32(0)) IS NOT DISTINCT FROM Boolean(true) AND Int64(10) / CAST(case_outer.k AS Int64) > Int64(4)
+04)------TableScan: case_outer projection=[k]
+05)--SubqueryAlias: g
+06)----Filter: (guarded.n > Int32(0)) IS NOT DISTINCT FROM Boolean(true) AND Int64(10) / CAST(guarded.n AS Int64) > Int64(4)
+07)------TableScan: guarded projection=[n]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(k@0, n@0)]
+02)--FilterExec: (k@0 > 0) IS NOT DISTINCT FROM true AND 10 / CAST(k@0 AS Int64) > 4
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)----FilterExec: (n@0 > 0) IS NOT DISTINCT FROM true AND 10 / CAST(n@0 AS Int64) > 4
+06)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A CASE that accepts NULLs keeps the outer join
+query II rowsort
+SELECT o.k, g.n FROM case_outer o LEFT JOIN guarded g ON o.k = g.n
+WHERE CASE WHEN g.n > 0 THEN 10 / g.n > 5 ELSE true END;
+----
+1 NULL
+3 NULL
+NULL NULL
+
+# A negation, a cast of binary data to text and a cast to a dictionary can fail
+query I
+SELECT id FROM (VALUES (1, CAST(-5 AS INT)), (2, CAST(-2147483648 AS INT))) t(id, n)
+WHERE CASE WHEN n > -10 THEN -n = 5 ELSE false END;
+----
+1
+
+query I
+SELECT id FROM (VALUES (1, true, X'61'), (2, false, X'ff')) t(id, ok, b)
+WHERE CASE WHEN ok THEN CAST(b AS VARCHAR) = 'a' ELSE false END;
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT v, CAST(v AS VARCHAR) AS s FROM generate_series(1, 300) g(v)) t
+WHERE CASE WHEN v <= 100 THEN arrow_cast(s, 'Dictionary(Int8, Utf8)') LIKE '%7' ELSE false END;
+----
+10
+
+# A CASE with more than three WHENs has no guards
+query TT
+EXPLAIN SELECT n FROM guarded
+WHERE CASE WHEN n = 0 THEN false WHEN n = 7 THEN false WHEN n = 8 THEN false WHEN 10 / n = 5 THEN true ELSE false END;
+----
+logical_plan
+01)Filter: (Int64(10) / CAST(guarded.n AS Int64) = Int64(5)) IS NOT DISTINCT FROM Boolean(true) AND (guarded.n = Int32(0)) IS DISTINCT FROM Boolean(true) AND (guarded.n = Int32(7)) IS DISTINCT FROM Boolean(true) AND (guarded.n = Int32(8)) IS DISTINCT FROM Boolean(true)
+02)--TableScan: guarded projection=[n]
+physical_plan
+01)FilterExec: (10 / CAST(n@0 AS Int64) = 5) IS NOT DISTINCT FROM true AND (n@0 = 0) IS DISTINCT FROM true AND (n@0 = 7) IS DISTINCT FROM true AND (n@0 = 8) IS DISTINCT FROM true
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE guarded_cast;
+
+statement ok
+DROP TABLE guarded;
+
+statement ok
+DROP TABLE case_outer;
+
+statement ok
+DROP TABLE case_inner;

@@ -135,6 +135,18 @@ impl SimplifyExpressions {
             simplifier
         };
 
+        // `eliminate_outer_join` does not see through a guard that the filter rejects
+        // NULLs
+        let above_outer_join = plan.inputs().iter().try_fold(false, |found, input| {
+            Ok::<_, DataFusionError>(
+                found
+                    || input.exists(|plan| {
+                        Ok(matches!(plan, LogicalPlan::Join(join) if join.join_type.is_outer()))
+                    })?,
+            )
+        })?;
+        let simplifier = simplifier.with_case_guards(!above_outer_join);
+
         // Preserve expression names to avoid changing the schema of the plan.
         let name_preserver = NamePreserver::new(&plan);
         let mut rewrite_expr = |expr: Expr| {

@@ -40,6 +40,11 @@ use datafusion_expr::{
 
 const CSE_PREFIX: &str = "__common_expr";
 
+/// Whether this rule added `column` to hold the value of a common subexpression.
+pub(crate) fn is_common_subexpr_column(column: &Column) -> bool {
+    column.relation.is_none() && column.name.starts_with(CSE_PREFIX)
+}
+
 /// Performs Common Sub-expression Elimination optimization.
 ///
 /// This optimization improves query performance by computing expressions that
