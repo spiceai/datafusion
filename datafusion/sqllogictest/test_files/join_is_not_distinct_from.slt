@@ -335,3 +335,169 @@ drop table t3;
 
 statement ok
 drop table t4;
+
+# An ordinary '=' predicate pushed down into an 'IS NOT DISTINCT FROM' join
+# must NOT evaluate NULL = NULL as true (issue #27215).
+statement ok
+CREATE TABLE t1(a INT, b INT) AS VALUES (NULL, 1), (5, 2), (6, NULL);
+
+statement ok
+CREATE TABLE t2(a INT, b INT) AS VALUES (NULL, 1), (5, 2), (6, NULL);
+
+query TT
+EXPLAIN SELECT *
+FROM (SELECT t1.a a1, t1.b b1, t2.b b2
+      FROM t1 JOIN t2 ON t1.a IS NOT DISTINCT FROM t2.a) s
+WHERE s.b1 = s.b2
+ORDER BY a1;
+----
+logical_plan
+01)Sort: s.a1 ASC NULLS LAST
+02)--SubqueryAlias: s
+03)----Projection: t1.a AS a1, t1.b AS b1, t2.b AS b2
+04)------Inner Join: t1.a = t2.a Filter: t2.b = t1.b
+05)--------TableScan: t1 projection=[a, b]
+06)--------TableScan: t2 projection=[a, b]
+physical_plan
+01)SortExec: expr=[a1@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--ProjectionExec: expr=[a@0 as a1, b@1 as b1, b@2 as b2]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(a@0, a@0)], filter=b@1 = b@0, projection=[a@0, b@1, b@3], NullsEqual: true
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query III rowsort
+SELECT *
+FROM (SELECT t1.a a1, t1.b b1, t2.b b2
+      FROM t1 JOIN t2 ON t1.a IS NOT DISTINCT FROM t2.a) s
+WHERE s.b1 = s.b2
+ORDER BY a1;
+----
+5 2 2
+NULL 1 1
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+DROP TABLE t2;
+
+# `=` and IS NOT DISTINCT FROM between the same tables keep their own NULL semantics
+statement ok
+CREATE TABLE safe_l(id INT, a INT, x INT) AS VALUES (1, NULL, NULL), (2, 1, 1), (3, 1, NULL), (4, NULL, 1);
+
+statement ok
+CREATE TABLE safe_r(k INT, b INT) AS VALUES (NULL, NULL), (1, 1), (NULL, 1), (1, NULL);
+
+statement ok
+CREATE TABLE safe_s(id INT, y INT) AS VALUES (1, NULL), (2, 1), (3, 2), (4, 1);
+
+# An `=` in WHERE drops the rows with NULL on either side, whichever side comes first
+query III rowsort
+SELECT l.id, r.k, r.b FROM safe_l l JOIN safe_r r ON l.a IS NOT DISTINCT FROM r.b WHERE l.x = r.k
+----
+2 1 1
+4 1 NULL
+
+query III rowsort
+SELECT l.id, r.k, r.b FROM safe_r r JOIN safe_l l ON r.b IS NOT DISTINCT FROM l.a WHERE r.k = l.x
+----
+2 1 1
+4 1 NULL
+
+# The `=` in ON and IS NOT DISTINCT FROM in WHERE
+query III rowsort
+SELECT l.id, r.k, r.b FROM safe_l l JOIN safe_r r ON l.x = r.k WHERE l.a IS NOT DISTINCT FROM r.b
+----
+2 1 1
+4 1 NULL
+
+# The `=` above a subquery with the join
+query III rowsort
+SELECT id, k, b FROM (SELECT l.id, l.x, r.k, r.b FROM safe_l l JOIN safe_r r ON l.a IS NOT DISTINCT FROM r.b) t WHERE x = k
+----
+2 1 1
+4 1 NULL
+
+# Two IS NOT DISTINCT FROM conditions match NULL in both columns
+query III rowsort
+SELECT l.id, r.k, r.b FROM safe_l l JOIN safe_r r ON l.a IS NOT DISTINCT FROM r.b WHERE l.x IS NOT DISTINCT FROM r.k
+----
+1 NULL NULL
+2 1 1
+3 NULL 1
+4 1 NULL
+
+# Outer, semi and anti joins with both kinds of conditions
+query III rowsort
+SELECT l.id, r.k, r.b FROM safe_l l LEFT JOIN safe_r r ON (l.a IS NOT DISTINCT FROM r.b) AND l.x = r.k
+----
+1 NULL NULL
+2 1 1
+3 NULL NULL
+4 1 NULL
+
+query III rowsort
+SELECT l.id, r.k, r.b FROM safe_l l FULL JOIN safe_r r ON (l.a IS NOT DISTINCT FROM r.b) AND l.x = r.k
+----
+1 NULL NULL
+2 1 1
+3 NULL NULL
+4 1 NULL
+NULL NULL 1
+NULL NULL NULL
+
+query III rowsort
+SELECT l.id, l.a, l.x FROM safe_l l WHERE EXISTS (SELECT 1 FROM safe_r r WHERE (l.a IS NOT DISTINCT FROM r.b) AND l.x = r.k)
+----
+2 1 1
+4 NULL 1
+
+query III rowsort
+SELECT l.id, l.a, l.x FROM safe_l l WHERE NOT EXISTS (SELECT 1 FROM safe_r r WHERE (l.a IS NOT DISTINCT FROM r.b) AND l.x = r.k)
+----
+1 NULL NULL
+3 1 NULL
+
+# A third table joined with `=` before or after the join that matches NULLs
+query III rowsort
+SELECT l.id, r.k, s.y FROM safe_l l JOIN safe_r r ON l.a IS NOT DISTINCT FROM r.b JOIN safe_s s ON l.id = s.id
+----
+1 1 NULL
+1 NULL NULL
+2 1 1
+2 NULL 1
+3 1 2
+3 NULL 2
+4 1 1
+4 NULL 1
+
+query III rowsort
+SELECT l.id, r.k, s.y FROM safe_l l JOIN safe_s s ON l.id = s.id JOIN safe_r r ON l.a IS NOT DISTINCT FROM r.b WHERE r.k = s.y
+----
+2 1 1
+4 1 1
+
+# Without IS NOT DISTINCT FROM both `=` are keys of the join
+query TT
+EXPLAIN SELECT l.id, r.k, r.b FROM safe_l l JOIN safe_r r ON l.a = r.b WHERE l.x = r.k
+----
+logical_plan
+01)Projection: l.id, r.k, r.b
+02)--Inner Join: l.a = r.b, l.x = r.k
+03)----SubqueryAlias: l
+04)------TableScan: safe_l projection=[id, a, x]
+05)----SubqueryAlias: r
+06)------TableScan: safe_r projection=[k, b]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(b@1, a@1), (k@0, x@2)], projection=[id@2, k@0, b@1]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE safe_l;
+
+statement ok
+DROP TABLE safe_r;
+
+statement ok
+DROP TABLE safe_s;
