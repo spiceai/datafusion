@@ -13899,9 +13899,8 @@ fn test_bigquery_timestamp_cast_follows_the_arrow_timezone() -> Result<()> {
 /// `BigQuery` reads neither spelling loosely: an offset-bearing string cast to
 /// `DATETIME` is rejected ("Invalid datetime string"), and a bare civil string cast
 /// to `TIMESTAMP` is silently read as UTC, which is the wrong type to compare
-/// against a `DATETIME` column. Every other dialect must keep the rendering it
-/// had, which is what makes this a `BigQuery` fix and not a change to the shared
-/// literal path.
+/// against a `DATETIME` column. `PostgreSQL`, `DuckDB` and Snowflake keep the zone
+/// too. The other dialects cast both literals to one type.
 #[test]
 fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Result<()> {
     let naive = lit(datafusion_common::ScalarValue::TimestampNanosecond(
@@ -13935,6 +13934,7 @@ fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Resul
     for dialect in [
         &UnparserPostgreSqlDialect {} as &dyn UnparserDialect,
         &datafusion_sql::unparser::dialect::DuckDBDialect::new(),
+        &SnowflakeDialect::new(),
     ] {
         let unparser = Unparser::new(dialect);
         assert_eq!(

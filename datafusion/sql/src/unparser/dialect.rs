@@ -2201,6 +2201,16 @@ impl SnowflakeDialect {
 }
 
 impl Dialect for SnowflakeDialect {
+    /// `TIMESTAMP` is `TIMESTAMP_NTZ` unless the account maps it otherwise, and that
+    /// ignores the offset in the text of the literal.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('"')
     }
