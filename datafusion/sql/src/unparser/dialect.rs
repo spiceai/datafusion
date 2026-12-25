@@ -174,8 +174,8 @@ pub trait Dialect: Send + Sync {
     /// as text that either carries a zone offset or does not, so the cast target
     /// has to agree with the string and not only with the Arrow type.
     ///
-    /// The default discards `tz`, which is the rendering every dialect has always
-    /// received; only a dialect whose timestamp type depends on the zone needs to
+    /// The default discards `tz`, since not every SQL has a type with a zone, as Spark.
+    /// A dialect whose `TIMESTAMP` does not keep the instant of such a text has to
     /// override it.
     fn timestamp_literal_cast_dtype(
         &self,
@@ -899,6 +899,15 @@ impl Dialect for DefaultDialect {
 pub struct PostgreSqlDialect {}
 
 impl Dialect for PostgreSqlDialect {
+    /// `TIMESTAMP` ignores the offset in the text of the literal, which moves the instant.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn use_array_keyword_for_array_literals(&self) -> bool {
         true
     }
@@ -1197,6 +1206,16 @@ impl DuckDBDialect {
 }
 
 impl Dialect for DuckDBDialect {
+    /// `TIMESTAMP` drops the zone, and a comparison then reads the literal in the zone of
+    /// the session.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('"')
     }

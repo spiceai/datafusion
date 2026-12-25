@@ -13929,11 +13929,27 @@ fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Resul
         "a literal carrying an offset is the instant type"
     );
 
-    // The zone must not reach the cast target in any other dialect.
+    // PostgreSQL ignores the offset in the text when it casts to `TIMESTAMP`, and
+    // DuckDB compares the result in the zone of the session.
     let cast_target = |sql: String| sql.rsplit_once("' ").map(|(_, t)| t.to_string());
     for dialect in [
+        &UnparserPostgreSqlDialect {} as &dyn UnparserDialect,
+        &datafusion_sql::unparser::dialect::DuckDBDialect::new(),
+    ] {
+        let unparser = Unparser::new(dialect);
+        assert_eq!(
+            cast_target(unparser.expr_to_sql(&naive)?.to_string()).as_deref(),
+            Some("AS TIMESTAMP)")
+        );
+        assert_eq!(
+            cast_target(unparser.expr_to_sql(&aware)?.to_string()).as_deref(),
+            Some("AS TIMESTAMP WITH TIME ZONE)")
+        );
+    }
+
+    // The zone does not reach the cast target in the other dialects.
+    for dialect in [
         &UnparserDefaultDialect {} as &dyn UnparserDialect,
-        &UnparserPostgreSqlDialect {},
         &UnparserMySqlDialect {},
         &SqliteDialect {},
     ] {
