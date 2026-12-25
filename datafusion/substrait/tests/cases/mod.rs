@@ -5,6 +5,7 @@
 mod aggregation_tests;
 mod builtin_expr_semantics_tests;
 mod consumer_integration;
+mod derived_table_scope;
 mod emit_kind_tests;
 mod function_test;
 mod logical_plans;
@@ -12,4 +13,5 @@ mod roundtrip_logical_plan;
 #[cfg(feature = "physical")]
 mod roundtrip_physical_plan;
 mod serialize;
+mod subquery_execution;
 mod substrait_validations;

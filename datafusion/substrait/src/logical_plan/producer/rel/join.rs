@@ -25,9 +25,22 @@ pub fn from_join(
     let right = producer.handle_plan(join.right.as_ref())?;
     let join_type = to_substrait_jointype(join.join_type);
 
+    // Substrait has no null-aware join. For an anti join the NULL rules fit in
+    // the expression, while the NULL of a mark column would be lost.
+    let value_keys = join.null_aware_value_key_count()?;
+    if value_keys > 0
+        && !matches!(join.join_type, JoinType::LeftAnti | JoinType::RightAnti)
+    {
+        return not_impl_err!(
+            "Substrait conversion of an IN or NOT IN whose NULL result can be observed (null_aware {} join)",
+            join.join_type
+        );
+    }
+
     let join_expression = match to_substrait_join_expr(
         join.on.clone(),
         join.null_equality,
+        value_keys,
         join.filter.clone(),
     ) {
         Some(expr) => {
@@ -65,6 +78,7 @@ pub fn from_join(
 fn to_substrait_join_expr(
     join_on: Vec<(Expr, Expr)>,
     null_equality: NullEquality,
+    null_aware_value_keys: usize,
     join_filter: Option<Expr>,
 ) -> Option<Expr> {
     // Combine join on and filter conditions into a single Boolean expression (#7611)
@@ -74,7 +88,18 @@ fn to_substrait_join_expr(
     };
     let all_conditions = join_on
         .into_iter()
-        .map(|(left, right)| binary_expr(left, eq_op, right))
+        .enumerate()
+        .map(|(i, (left, right))| {
+            if i < null_aware_value_keys {
+                // A row that compares as NULL keeps `NOT IN` from being true.
+                left.clone()
+                    .eq(right.clone())
+                    .or(left.is_null())
+                    .or(right.is_null())
+            } else {
+                binary_expr(left, eq_op, right)
+            }
+        })
         .chain(join_filter);
     conjunction(all_conditions)
 }

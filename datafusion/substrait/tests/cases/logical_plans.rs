@@ -379,16 +379,18 @@ mod tests {
             );
 
             if tagged {
-                // Schema-level metadata is a join of both inputs' maps, per
-                // `intersect_rel`'s doc comment, so a secondary-only key
-                // ("only_in_secondary") can appear alongside the primary
-                // table's own keys; only that a conflicting key resolves to
-                // the primary table's value is asserted here. Per-field
-                // metadata has no such leak and is checked exactly below,
-                // and again on the optimized, physical and batch schemas.
+                // Each step here is an inner join, which drops a schema metadata
+                // key its inputs disagree on. In a chain, the next input then
+                // supplies the key again. Per-field metadata has no such leak and
+                // is checked exactly below, and again on the optimized, physical
+                // and batch schemas.
+                let expected_table = match file {
+                    "intersect_primary_mixed_nullability" => None,
+                    _ => Some("secondary"),
+                };
                 assert_eq!(
-                    plan.schema().metadata().get("table"),
-                    Some(&"data".to_string()),
+                    plan.schema().metadata().get("table").map(String::as_str),
+                    expected_table,
                     "schema metadata of {file}"
                 );
                 for field in plan.schema().fields() {

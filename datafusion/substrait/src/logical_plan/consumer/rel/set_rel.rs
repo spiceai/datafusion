@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::consumer::SubstraitConsumer;
+use crate::logical_plan::consumer::utils::requalify_sides_for_scope;
 use datafusion::arrow::datatypes::Field;
 use datafusion::common::{JoinType, NullEquality, not_impl_err, substrait_err};
 use datafusion::logical_expr::{
@@ -22,11 +23,14 @@ pub async fn from_set_rel(
         match set.op() {
             SetOp::UnionAll => union_rels(consumer, &set.inputs, true).await,
             SetOp::UnionDistinct => union_rels(consumer, &set.inputs, false).await,
-            SetOp::IntersectionPrimary => intersect_rel(
-                consumer.consume_rel(&set.inputs[0]).await?,
-                union_rels(consumer, &set.inputs[1..], true).await?,
-                false,
-            ),
+            SetOp::IntersectionPrimary => {
+                let (left, right) = scoped_sides(
+                    consumer,
+                    consumer.consume_rel(&set.inputs[0]).await?,
+                    union_rels(consumer, &set.inputs[1..], true).await?,
+                )?;
+                intersect_rel(left, right, false)
+            }
             SetOp::IntersectionMultiset => {
                 intersect_rels(consumer, &set.inputs, false).await
             }
@@ -68,7 +72,9 @@ async fn intersect_rels(
     let mut rel = consumer.consume_rel(&rels[0]).await?;
 
     for input in &rels[1..] {
-        rel = intersect_rel(rel, consumer.consume_rel(input).await?, is_all)?;
+        let (left, right) =
+            scoped_sides(consumer, rel, consumer.consume_rel(input).await?)?;
+        rel = intersect_rel(left, right, is_all)?;
     }
 
     Ok(rel)
@@ -108,13 +114,13 @@ async fn intersect_rels(
 /// holds for the plan this function returns and for any rewrite of it.
 ///
 /// Schema-level (as opposed to per-field) metadata gets no such treatment:
-/// [`build_join_schema`](datafusion::logical_expr::build_join_schema) merges
-/// the two inputs' schema metadata with the left's value winning a
-/// conflicting key, and that merged map is what the projection built on top
-/// of the join reports - the same as the semi join
-/// [`LogicalPlanBuilder::intersect`] takes for the cases this function
-/// doesn't rewrite. A key only the right input's schema carries can
-/// therefore still appear in the result's schema-level metadata.
+/// [`build_join_schema`](datafusion::logical_expr::build_join_schema) drops a
+/// key whose value differs between the inputs of an inner join, so that the
+/// result does not depend on the order of the sides. The semi join
+/// [`LogicalPlanBuilder::intersect`] takes for the cases this function doesn't
+/// rewrite keeps the left value. A key only the right input's schema carries
+/// can appear in the result's schema-level metadata, also after an earlier step
+/// of a chain dropped it.
 ///
 /// [Set Operation rules]: https://substrait.io/relations/logical_relations/#set-operation
 fn intersect_rel(
@@ -207,9 +213,27 @@ async fn except_rels(
     let mut rel = consumer.consume_rel(&rels[0]).await?;
 
     for input in &rels[1..] {
-        rel =
-            LogicalPlanBuilder::except(rel, consumer.consume_rel(input).await?, is_all)?;
+        let (left, right) =
+            scoped_sides(consumer, rel, consumer.consume_rel(input).await?)?;
+        rel = LogicalPlanBuilder::except(left, right, is_all)?;
     }
 
     Ok(rel)
+}
+
+/// `intersect_rel` and `LogicalPlanBuilder::intersect` / `except` requalify conflicting sides to
+/// the fixed `left`/`right`; inside a subquery those can collide with the
+/// enclosing scope's, so the sides are requalified for the scope first and
+/// the builder then finds nothing left to rename.
+fn scoped_sides(
+    consumer: &impl SubstraitConsumer,
+    left: LogicalPlan,
+    right: LogicalPlan,
+) -> datafusion::common::Result<(LogicalPlan, LogicalPlan)> {
+    let (left, right) = requalify_sides_for_scope(
+        consumer,
+        LogicalPlanBuilder::from(left),
+        LogicalPlanBuilder::from(right),
+    )?;
+    Ok((left.build()?, right.build()?))
 }

@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::utils::test::read_json;
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::config::Dialect;
 use datafusion::functions_nested::map::map;
 use datafusion::logical_expr::{
@@ -20,8 +20,9 @@ use std::cmp::Ordering;
 use std::mem::size_of_val;
 
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit,
+    DataType, Field, FieldRef, Int32Type, IntervalUnit, Schema, TimeUnit,
 };
+use datafusion::assert_batches_eq;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DFSchemaRef, Spans, not_impl_err, plan_err};
 use datafusion::error::Result;
@@ -971,7 +972,7 @@ async fn roundtrip_scalar_subquery_projection_with_join_rewrite() -> Result<()> 
       Left Join:
         TableScan: data projection=[a]
         Aggregate: groupBy=[[]], aggr=[[max(data2.b)]]
-          TableScan: data2 projection=[b], partial_filters=[Boolean(true)]
+          TableScan: data2 projection=[b]
     "
     );
 
@@ -1202,9 +1203,10 @@ async fn roundtrip_correlated_subquery_shadowed_outer_column() -> Result<()> {
             Filter: EXISTS (<subquery>)
               Subquery:
                 Projection: Int64(1)
-                  Filter: book.isbn = outer_ref(data.a)
+                  Filter: book.isbn = outer_ref(data_1.a)
                     TableScan: book
-              TableScan: data
+              SubqueryAlias: data_1
+                TableScan: data
         TableScan: data
     "
             );
@@ -1228,6 +1230,78 @@ async fn roundtrip_not_exists_filter_left_anti_join() -> Result<()> {
       TableScan: book projection=[isbn]
     "
             );
+    Ok(())
+}
+
+/// A `NOT IN` over nullable values keeps its NULL rules in the anti join's
+/// expression. The expected rows come from SQLite.
+#[tokio::test]
+async fn roundtrip_null_aware_anti_join() -> Result<()> {
+    let ctx = SessionContext::new();
+    for (table, values) in [
+        ("o", "(1, 10), (2, 20), (3, 40), (4, NULL), (NULL, 20)"),
+        ("i", "(1, NULL), (1, 11), (2, 30), (3, 40), (NULL, 20)"),
+        ("n", "(1, 10), (2, 30)"),
+    ] {
+        ctx.sql(&format!(
+            "CREATE TABLE {table} (k INT, v INT) AS VALUES {values}"
+        ))
+        .await?
+        .collect()
+        .await?;
+    }
+
+    type Row = (Option<i32>, Option<i32>);
+    let cases: &[(&str, &[Row])] = &[
+        ("o.v NOT IN (SELECT i.v FROM i)", &[]),
+        (
+            "o.v NOT IN (SELECT n.v FROM n)",
+            &[(None, Some(20)), (Some(2), Some(20)), (Some(3), Some(40))],
+        ),
+        (
+            "o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+            &[(None, Some(20)), (Some(2), Some(20)), (Some(4), None)],
+        ),
+        (
+            "o.v NOT IN (SELECT i.v FROM i WHERE i.k < o.k)",
+            &[(None, Some(20)), (Some(1), Some(10))],
+        ),
+        ("(o.k, o.v) NOT IN (SELECT i.k, i.v FROM i)", &[]),
+        (
+            "(o.k, o.v) NOT IN (SELECT n.k, n.v FROM n)",
+            &[
+                (None, Some(20)),
+                (Some(2), Some(20)),
+                (Some(3), Some(40)),
+                (Some(4), None),
+            ],
+        ),
+    ];
+    for (predicate, expected) in cases {
+        let query = format!("SELECT o.k, o.v FROM o WHERE {predicate}");
+        let plan = ctx.sql(&query).await?.into_optimized_plan()?;
+        assert!(plan.to_string().contains("null_aware"), "{plan}");
+        let proto = to_substrait_plan(&plan, &ctx.state())?;
+        let plan = from_substrait_plan(&ctx.state(), &proto).await?;
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        let mut rows: Vec<Row> = vec![];
+        for batch in &batches {
+            let k = batch.column(0).as_primitive::<Int32Type>();
+            let v = batch.column(1).as_primitive::<Int32Type>();
+            rows.extend(k.iter().zip(v.iter()));
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, *expected, "{query}");
+    }
+
+    // The filter reads the NULL of the mark column, which would be lost.
+    let query = "SELECT o.k FROM o WHERE (o.v IN (SELECT i.v FROM i)) IS NULL";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let error = to_substrait_plan(&plan, &ctx.state()).unwrap_err();
+    assert!(
+        error.to_string().contains("null_aware LeftMark join"),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -3155,6 +3229,27 @@ async fn substrait_roundtrip(
     Ok(plan2)
 }
 
+/// `= ANY` is displayed as `array_has`, so only the rows show which function is read back.
+#[tokio::test]
+async fn eq_any_keeps_null() -> Result<()> {
+    let ctx = create_context().await?;
+    let sql = "SELECT 3 = ANY(a) IS NULL AS any, array_has(a, 3) IS NULL AS has FROM (VALUES ([1, NULL])) t(a)";
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let plan = substrait_roundtrip(&plan, &ctx).await?;
+    let batches = DataFrame::new(ctx.state(), plan).collect().await?;
+    assert_batches_eq!(
+        [
+            "+------+-------+",
+            "| any  | has   |",
+            "+------+-------+",
+            "| true | false |",
+            "+------+-------+",
+        ],
+        &batches
+    );
+    Ok(())
+}
+
 async fn test_alias(sql_with_alias: &str, sql_no_alias: &str) -> Result<()> {
     // Since we ignore the SubqueryAlias in the producer, the result should be
     // the same as producing a Substrait plan from the same query without aliases
@@ -3397,4 +3492,56 @@ async fn create_all_type_context() -> Result<SessionContext> {
         .await?;
 
     Ok(ctx)
+}
+
+/// The producer's plan before any optimization still holds `grouping`, and the
+/// consumer reorders the aggregate's output with a projection that reads the
+/// grouping id, so the analyzer has to keep that column.
+#[tokio::test]
+async fn unoptimized_grouping_function_keeps_its_rows() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE g AS VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30)")
+        .await?
+        .collect()
+        .await?;
+    for sql in [
+        "SELECT column1, count(*), grouping(column1) FROM g GROUP BY ROLLUP (column1)",
+        "SELECT grouping(column1, column2), sum(column3), grouping(column2), column2 \
+         FROM g GROUP BY CUBE (column1, column2)",
+        "SELECT column1, sum(column3) AS s FROM g GROUP BY ROLLUP (column1) \
+         HAVING grouping(column1) = 1 OR sum(column3) = 30",
+        "SELECT column1 FROM g GROUP BY GROUPING SETS ((column1), (column2)) \
+         ORDER BY grouping(column1), column1",
+        "SELECT x.k, count(*) FROM (SELECT grouping(column1) AS k FROM g \
+         GROUP BY ROLLUP (column1)) x GROUP BY x.k",
+        "SELECT column3 FROM g WHERE column3 IN (SELECT sum(column3) + grouping(column1) \
+         FROM g GROUP BY GROUPING SETS ((column1), (column1, column2)))",
+        "SELECT column1, count(*), grouping(column1) FROM g GROUP BY column1",
+    ] {
+        let expected = ctx.sql(sql).await?.collect().await?;
+        let plan = ctx.state().create_logical_plan(sql).await?;
+        let proto = to_substrait_plan(&plan, &ctx.state())?;
+        let decoded = from_substrait_plan(&ctx.state(), &proto).await?;
+        let actual = DataFrame::new(ctx.state(), decoded).collect().await?;
+
+        let rows =
+            |batches: &[datafusion::arrow::array::RecordBatch]| -> Result<Vec<String>> {
+                let text =
+                    datafusion::arrow::util::pretty::pretty_format_batches(batches)?
+                        .to_string();
+                // The names of the columns may differ, their values may not.
+                let mut rows: Vec<_> = text
+                    .lines()
+                    .filter(|line| line.starts_with('|'))
+                    .skip(1)
+                    .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .collect();
+                rows.sort();
+                Ok(rows)
+            };
+        let expected = rows(&expected)?;
+        assert!(!expected.is_empty(), "{sql}");
+        assert_eq!(rows(&actual)?, expected, "{sql}");
+    }
+    Ok(())
 }
