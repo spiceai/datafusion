@@ -38,7 +38,7 @@ use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::async_reader::ObjectVersionType;
 use parquet::arrow::parquet_to_arrow_schema;
-use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
+use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
     FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
     ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
@@ -133,17 +133,20 @@ pub(crate) fn has_untrusted_min_max_order(
                 != Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)))
 }
 
-/// Whether any row group provides byte-array bounds in the deprecated signed
-/// order, or the column's logical order is undefined.
-pub(crate) fn has_untrusted_byte_array_stats<'a>(
+/// Whether any row group provides bounds in the deprecated signed order for a
+/// column with an unsigned order, or the logical order of a byte array is
+/// undefined. Unsigned integers have the same problem as byte arrays: the
+/// deprecated bounds compare 4294967295 as -1.
+pub(crate) fn has_untrusted_unsigned_stats<'a>(
     parquet_schema: &SchemaDescriptor,
     parquet_column_index: Option<usize>,
     row_groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
 ) -> bool {
     parquet_column_index.is_some_and(|index| {
         let column = parquet_schema.column(index);
-        requires_unsigned_byte_array_order(&column)
-            && (column.sort_order() != SortOrder::UNSIGNED
+        let is_unsigned = column.sort_order() == SortOrder::UNSIGNED;
+        (is_unsigned || requires_unsigned_byte_array_order(&column))
+            && (!is_unsigned
                 || row_groups.into_iter().any(|group| {
                     group.column(index).statistics().is_some_and(|stats| {
                         stats.is_min_max_deprecated()
@@ -728,7 +731,7 @@ impl<'a> DFParquetMetadata<'a> {
                                     file_metadata.column_orders().map(Vec::as_slice),
                                     index,
                                 )
-                            }) || has_untrusted_byte_array_stats(
+                            }) || has_untrusted_unsigned_stats(
                                 file_metadata.schema_descr(),
                                 parquet_index,
                                 row_groups_metadata,
@@ -1520,8 +1523,8 @@ fn sorting_columns_to_physical_exprs(
 /// usable statistics, counts as not ordered. Ordering is optional information,
 /// so this never fails the query.
 ///
-/// NaN values are not covered. The statistics exclude NaN, so a float column
-/// with NaN values can be reported as ordered when it is not, see
+/// A float column counts as not ordered, because the statistics exclude NaN: a
+/// row group can end with a NaN that its max does not show, see
 /// <https://github.com/apache/datafusion/issues/15812>.
 fn num_columns_ordered_across_row_groups(
     metadata: &ParquetMetaData,
@@ -1598,10 +1601,18 @@ fn row_group_min_max(
     if resolver.leaf_index(name) != Some(column_index) {
         return None;
     }
+    let column = parquet_schema.column(column_index);
+    if matches!(
+        column.physical_type(),
+        PhysicalType::FLOAT | PhysicalType::DOUBLE
+    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+    {
+        return None;
+    }
     // Bounds written in another order than Arrow's, such as the deprecated
     // signed byte order, do not bound the rows
     if has_untrusted_min_max_order(parquet_schema, column_orders, column_index)
-        || has_untrusted_byte_array_stats(parquet_schema, Some(column_index), row_groups)
+        || has_untrusted_unsigned_stats(parquet_schema, Some(column_index), row_groups)
     {
         return None;
     }

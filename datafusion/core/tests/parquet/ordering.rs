@@ -7,17 +7,25 @@
 use std::fs::File;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, StructArray, record_batch};
+use arrow::array::{
+    ArrayRef, DictionaryArray, Float64Array, Int32Array, Int64Array, RecordBatch,
+    StructArray, record_batch,
+};
 use arrow::compute::SortOptions;
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+use arrow::util::display::array_value_to_string;
+use bytes::Bytes;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::Result;
 use datafusion_common::test_util::batches_to_string;
 use insta::assert_snapshot;
 use parquet::arrow::ArrowWriter;
-use parquet::file::metadata::SortingColumn;
-use parquet::file::properties::WriterProperties;
+use parquet::file::metadata::{
+    ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
+};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::statistics::Statistics;
 use tempfile::tempdir;
 
 /// Test that CREATE TABLE ... WITH ORDER writes sorting_columns to Parquet metadata
@@ -522,4 +530,165 @@ async fn query_row_groups(
     let plan = plan.replace(directory.trim_start_matches('/'), "");
     let results = df.collect().await?;
     Ok(format!("{plan}{}", batches_to_string(&results)))
+}
+
+/// The bounds of the first row group are 1 and 1, because they leave out the NaN.
+#[tokio::test]
+async fn test_float_row_groups_are_sorted() -> Result<()> {
+    let row_groups = [
+        record_batch!(("a", Float64, [1.0, f64::NAN]))?,
+        record_batch!(("a", Float64, [2.0, 3.0]))?,
+    ];
+
+    let output =
+        query_row_groups(&row_groups, ASC_NULLS_LAST, "SELECT a FROM t ORDER BY a")
+            .await?;
+
+    assert_snapshot!(output, @r"
+    SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+      DataSourceExec: file_groups={1 group: [[data.parquet]]}, projection=[a], file_type=parquet, sort_order_for_reorder=[a@0 ASC NULLS LAST]
+    +-----+
+    | a   |
+    +-----+
+    | 1.0 |
+    | 2.0 |
+    | 3.0 |
+    | NaN |
+    +-----+
+    ");
+    Ok(())
+}
+
+/// The bounds of a dictionary are those of its values, and leave out the NaN.
+#[tokio::test]
+async fn test_float_dictionary_row_groups_are_sorted() -> Result<()> {
+    let row_group = |values: Vec<f64>| -> Result<RecordBatch> {
+        let keys = Int32Array::from_iter_values(0..values.len() as i32);
+        let values = Arc::new(Float64Array::from(values));
+        let dictionary = DictionaryArray::<Int32Type>::try_new(keys, values)?;
+        Ok(RecordBatch::try_from_iter([(
+            "a",
+            Arc::new(dictionary) as ArrayRef,
+        )])?)
+    };
+    let row_groups = [row_group(vec![1.0, f64::NAN])?, row_group(vec![2.0, 3.0])?];
+
+    let output =
+        query_row_groups(&row_groups, ASC_NULLS_LAST, "SELECT a FROM t ORDER BY a")
+            .await?;
+
+    assert!(output.starts_with("SortExec"), "{output}");
+    Ok(())
+}
+
+/// The deprecated bounds compare the bytes of a string as signed, so "\u{e9}" is
+/// the min of the first row group. They neither show the order of the row groups
+/// nor allow to skip the first one.
+#[tokio::test]
+async fn test_deprecated_string_bounds_are_not_used() -> Result<()> {
+    let row_groups = [
+        record_batch!(("a", Utf8, ["a", "\u{e9}"]))?,
+        record_batch!(("a", Utf8, ["b", "c"]))?,
+    ];
+    let bounds = |min: &str, max: &str| {
+        Statistics::byte_array(Some(min.into()), Some(max.into()), None, Some(0), true)
+    };
+
+    let values =
+        query_deprecated_bounds(&row_groups, [bounds("\u{e9}", "a"), bounds("b", "c")])
+            .await?;
+
+    assert_eq!(values, ["a", "a b c \u{e9}", "a"]);
+    Ok(())
+}
+
+/// The deprecated bounds compare 4294967295 as -1.
+#[tokio::test]
+async fn test_deprecated_unsigned_integer_bounds_are_not_used() -> Result<()> {
+    let row_groups = [
+        record_batch!(("a", UInt32, [1, u32::MAX]))?,
+        record_batch!(("a", UInt32, [2, 3]))?,
+    ];
+    let bounds = |min, max| Statistics::int32(Some(min), Some(max), None, Some(0), true);
+
+    let values =
+        query_deprecated_bounds(&row_groups, [bounds(-1, 1), bounds(2, 3)]).await?;
+
+    assert_eq!(values, ["1", "1 2 3 4294967295", "1"]);
+    Ok(())
+}
+
+/// Writes one Parquet file whose row groups have `statistics` in the deprecated
+/// fields. Returns the values of `ORDER BY a LIMIT 1`, of `ORDER BY a` and of a
+/// filter on the first value.
+async fn query_deprecated_bounds(
+    row_groups: &[RecordBatch; 2],
+    statistics: [Statistics; 2],
+) -> Result<Vec<String>> {
+    let schema = row_groups[0].schema();
+    let properties = WriterProperties::builder()
+        .set_sorting_columns(Some(vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false,
+        }]))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_offset_index_disabled(true)
+        .build();
+    let mut file = vec![];
+    let mut writer = ArrowWriter::try_new(&mut file, schema, Some(properties))?;
+    for row_group in row_groups {
+        writer.write(row_group)?;
+        writer.flush()?;
+    }
+    writer.close()?;
+
+    // Write the footer again, with the other statistics
+    let metadata =
+        ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(file.clone()))?;
+    let new_row_groups = metadata
+        .row_groups()
+        .iter()
+        .zip(statistics)
+        .map(|(row_group, statistics)| {
+            let column = row_group.column(0).clone().into_builder();
+            let column = column.set_statistics(statistics).build()?;
+            let row_group = row_group.clone().into_builder();
+            row_group.set_column_metadata(vec![column]).build()
+        })
+        .collect::<parquet::errors::Result<Vec<_>>>()?;
+    let metadata = metadata
+        .into_builder()
+        .set_row_groups(new_row_groups)
+        .build();
+    let footer = u32::from_le_bytes(file[file.len() - 8..][..4].try_into().unwrap());
+    file.truncate(file.len() - 8 - footer as usize);
+    ParquetMetaDataWriter::new(&mut file, &metadata).finish()?;
+
+    let tmp_dir = tempdir()?;
+    let path = tmp_dir.path().join("data.parquet");
+    std::fs::write(&path, &file)?;
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1),
+    );
+    ctx.register_parquet("t", path.to_str().unwrap(), ParquetReadOptions::default())
+        .await?;
+    let first = array_value_to_string(row_groups[0].column(0), 0)?;
+    let mut results = vec![];
+    for sql in [
+        "SELECT a FROM t ORDER BY a NULLS LAST LIMIT 1".to_string(),
+        "SELECT a FROM t ORDER BY a NULLS LAST".to_string(),
+        format!("SELECT a FROM t WHERE a = '{first}'"),
+    ] {
+        let mut values = vec![];
+        for batch in ctx.sql(&sql).await?.collect().await? {
+            for row in 0..batch.num_rows() {
+                values.push(array_value_to_string(batch.column(0), row)?);
+            }
+        }
+        results.push(values.join(" "));
+    }
+    Ok(results)
 }

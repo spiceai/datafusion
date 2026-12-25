@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
 use crate::metadata::{
-    has_untrusted_byte_array_stats, has_untrusted_min_max_order,
+    has_untrusted_min_max_order, has_untrusted_unsigned_stats,
     missing_null_counts_are_zero,
 };
 use crate::pruning::build_inverted_predicate;
@@ -559,12 +559,12 @@ impl<'a> RowGroupPruningStatistics<'a> {
         Some(converter)
     }
 
-    fn mask_untrusted_byte_array_stats(
+    fn mask_untrusted_unsigned_stats(
         &self,
         parquet_index: Option<usize>,
         values: ArrayRef,
     ) -> Option<ArrayRef> {
-        if !has_untrusted_byte_array_stats(
+        if !has_untrusted_unsigned_stats(
             self.parquet_schema,
             parquet_index,
             self.metadata_iter(),
@@ -574,7 +574,7 @@ impl<'a> RowGroupPruningStatistics<'a> {
         // A file may mix legacy and modern row-group statistics. Keep the
         // modern bounds usable rather than discarding this entire column.
         let mask = BooleanArray::from_iter(self.metadata_iter().map(|group| {
-            has_untrusted_byte_array_stats(self.parquet_schema, parquet_index, [group])
+            has_untrusted_unsigned_stats(self.parquet_schema, parquet_index, [group])
         }));
         nullif(values.as_ref(), &mask).ok()
     }
@@ -584,13 +584,13 @@ impl PruningStatistics for RowGroupPruningStatistics<'_> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(column)?;
         let values = converter.row_group_mins(self.metadata_iter()).ok()?;
-        self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
+        self.mask_untrusted_unsigned_stats(converter.parquet_column_index(), values)
     }
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(column)?;
         let values = converter.row_group_maxes(self.metadata_iter()).ok()?;
-        self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
+        self.mask_untrusted_unsigned_stats(converter.parquet_column_index(), values)
     }
 
     fn num_containers(&self) -> usize {
