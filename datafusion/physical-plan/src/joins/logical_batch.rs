@@ -12,7 +12,7 @@ use arrow::array::{
 };
 use arrow::compute::{TakeOptions, concat, concat_batches, take};
 use arrow::datatypes::{FieldRef, SchemaRef};
-use datafusion_common::{Result, exec_datafusion_err, exec_err};
+use datafusion_common::{DFSchema, Result, exec_datafusion_err, exec_err};
 
 /// A logically contiguous batch backed by a sequence of [`RecordBatch`]es
 /// that share one schema. Methods on this struct accept global row indices.
@@ -317,8 +317,13 @@ fn with_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
         .iter()
         .zip(sent.fields().iter().zip(batch.columns()))
     {
+        // The schema of the batch and the array can each declare other nullability than
+        // `schema`, at any level, for the same column.
         let is_another_column = |other: &FieldRef| {
-            other.name() == sent.name() && other.data_type() == sent.data_type()
+            other.name() == sent.name()
+                && [sent.data_type(), column.data_type()].iter().any(|sent| {
+                    DFSchema::datatype_is_logically_equal(other.data_type(), sent)
+                })
         };
         if declared.name() != sent.name() && schema.fields().iter().any(is_another_column)
         {
@@ -470,7 +475,11 @@ mod tests {
 
     use std::ops::Range;
 
-    use arrow::array::{AsArray, DictionaryArray, Int32Array, Int64Array, StringArray};
+    use arrow::array::{
+        AsArray, DictionaryArray, Int32Array, Int64Array, ListArray, StringArray,
+        StructArray,
+    };
+    use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion_common::DataFusionError;
 
@@ -821,6 +830,51 @@ mod tests {
             let batch = build(&declared, sent, columns)?;
             assert_eq!(batch.schema(), declared);
             assert_eq!(batch.num_rows(), 1);
+        }
+
+        // Swapped columns whose nested fields the batch declares as nullable.
+        let item = |nullable| Field::new("v", DataType::Int64, nullable);
+        let list = |nullable| {
+            Field::new("l", DataType::new_list(DataType::Int64, nullable), false)
+        };
+        let structs = |field: Field, values: ArrayRef| -> ArrayRef {
+            Arc::new(StructArray::from(vec![(Arc::new(field), values)]))
+        };
+        let lists = |value| -> ArrayRef {
+            let field = Arc::new(Field::new_list_field(DataType::Int64, false));
+            let offsets = OffsetBuffer::from_lengths([1]);
+            Arc::new(ListArray::new(field, offsets, ints(vec![value]), None))
+        };
+        for (field, wider, columns) in [
+            (
+                item(false),
+                item(true),
+                [1, 10].map(|v| structs(item(false), ints(vec![v]))),
+            ),
+            (
+                list(false),
+                list(true),
+                [1, 10].map(|v| structs(list(false), lists(v))),
+            ),
+        ] {
+            let narrow = DataType::Struct(vec![field].into());
+            let wide = DataType::Struct(vec![wider].into());
+            let declared = schema(&[("a", &narrow, false), ("b", &narrow, false)]);
+            let build = |names: [&str; 2]| -> Result<LogicalBatch> {
+                let sent = schema(&names.map(|name| (name, &narrow, false)));
+                let widened = schema(&names.map(|name| (name, &wide, false)));
+                let batch = RecordBatch::try_new(sent, columns.to_vec())?;
+                LogicalBatch::new(
+                    Arc::clone(&declared),
+                    vec![batch.with_schema(widened)?],
+                )
+            };
+            assert_eq!(build(["a", "b"])?.num_rows(), 1);
+            let error = build(["b", "a"]).unwrap_err().to_string();
+            assert!(
+                error.contains("column 'b' is in the place of column 'a'"),
+                "{error}"
+            );
         }
         Ok(())
     }
