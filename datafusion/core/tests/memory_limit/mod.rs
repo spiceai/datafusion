@@ -882,6 +882,39 @@ async fn test_stringview_external_sort() {
     let _ = df.collect().await.expect("Query execution failed");
 }
 
+/// A sort key whose rows share a few long strings: the views of a batch take little memory, and
+/// a copy of the strings for each batch of a merge would take more than the pool has.
+#[tokio::test]
+async fn sort_by_shared_long_strings() -> Result<()> {
+    let config = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_sort_spill_reservation_bytes(1 << 20);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(64 << 20)))
+        .build_arc()?;
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    for sql in [
+        "CREATE TABLE dim AS SELECT value AS g, \
+         arrow_cast(repeat(CAST(value AS VARCHAR), 4000), 'Utf8View') AS s \
+         FROM generate_series(1, 9)",
+        "CREATE TABLE fact AS SELECT value AS id, value % 9 + 1 AS g \
+         FROM generate_series(1, 100000)",
+    ] {
+        ctx.sql(sql).await?.collect().await?;
+    }
+    let mut stream = ctx
+        .sql("SELECT d.s, f.id FROM fact f JOIN dim d ON f.g = d.g ORDER BY d.s")
+        .await?
+        .execute_stream()
+        .await?;
+    let mut rows = 0;
+    while let Some(batch) = stream.next().await {
+        rows += batch?.num_rows();
+    }
+    assert_eq!(rows, 100_000);
+    Ok(())
+}
+
 /// This test case is for a previously detected bug:
 /// When `ExternalSorter` has read all input batches
 /// - It has spilled many sorted runs to disk
