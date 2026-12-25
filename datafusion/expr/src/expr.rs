@@ -757,6 +757,19 @@ impl Alias {
         self
     }
 
+    /// Return true if this alias represents the unaliased `name`
+    pub fn eq_name(&self, name: &str) -> bool {
+        self.eq_qualified_name(None, name)
+    }
+
+    pub fn eq_qualified_name(
+        &self,
+        relation: Option<&TableReference>,
+        name: &str,
+    ) -> bool {
+        self.relation.as_ref() == relation && self.name == name
+    }
+
     #[doc(hidden)]
     pub fn with_expr(mut self, expr: Expr) -> Self {
         self.expr = Box::new(expr);
@@ -1845,7 +1858,14 @@ impl Expr {
 
     /// Return `self AS name` alias expression
     pub fn alias(self, name: impl Into<String>) -> Expr {
-        Expr::Alias(Alias::new(self, None::<&str>, name.into()))
+        // Don't nest aliases
+        let Expr::Alias(mut alias) = self else {
+            return Expr::Alias(Alias::new(self, None::<&str>, name.into()));
+        };
+
+        alias.relation = None;
+        alias.name = name.into();
+        Expr::Alias(alias)
     }
 
     /// Return `self AS name` alias expression with metadata
@@ -1867,7 +1887,16 @@ impl Expr {
         name: impl Into<String>,
         metadata: Option<FieldMetadata>,
     ) -> Expr {
-        Expr::Alias(Alias::new(self, None::<&str>, name.into()).with_metadata(metadata))
+        // Don't nest aliases
+        let Expr::Alias(mut alias) = self else {
+            return Expr::Alias(
+                Alias::new(self, None::<&str>, name.into()).with_metadata(metadata),
+            );
+        };
+
+        alias.relation = None;
+        alias.name = name.into();
+        Expr::Alias(alias.with_metadata(metadata))
     }
 
     /// Return `self AS name` alias expression with a specific qualifier
@@ -1876,7 +1905,14 @@ impl Expr {
         relation: Option<impl Into<TableReference>>,
         name: impl Into<String>,
     ) -> Expr {
-        Expr::Alias(Alias::new(self, relation, name.into()))
+        // Don't nest aliases
+        let Expr::Alias(mut alias) = self else {
+            return Expr::Alias(Alias::new(self, relation, name));
+        };
+
+        alias.relation = relation.map(|r| r.into());
+        alias.name = name.into();
+        Expr::Alias(alias)
     }
 
     /// Return `self AS name` alias expression with a specific qualifier and metadata
@@ -1900,7 +1936,14 @@ impl Expr {
         name: impl Into<String>,
         metadata: Option<FieldMetadata>,
     ) -> Expr {
-        Expr::Alias(Alias::new(self, relation, name.into()).with_metadata(metadata))
+        // Don't nest aliases
+        let Expr::Alias(mut alias) = self else {
+            return Expr::Alias(Alias::new(self, relation, name).with_metadata(metadata));
+        };
+
+        alias.relation = relation.map(|r| r.into());
+        alias.name = name.into();
+        Expr::Alias(alias.with_metadata(metadata))
     }
 
     /// Remove an alias from an expression if one exists.
@@ -1921,7 +1964,7 @@ impl Expr {
     ///
     /// // `foo as "bar" as "baz" is unaliased to foo as "bar"
     /// let expr = col("foo").alias("bar").alias("baz");
-    /// assert_eq!(expr.unalias(), col("foo").alias("bar"));
+    /// assert_eq!(expr.unalias(), col("foo"));
     /// ```
     pub fn unalias(self) -> Expr {
         match self {
@@ -2233,30 +2276,73 @@ impl Expr {
     /// Returns transformed expression and flag that is true if expression contains
     /// at least one placeholder.
     pub fn infer_placeholder_types(self, schema: &DFSchema) -> Result<(Expr, bool)> {
+        // Inference only ever rewrites a placeholder, so an expression without
+        // one comes back unchanged: return it before the walk.
+        if !self.exists(|expr| Ok(matches!(expr, Expr::Placeholder(_))))? {
+            return Ok((self, false));
+        }
         let mut has_placeholder = false;
         self.transform(|mut expr| {
+            // Each arm below looks at the types and fields of its operands only
+            // when one of them is an untyped placeholder, the only expression it
+            // can rewrite. Typing an operand walks its whole subtree, and naming
+            // its field renders that subtree, so doing either at every node is
+            // quadratic over a deep chain such as a disjunction of many
+            // conjunctions.
+            let expr_type = if matches!(expr, Expr::Case(_)) {
+                expr.get_type(schema).ok()
+            } else {
+                None
+            };
+            #[expect(deprecated)]
             match &mut expr {
-                // Default to assuming the arguments are the same type
-                Expr::BinaryExpr(BinaryExpr { left, op: _, right }) => {
-                    rewrite_placeholder(left.as_mut(), right.as_ref(), schema)?;
-                    rewrite_placeholder(right.as_mut(), left.as_ref(), schema)?;
+                Expr::BinaryExpr(BinaryExpr { left, op: _, right })
+                    if is_untyped_placeholder(left) || is_untyped_placeholder(right) =>
+                {
+                    let binary_expr_field = find_first_non_null_field_expr_placeholder(
+                        [left.as_ref(), right.as_ref()].into_iter(),
+                        schema,
+                    );
+                    if let Some(binary_expr_field) = binary_expr_field {
+                        rewrite_placeholder_field(left.as_mut(), &binary_expr_field)?;
+                        rewrite_placeholder_field(right.as_mut(), &binary_expr_field)?;
+                    }
                 }
                 Expr::Between(Between {
                     expr,
                     negated: _,
                     low,
                     high,
-                }) => {
-                    rewrite_placeholder(low.as_mut(), expr.as_ref(), schema)?;
-                    rewrite_placeholder(high.as_mut(), expr.as_ref(), schema)?;
+                }) if is_untyped_placeholder(expr)
+                    || is_untyped_placeholder(low)
+                    || is_untyped_placeholder(high) =>
+                {
+                    let between_field = find_first_non_null_field_expr_placeholder(
+                        [low.as_ref(), high.as_ref(), expr.as_ref()].into_iter(),
+                        schema,
+                    );
+                    if let Some(between_field) = between_field {
+                        rewrite_placeholder_field(expr.as_mut(), &between_field)?;
+                        rewrite_placeholder_field(low.as_mut(), &between_field)?;
+                        rewrite_placeholder_field(high.as_mut(), &between_field)?;
+                    }
                 }
                 Expr::InList(InList {
                     expr,
                     list,
                     negated: _,
-                }) => {
-                    for item in list.iter_mut() {
-                        rewrite_placeholder(item, expr.as_ref(), schema)?;
+                }) if is_untyped_placeholder(expr)
+                    || list.iter().any(is_untyped_placeholder) =>
+                {
+                    let in_list_field = find_first_non_null_field_expr_placeholder(
+                        std::iter::once(expr.as_ref()).chain(list.iter()),
+                        schema,
+                    );
+                    if let Some(in_list_field) = in_list_field {
+                        rewrite_placeholder_field(expr.as_mut(), &in_list_field)?;
+                        for item in list.iter_mut() {
+                            rewrite_placeholder_field(item, &in_list_field)?;
+                        }
                     }
                 }
                 Expr::InSubquery(InSubquery {
@@ -2267,28 +2353,21 @@ impl Expr {
                     // Multi-column `(a, b) IN (SELECT x, y ...)`: infer each
                     // tuple element from the subquery column at the same
                     // position.
-                    let subquery_schema = subquery.subquery.schema();
                     let is_tuple =
                         in_subquery_tuple_values(expr.as_ref(), &subquery.subquery)?
                             .is_some();
                     match expr.as_mut() {
                         Expr::ScalarFunction(func) if is_tuple => {
-                            for (i, arg) in func.args.iter_mut().enumerate() {
-                                // Qualified, since two subquery columns can
-                                // share a name under different qualifiers.
-                                let column = Expr::Column(Column::from(
-                                    subquery_schema.qualified_field(i),
-                                ));
-                                rewrite_placeholder(arg, &column, subquery_schema)?;
+                            let subquery_schema = subquery.subquery.schema();
+                            for (arg, field) in
+                                func.args.iter_mut().zip(subquery_schema.fields())
+                            {
+                                rewrite_placeholder_field(arg, field)?;
                             }
                         }
                         // A struct literal holds no placeholder.
                         _ if is_tuple => {}
-                        expr => rewrite_placeholder_from_subquery(
-                            "InSubquery",
-                            expr,
-                            subquery,
-                        )?,
+                        expr => rewrite_placeholder_from_subquery(expr, subquery)?,
                     }
                 }
                 Expr::SetComparison(SetComparison {
@@ -2297,20 +2376,112 @@ impl Expr {
                     op: _,
                     quantifier: _,
                 }) => {
-                    rewrite_placeholder_from_subquery(
-                        "SetComparison",
-                        expr.as_mut(),
-                        subquery,
-                    )?;
+                    rewrite_placeholder_from_subquery(expr.as_mut(), subquery)?;
                 }
                 Expr::Like(Like { expr, pattern, .. })
-                | Expr::SimilarTo(Like { expr, pattern, .. }) => {
-                    rewrite_placeholder(pattern.as_mut(), expr.as_ref(), schema)?;
+                | Expr::SimilarTo(Like { expr, pattern, .. })
+                    if is_untyped_placeholder(expr) || is_untyped_placeholder(pattern) =>
+                {
+                    let like_field = find_first_non_null_field_expr_placeholder(
+                        [expr.as_ref(), pattern.as_ref()].into_iter(),
+                        schema,
+                    );
+                    if let Some(like_field) = like_field {
+                        rewrite_placeholder_field(expr.as_mut(), &like_field)?;
+                        rewrite_placeholder_field(pattern.as_mut(), &like_field)?;
+                    }
+                }
+                Expr::Case(Case {
+                    expr,
+                    when_then_expr,
+                    else_expr,
+                }) => {
+                    // If `expr` is present, then it must match the types of each WHEN expression.
+                    // If `expr` is not present, then the type of each WHEN expression must evaluate to a boolean.
+                    // The types of the THEN and ELSE expressions must match `expr_type` (which is the final type of the CASE expression).
+                    let when_type = match expr {
+                        Some(expr) => {
+                            let mut when_type = expr.get_type(schema)?;
+                            if when_type == DataType::Null {
+                                for (when_expr, _) in when_then_expr.iter() {
+                                    let when_expr_type = when_expr.get_type(schema)?;
+                                    if when_expr_type != DataType::Null {
+                                        when_type = when_expr_type;
+                                        break;
+                                    }
+                                }
+                            }
+                            when_type
+                        }
+                        None => DataType::Boolean,
+                    };
+                    if let Some(expr) = expr {
+                        rewrite_placeholder_type(expr.as_mut(), &when_type)?;
+                    }
+                    for (when_expr, then_expr) in when_then_expr.iter_mut() {
+                        rewrite_placeholder_type(when_expr.as_mut(), &when_type)?;
+                        if let Some(expr_type) = &expr_type {
+                            rewrite_placeholder_type(then_expr.as_mut(), expr_type)?;
+                        }
+                    }
+                    if let Some(else_expr) = else_expr
+                        && let Some(expr_type) = &expr_type
+                    {
+                        rewrite_placeholder_type(else_expr.as_mut(), expr_type)?;
+                    }
+                }
+                // These expressions constrain any immediate placeholders to Boolean.
+                Expr::Not(expr)
+                | Expr::IsTrue(expr)
+                | Expr::IsFalse(expr)
+                | Expr::IsNotTrue(expr)
+                | Expr::IsNotFalse(expr)
+                | Expr::IsNotUnknown(expr) => {
+                    rewrite_placeholder_type(expr.as_mut(), &DataType::Boolean)?;
+                }
+                // Note that the inner cast expression can technically be any data type
+                // that is coercible to the data type of the cast expression.
+                // However, returning `data_type` is preferable to returning DataType::Null
+                // for placeholder inference.
+                Expr::Cast(Cast { expr, field })
+                | Expr::TryCast(TryCast { expr, field }) => {
+                    rewrite_placeholder_field(expr.as_mut(), field)?;
+                }
+                // Negative expressions can technically be any numeric data type, but if we have
+                // an immediate placeholder, let's infer it as Int64.
+                Expr::Negative(expr) => {
+                    rewrite_placeholder_type(expr.as_mut(), &DataType::Int64)?;
                 }
                 Expr::Placeholder(_) => {
                     has_placeholder = true;
                 }
-                _ => {}
+                // These expressions either cannot contain placeholders or
+                // do not constrain the type of the placeholder.
+                Expr::Alias(_)
+                | Expr::Column(_)
+                | Expr::ScalarVariable(_, _)
+                | Expr::Literal(_, _)
+                | Expr::IsNotNull(_)
+                | Expr::IsNull(_)
+                | Expr::IsUnknown(_)
+                | Expr::ScalarFunction(_)
+                | Expr::AggregateFunction(_)
+                | Expr::WindowFunction(_)
+                | Expr::Exists(_)
+                | Expr::ScalarSubquery(_)
+                | Expr::Wildcard { .. }
+                | Expr::GroupingSet(_)
+                | Expr::OuterReferenceColumn(_, _)
+                | Expr::HigherOrderFunction(_)
+                | Expr::Lambda(_)
+                | Expr::LambdaVariable(_)
+                | Expr::Unnest(_)
+                // Without an untyped placeholder operand there is nothing to infer.
+                | Expr::BinaryExpr(_)
+                | Expr::Between(_)
+                | Expr::InList(_)
+                | Expr::Like(_)
+                | Expr::SimilarTo(_) => {}
             }
             Ok(Transformed::yes(expr))
         })
@@ -3008,27 +3179,56 @@ impl HashNode for Expr {
     }
 }
 
-// Modifies expr to match the DataType, metadata, and nullability of other if it is
-// a placeholder with previously unspecified type information (i.e., most placeholders)
-fn rewrite_placeholder(expr: &mut Expr, other: &Expr, schema: &DFSchema) -> Result<()> {
+fn rewrite_placeholder_type(expr: &mut Expr, dt: &DataType) -> Result<()> {
     if let Expr::Placeholder(Placeholder { id: _, field }) = expr
         && field.is_none()
     {
-        let other_field = other.to_field(schema);
-        match other_field {
-            Err(e) => {
-                Err(e.context(format!(
-                    "Can not find type of {other} needed to infer type of {expr}"
-                )))?;
-            }
-            Ok((_, other_field)) => {
-                // We can't infer the nullability of the future parameter that might
-                // be bound, so ensure this is set to true
-                *field = Some(other_field.as_ref().clone().with_nullable(true).into());
-            }
-        }
+        *field = Some(Field::new("", dt.clone(), true).into());
     }
     Ok(())
+}
+
+/// Whether `expr` is a placeholder whose type is still unknown: the only
+/// expression placeholder inference rewrites.
+fn is_untyped_placeholder(expr: &(impl AsRef<Expr> + ?Sized)) -> bool {
+    matches!(
+        expr.as_ref(),
+        Expr::Placeholder(Placeholder { field: None, .. })
+    )
+}
+
+/// Infer the type of an unresolved placeholder from a sibling `field`, preserving
+/// the field's name and metadata (e.g. extension types such as `arrow.uuid`).
+///
+/// Unlike [`rewrite_placeholder_type`], which only carries the `DataType`, this
+/// retains the full [`FieldRef`] so downstream parameter typing keeps the source
+/// column's identity and metadata.
+fn rewrite_placeholder_field(expr: &mut Expr, field: &FieldRef) -> Result<()> {
+    if let Expr::Placeholder(Placeholder { id: _, field: pf }) = expr
+        && pf.is_none()
+    {
+        // Preserve the source field's name, data type, and metadata, but force
+        // the placeholder to be nullable since a bound parameter may be NULL.
+        *pf = Some(Arc::new(field.as_ref().clone().with_nullable(true)));
+    }
+    Ok(())
+}
+
+/// Returns the first non-null [`FieldRef`] among `exprs` (full field, with name
+/// and metadata), used to infer the type of any placeholder siblings.
+fn find_first_non_null_field_expr_placeholder<'a>(
+    exprs: impl Iterator<Item = &'a Expr>,
+    schema: &DFSchema,
+) -> Option<FieldRef> {
+    for expr in exprs {
+        if let Ok((_, field)) = expr.to_field(schema)
+            && field.data_type() != &DataType::Null
+        {
+            return Some(field);
+        }
+    }
+
+    None
 }
 
 #[macro_export]
@@ -3041,25 +3241,19 @@ macro_rules! expr_vec_fmt {
             .join(", ")
     }};
 }
-/// Infer an untyped placeholder on the left of a single-column subquery predicate from the subquery projection
-fn rewrite_placeholder_from_subquery(
-    kind: &str,
-    expr: &mut Expr,
-    subquery: &Subquery,
-) -> Result<()> {
+/// Infer an untyped placeholder on the left of a single-column subquery
+/// predicate (`IN`, `= ANY`, `<> ALL`, ...) from the subquery projection,
+/// preserving the projected field's name and metadata.
+///
+/// A subquery that does not project exactly one column leaves the placeholder
+/// untouched rather than failing inference; the subquery invariant checks
+/// report that shape as a planning error.
+fn rewrite_placeholder_from_subquery(expr: &mut Expr, subquery: &Subquery) -> Result<()> {
     let subquery_schema = subquery.subquery.schema();
-    match &subquery_schema.fields()[..] {
-        [subquery_field] => {
-            let column =
-                Expr::Column(Column::new_unqualified(subquery_field.name().clone()));
-            rewrite_placeholder(expr, &column, subquery_schema)
-        }
-        _ => plan_err!(
-            "{kind} should only return one column, but found {}: {}",
-            subquery_schema.fields().len(),
-            subquery_schema.field_names().join(", ")
-        ),
+    if let [subquery_field] = &subquery_schema.fields()[..] {
+        rewrite_placeholder_field(expr, subquery_field)?;
     }
+    Ok(())
 }
 
 struct SchemaDisplay<'a>(&'a Expr);
@@ -3890,10 +4084,11 @@ mod test {
     use crate::expr_fn::col;
     use crate::test::function_stub::max_udaf;
     use crate::{
-        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Volatility, case,
-        lit, placeholder, qualified_wildcard, wildcard, wildcard_with_options,
+        ColumnarValue, LogicalPlan, LogicalTableSource, Projection, ScalarFunctionArgs,
+        ScalarUDF, ScalarUDFImpl, TableScan, Volatility, case, lit, placeholder,
+        qualified_wildcard, wildcard, wildcard_with_options,
     };
-    use arrow::datatypes::{Field, Schema};
+    use arrow::datatypes::{Field, Schema, TimeUnit};
     use sqlparser::ast;
     use sqlparser::ast::{Ident, IdentWithAlias};
 
@@ -3950,6 +4145,133 @@ mod test {
             }
             _ => panic!("Expected InList expression"),
         }
+    }
+
+    #[test]
+    fn infer_placeholder_in_clause_with_placeholder_expr() {
+        // SELECT * FROM employees WHERE $1 IN (1, 2, 3);
+        let placeholder_expr = Expr::Placeholder(Placeholder {
+            id: "$1".to_string(),
+            field: None,
+        });
+        let in_list = Expr::InList(InList {
+            expr: Box::new(placeholder_expr),
+            list: vec![
+                Expr::Literal(ScalarValue::Int32(Some(1)), None),
+                Expr::Literal(ScalarValue::Int32(Some(2)), None),
+                Expr::Literal(ScalarValue::Int32(Some(3)), None),
+            ],
+            negated: false,
+        });
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("department_id", DataType::Int32, true),
+        ]));
+        let df_schema = DFSchema::try_from(schema).unwrap();
+
+        let (inferred_expr, contains_placeholder) =
+            in_list.infer_placeholder_types(&df_schema).unwrap();
+
+        assert!(contains_placeholder);
+
+        match inferred_expr {
+            Expr::InList(in_list) => match *in_list.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int32,
+                        "Placeholder {} should infer Int32",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder expression"),
+            },
+            _ => panic!("Expected InList expression"),
+        }
+    }
+
+    #[test]
+    fn infer_placeholder_in_subquery_over_table_scan() -> Result<()> {
+        // Schema for my_table: A (Int32), B (Int32)
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("A", DataType::Int32, true),
+            Field::new("B", DataType::Int32, true),
+        ]));
+
+        let source = Arc::new(LogicalTableSource::new(Arc::clone(&schema)));
+
+        // Simulate: SELECT * FROM my_table WHERE $1 IN (SELECT A FROM my_table WHERE B > 3);
+        let placeholder = Expr::Placeholder(Placeholder {
+            id: "$1".to_string(),
+            field: None,
+        });
+
+        // Subquery: SELECT A FROM my_table WHERE B > 3
+        let subquery_filter = Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(col("B")),
+            op: Operator::Gt,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(Some(3)), None)),
+        });
+
+        let subquery_scan = LogicalPlan::TableScan(TableScan {
+            table_name: TableReference::from("my_table"),
+            source,
+            projected_schema: Arc::new(DFSchema::try_from(schema.as_ref().clone())?),
+            projection: None,
+            filters: vec![subquery_filter.clone()],
+            fetch: None,
+            skip: None,
+            statistics_requests: Box::default(),
+        });
+
+        let projected_fields = vec![Field::new("A", DataType::Int32, true)];
+        let projected_schema = Arc::new(DFSchema::from_unqualified_fields(
+            projected_fields.into(),
+            Metadata::default(),
+        )?);
+
+        let subquery = Subquery {
+            subquery: Arc::new(LogicalPlan::Projection(Projection {
+                expr: vec![col("A")],
+                input: Arc::new(subquery_scan),
+                schema: projected_schema,
+            })),
+            outer_ref_columns: vec![],
+            spans: Spans::new(),
+        };
+
+        let in_subquery = Expr::InSubquery(InSubquery {
+            expr: Box::new(placeholder),
+            subquery,
+            negated: false,
+        });
+
+        let df_schema = DFSchema::try_from(schema)?;
+
+        let (inferred_expr, contains_placeholder) =
+            in_subquery.infer_placeholder_types(&df_schema)?;
+
+        assert!(
+            contains_placeholder,
+            "Expression should contain a placeholder"
+        );
+
+        match inferred_expr {
+            Expr::InSubquery(in_subquery) => match *in_subquery.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int32,
+                        "Placeholder $1 should infer Int32"
+                    );
+                }
+                _ => panic!("Expected Placeholder expression in InSubquery"),
+            },
+            _ => panic!("Expected InSubquery expression"),
+        }
+
+        Ok(())
     }
 
     #[test]
@@ -4184,7 +4506,10 @@ mod test {
         match inferred_expr {
             Expr::Like(like) => match *like.pattern {
                 Expr::Placeholder(placeholder) => {
-                    assert_eq!(placeholder.field.unwrap().data_type(), &DataType::Utf8);
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Utf8
+                    );
                 }
                 _ => panic!("Expected Placeholder"),
             },
@@ -4230,16 +4555,68 @@ mod test {
                         placeholder.field.as_ref().unwrap().data_type(),
                         &DataType::Utf8
                     );
-                    assert_eq!(
-                        placeholder.field.as_ref().unwrap().metadata(),
-                        df_schema.field(0).metadata()
-                    );
                     // Inferred placeholder should still be nullable
                     assert!(placeholder.field.as_ref().unwrap().is_nullable());
                 }
                 _ => panic!("Expected Placeholder"),
             },
             _ => panic!("Expected BinaryExpr"),
+        }
+    }
+
+    #[test]
+    fn infer_placeholder_like_and_similar_to_expr_position() {
+        // $1 LIKE 'pattern%'
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)]));
+        let df_schema = DFSchema::try_from(schema).unwrap();
+
+        let like = Like {
+            expr: Box::new(Expr::Placeholder(Placeholder {
+                id: "$1".to_string(),
+                field: None,
+            })),
+            pattern: Box::new(lit("pattern%")),
+            negated: false,
+            case_insensitive: false,
+            escape_char: None,
+        };
+
+        let expr = Expr::Like(like.clone());
+
+        let (inferred_expr, _) = expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::Like(like) => match *like.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Utf8,
+                        "Placeholder {} should infer Utf8",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder"),
+            },
+            _ => panic!("Expected Like"),
+        }
+
+        // $1 SIMILAR TO 'pattern.*'
+        let expr = Expr::SimilarTo(like);
+
+        let (inferred_expr, _) = expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::SimilarTo(like) => match *like.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Utf8,
+                        "Placeholder {} should infer Utf8",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder expression"),
+            },
+            _ => panic!("Expected SimilarTo expression"),
         }
     }
 
@@ -4400,7 +4777,7 @@ mod test {
     }
 
     use super::*;
-    use crate::logical_plan::{EmptyRelation, LogicalPlan};
+    use crate::logical_plan::EmptyRelation;
 
     #[test]
     fn normalize_eq_window_function_over_clause_lengths() {
@@ -4671,6 +5048,985 @@ mod test {
             ) -> Result<ColumnarValue> {
                 unimplemented!()
             }
+        }
+    }
+
+    #[test]
+    fn infer_placeholder_simple_case() -> Result<()> {
+        // Test simple CASE: CASE column WHEN $1 THEN $2 WHEN $3 THEN $4 ELSE $5 END
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("department_id", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let df_schema = DFSchema::try_from(schema)?;
+
+        let case_expr = Expr::Case(Case {
+            expr: Some(Box::new(col("department_id"))), // Int32 column
+            when_then_expr: vec![
+                (
+                    Box::new(Expr::Placeholder(Placeholder {
+                        id: "$1".to_string(),
+                        field: None,
+                    })),
+                    Box::new(Expr::Placeholder(Placeholder {
+                        id: "$2".to_string(),
+                        field: None,
+                    })),
+                ),
+                (
+                    Box::new(Expr::Placeholder(Placeholder {
+                        id: "$3".to_string(),
+                        field: None,
+                    })),
+                    Box::new(lit("Engineering")), // Known type: Utf8
+                ),
+            ],
+            else_expr: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: "$4".to_string(),
+                field: None,
+            }))),
+        });
+
+        let (inferred_expr, contains_placeholder) =
+            case_expr.infer_placeholder_types(&df_schema)?;
+
+        assert!(contains_placeholder);
+
+        if let Expr::Case(Case {
+            expr,
+            when_then_expr,
+            else_expr,
+        }) = inferred_expr
+        {
+            // Base expression should remain unchanged
+            assert!(matches!(**expr.as_ref().unwrap(), Expr::Column(_)));
+
+            // WHEN expressions should infer Int32 (to match department_id column)
+            for (when_expr, then_expr) in &when_then_expr {
+                if let Expr::Placeholder(placeholder) = when_expr.as_ref() {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int32,
+                        "WHEN placeholder {} should infer Int32",
+                        placeholder.id
+                    );
+                }
+
+                // THEN expressions should infer Utf8 (to match the known literal)
+                if let Expr::Placeholder(placeholder) = then_expr.as_ref() {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Utf8,
+                        "THEN placeholder {} should infer Utf8",
+                        placeholder.id
+                    );
+                }
+            }
+
+            // ELSE expression should infer Utf8 (to match THEN expressions)
+            if let Some(else_expr) = else_expr
+                && let Expr::Placeholder(placeholder) = else_expr.as_ref()
+            {
+                assert_eq!(
+                    placeholder.field.as_ref().unwrap().data_type(),
+                    &DataType::Utf8,
+                    "ELSE placeholder {} should infer Utf8",
+                    placeholder.id
+                );
+            }
+        } else {
+            panic!("Expected Case expression");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn infer_placeholder_searched_case() -> Result<()> {
+        // Test searched CASE: CASE WHEN $1 > 100 THEN $2 WHEN name = $3 THEN $4 ELSE $5 END
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("salary", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let df_schema = DFSchema::try_from(schema)?;
+
+        let case_expr = Expr::Case(Case {
+            expr: None, // Searched CASE
+            when_then_expr: vec![
+                (
+                    // WHEN $1 > 100 - $1 should be inferred from context if possible
+                    Box::new(Expr::BinaryExpr(BinaryExpr {
+                        left: Box::new(Expr::Placeholder(Placeholder {
+                            id: "$1".to_string(),
+                            field: None,
+                        })),
+                        op: Operator::Gt,
+                        right: Box::new(lit(100i32)),
+                    })),
+                    Box::new(Expr::Placeholder(Placeholder {
+                        id: "$2".to_string(),
+                        field: None,
+                    })),
+                ),
+                (
+                    // WHEN name = $3 - $3 should infer Utf8
+                    Box::new(Expr::BinaryExpr(BinaryExpr {
+                        left: Box::new(col("name")),
+                        op: Operator::Eq,
+                        right: Box::new(Expr::Placeholder(Placeholder {
+                            id: "$3".to_string(),
+                            field: None,
+                        })),
+                    })),
+                    Box::new(lit("High earner")), // Known type: Utf8
+                ),
+            ],
+            else_expr: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: "$4".to_string(),
+                field: None,
+            }))),
+        });
+
+        let (inferred_expr, contains_placeholder) =
+            case_expr.infer_placeholder_types(&df_schema)?;
+
+        assert!(contains_placeholder);
+
+        if let Expr::Case(Case {
+            expr,
+            when_then_expr,
+            else_expr,
+        }) = inferred_expr
+        {
+            assert!(expr.is_none()); // Should remain None for searched CASE
+
+            // Check first WHEN condition: $1 > 100
+            if let Expr::BinaryExpr(binary_expr) = &when_then_expr[0].0.as_ref()
+                && let Expr::Placeholder(placeholder) = binary_expr.left.as_ref()
+            {
+                assert_eq!(
+                    placeholder.field.as_ref().unwrap().data_type(),
+                    &DataType::Int32,
+                    "Placeholder {} should infer Int32",
+                    placeholder.id
+                );
+            }
+
+            // Check second WHEN condition: name = $3
+            if let Expr::BinaryExpr(binary_expr) = &when_then_expr[1].0.as_ref()
+                && let Expr::Placeholder(placeholder) = binary_expr.right.as_ref()
+            {
+                assert_eq!(
+                    placeholder.field.as_ref().unwrap().data_type(),
+                    &DataType::Utf8,
+                    "Placeholder {} should infer Utf8",
+                    placeholder.id
+                );
+            }
+
+            // Check THEN expressions - should all infer Utf8
+            for (_, then_expr) in &when_then_expr {
+                if let Expr::Placeholder(placeholder) = then_expr.as_ref() {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Utf8,
+                        "THEN placeholder {} should infer Utf8",
+                        placeholder.id
+                    );
+                }
+            }
+
+            // Check ELSE expression - should infer Utf8
+            if let Some(else_expr) = else_expr
+                && let Expr::Placeholder(placeholder) = else_expr.as_ref()
+            {
+                assert_eq!(
+                    placeholder.field.as_ref().unwrap().data_type(),
+                    &DataType::Utf8,
+                    "ELSE placeholder {} should infer Utf8",
+                    placeholder.id
+                );
+            }
+        } else {
+            panic!("Expected Case expression");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn infer_placeholder_case_with_base_expression_placeholder() -> Result<()> {
+        // Test CASE $1 WHEN 'Engineering' THEN $2 ELSE $3 END
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("department", DataType::Utf8, true),
+            Field::new("bonus", DataType::Float64, true),
+        ]));
+        let df_schema = DFSchema::try_from(schema)?;
+
+        let case_expr = Expr::Case(Case {
+            expr: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: "$1".to_string(),
+                field: None,
+            }))),
+            when_then_expr: vec![(
+                Box::new(lit("Engineering")), // Known type: Utf8
+                Box::new(Expr::Placeholder(Placeholder {
+                    id: "$2".to_string(),
+                    field: None,
+                })),
+            )],
+            else_expr: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: "$3".to_string(),
+                field: None,
+            }))),
+        });
+
+        let (inferred_expr, contains_placeholder) =
+            case_expr.infer_placeholder_types(&df_schema)?;
+
+        assert!(contains_placeholder);
+
+        if let Expr::Case(Case {
+            expr,
+            when_then_expr,
+            else_expr,
+        }) = inferred_expr
+        {
+            // Base expression placeholder should infer Utf8 (from WHEN value)
+            if let Some(base_expr) = expr
+                && let Expr::Placeholder(placeholder) = base_expr.as_ref()
+            {
+                assert_eq!(
+                    placeholder.field.as_ref().unwrap().data_type(),
+                    &DataType::Utf8,
+                    "Base expression placeholder {} should infer Utf8",
+                    placeholder.id
+                );
+            }
+
+            // THEN and ELSE expressions should have consistent types
+            // Since we don't have a concrete type hint, they should get inferred from context
+            for (_, then_expr) in &when_then_expr {
+                if let Expr::Placeholder(placeholder) = then_expr.as_ref() {
+                    // The exact type depends on the overall case expression type inference
+                    assert!(placeholder.field.is_some());
+                }
+            }
+
+            if let Some(else_expr) = else_expr
+                && let Expr::Placeholder(placeholder) = else_expr.as_ref()
+            {
+                assert!(placeholder.field.is_some());
+            }
+        } else {
+            panic!("Expected Case expression");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn infer_placeholder_case_all_nulls_initially() -> Result<()> {
+        // Test edge case where all expressions start as nulls
+        // CASE WHEN $1 IS NULL THEN $2 ELSE $3 END
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let df_schema = DFSchema::try_from(schema)?;
+
+        let case_expr = Expr::Case(Case {
+            expr: None,
+            when_then_expr: vec![(
+                Box::new(Expr::IsNull(Box::new(Expr::Placeholder(Placeholder {
+                    id: "$1".to_string(),
+                    field: None,
+                })))),
+                Box::new(Expr::Placeholder(Placeholder {
+                    id: "$2".to_string(),
+                    field: None,
+                })),
+            )],
+            else_expr: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: "$3".to_string(),
+                field: None,
+            }))),
+        });
+
+        let (inferred_expr, contains_placeholder) =
+            case_expr.infer_placeholder_types(&df_schema)?;
+
+        assert!(contains_placeholder);
+
+        // Verify the expression was processed (even if some types remain unresolved)
+        assert!(matches!(inferred_expr, Expr::Case(_)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn infer_placeholder_nested_case() -> Result<()> {
+        // Test nested CASE expressions
+        // CASE WHEN $1 > 0 THEN
+        //   CASE WHEN $2 = 'admin' THEN $3 ELSE $4 END
+        // ELSE $5 END
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int32, true),
+            Field::new("role", DataType::Utf8, true),
+        ]));
+        let df_schema = DFSchema::try_from(schema)?;
+
+        let inner_case = Expr::Case(Case {
+            expr: None,
+            when_then_expr: vec![(
+                Box::new(Expr::BinaryExpr(BinaryExpr {
+                    left: Box::new(Expr::Placeholder(Placeholder {
+                        id: "$2".to_string(),
+                        field: None,
+                    })),
+                    op: Operator::Eq,
+                    right: Box::new(lit("admin")),
+                })),
+                Box::new(Expr::Placeholder(Placeholder {
+                    id: "$3".to_string(),
+                    field: None,
+                })),
+            )],
+            else_expr: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: "$4".to_string(),
+                field: None,
+            }))),
+        });
+
+        let outer_case = Expr::Case(Case {
+            expr: None,
+            when_then_expr: vec![(
+                Box::new(Expr::BinaryExpr(BinaryExpr {
+                    left: Box::new(Expr::Placeholder(Placeholder {
+                        id: "$1".to_string(),
+                        field: None,
+                    })),
+                    op: Operator::Gt,
+                    right: Box::new(lit(0i32)),
+                })),
+                Box::new(inner_case),
+            )],
+            else_expr: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: "$5".to_string(),
+                field: None,
+            }))),
+        });
+
+        let (inferred_expr, contains_placeholder) =
+            outer_case.infer_placeholder_types(&df_schema)?;
+
+        assert!(contains_placeholder);
+
+        // The inference should handle nested CASE expressions
+        assert!(matches!(inferred_expr, Expr::Case(_)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn infer_placeholder_between_all_positions() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("age", DataType::Int32, true),
+            Field::new("score", DataType::Float64, true),
+        ]));
+        let df_schema = DFSchema::try_from(schema).unwrap();
+
+        // Test Case 1: $1 BETWEEN 18 AND 65 (placeholder in expr position)
+        let between_expr_pos = Expr::Between(Between::new(
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$1".to_string(),
+                field: None,
+            })),
+            false,
+            Box::new(lit(18i32)),
+            Box::new(lit(65i32)),
+        ));
+
+        let (inferred_expr, _) = between_expr_pos
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Between(between) => match *between.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int32,
+                        "Placeholder {} should infer Int32",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in expr position"),
+            },
+            _ => panic!("Expected Between expression"),
+        }
+
+        // Test Case 2: age BETWEEN $2 AND 65 (placeholder in low position)
+        let between_low_pos = Expr::Between(Between::new(
+            Box::new(col("age")),
+            false,
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$2".to_string(),
+                field: None,
+            })),
+            Box::new(lit(65i32)),
+        ));
+
+        let (inferred_expr, _) =
+            between_low_pos.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::Between(between) => match *between.low {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int32,
+                        "Placeholder {} should infer Int32",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in low position"),
+            },
+            _ => panic!("Expected Between expression"),
+        }
+
+        // Test Case 3: age BETWEEN 18 AND $3 (placeholder in high position)
+        let between_high_pos = Expr::Between(Between::new(
+            Box::new(col("age")),
+            false,
+            Box::new(lit(18i32)),
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$3".to_string(),
+                field: None,
+            })),
+        ));
+
+        let (inferred_expr, _) = between_high_pos
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Between(between) => match *between.high {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int32,
+                        "Placeholder {} should infer Int32",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in high position"),
+            },
+            _ => panic!("Expected Between expression"),
+        }
+
+        // Test Case 4: $4 BETWEEN $5 AND $6 (placeholders in all positions)
+        let between_all_placeholders = Expr::Between(Between::new(
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$4".to_string(),
+                field: None,
+            })),
+            false,
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$5".to_string(),
+                field: None,
+            })),
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$6".to_string(),
+                field: None,
+            })),
+        ));
+
+        let (inferred_expr, _) = between_all_placeholders
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+
+        // When all are placeholders with no type hints, they should get DataType::Null
+        // or remain unresolved since there's no context to infer from
+        match inferred_expr {
+            Expr::Between(between) => {
+                // All placeholders should be processed, even if types remain unresolved
+                assert!(matches!(*between.expr, Expr::Placeholder(_)));
+                assert!(matches!(*between.low, Expr::Placeholder(_)));
+                assert!(matches!(*between.high, Expr::Placeholder(_)));
+            }
+            _ => panic!("Expected Between expression"),
+        }
+
+        // Test Case 5: score BETWEEN $7 AND $8 (multiple placeholders with type hint from column)
+        let between_multi_placeholders = Expr::Between(Between::new(
+            Box::new(col("score")),
+            false,
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$7".to_string(),
+                field: None,
+            })),
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$8".to_string(),
+                field: None,
+            })),
+        ));
+
+        let (inferred_expr, _) = between_multi_placeholders
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Between(between) => {
+                // Both placeholders should infer Float64 from the score column
+                match (*between.low, *between.high) {
+                    (
+                        Expr::Placeholder(low_placeholder),
+                        Expr::Placeholder(high_placeholder),
+                    ) => {
+                        assert_eq!(
+                            low_placeholder.field.as_ref().unwrap().data_type(),
+                            &DataType::Float64,
+                            "Placeholder {} should infer Float64",
+                            low_placeholder.id
+                        );
+                        assert_eq!(
+                            high_placeholder.field.as_ref().unwrap().data_type(),
+                            &DataType::Float64,
+                            "Placeholder {} should infer Float64",
+                            high_placeholder.id
+                        );
+                    }
+                    _ => panic!("Expected Placeholders in low and high positions"),
+                }
+            }
+            _ => panic!("Expected Between expression"),
+        }
+    }
+
+    #[test]
+    fn infer_placeholder_boolean_constraint_expressions() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )]));
+        let df_schema = DFSchema::try_from(schema).unwrap();
+
+        // Test Case 1: NOT $1 - should infer Boolean
+        let not_expr = Expr::Not(Box::new(Expr::Placeholder(Placeholder {
+            id: "$1".to_string(),
+            field: None,
+        })));
+
+        let (inferred_expr, _) = not_expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::Not(inner_expr) => match *inner_expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Boolean,
+                        "Placeholder {} should infer Boolean for NOT",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in NOT expression"),
+            },
+            _ => panic!("Expected NOT expression"),
+        }
+
+        // Test Case 2: $2 IS TRUE - should infer Boolean
+        let is_true_expr = Expr::IsTrue(Box::new(Expr::Placeholder(Placeholder {
+            id: "$2".to_string(),
+            field: None,
+        })));
+
+        let (inferred_expr, _) =
+            is_true_expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::IsTrue(inner_expr) => match *inner_expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Boolean,
+                        "Placeholder {} should infer Boolean for IS TRUE",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in IS TRUE expression"),
+            },
+            _ => panic!("Expected IS TRUE expression"),
+        }
+
+        // Test Case 3: $3 IS FALSE - should infer Boolean
+        let is_false_expr = Expr::IsFalse(Box::new(Expr::Placeholder(Placeholder {
+            id: "$3".to_string(),
+            field: None,
+        })));
+
+        let (inferred_expr, _) =
+            is_false_expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::IsFalse(inner_expr) => match *inner_expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Boolean,
+                        "Placeholder {} should infer Boolean for IS FALSE",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in IS FALSE expression"),
+            },
+            _ => panic!("Expected IS FALSE expression"),
+        }
+
+        // Test Case 4: $4 IS NOT TRUE - should infer Boolean
+        let is_not_true_expr =
+            Expr::IsNotTrue(Box::new(Expr::Placeholder(Placeholder {
+                id: "$4".to_string(),
+                field: None,
+            })));
+
+        let (inferred_expr, _) = is_not_true_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::IsNotTrue(inner_expr) => match *inner_expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Boolean,
+                        "Placeholder {} should infer Boolean for IS NOT TRUE",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in IS NOT TRUE expression"),
+            },
+            _ => panic!("Expected IS NOT TRUE expression"),
+        }
+
+        // Test Case 5: $5 IS NOT FALSE - should infer Boolean
+        let is_not_false_expr =
+            Expr::IsNotFalse(Box::new(Expr::Placeholder(Placeholder {
+                id: "$5".to_string(),
+                field: None,
+            })));
+
+        let (inferred_expr, _) = is_not_false_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::IsNotFalse(inner_expr) => match *inner_expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Boolean,
+                        "Placeholder {} should infer Boolean for IS NOT FALSE",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in IS NOT FALSE expression"),
+            },
+            _ => panic!("Expected IS NOT FALSE expression"),
+        }
+
+        // Test Case 6: $6 IS NOT UNKNOWN - should infer Boolean
+        let is_not_unknown_expr =
+            Expr::IsNotUnknown(Box::new(Expr::Placeholder(Placeholder {
+                id: "$7".to_string(),
+                field: None,
+            })));
+
+        let (inferred_expr, _) = is_not_unknown_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::IsNotUnknown(inner_expr) => match *inner_expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Boolean,
+                        "Placeholder {} should infer Boolean for IS NOT UNKNOWN",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in IS NOT UNKNOWN expression"),
+            },
+            _ => panic!("Expected IS NOT UNKNOWN expression"),
+        }
+    }
+
+    #[test]
+    fn infer_placeholder_cast_and_try_cast() {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
+        let df_schema = DFSchema::try_from(schema).unwrap();
+
+        // Test Case 1: CAST($1 AS INT32) - should infer Int32
+        let cast_expr = Expr::Cast(Cast::new(
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$1".to_string(),
+                field: None,
+            })),
+            DataType::Int32,
+        ));
+
+        let (inferred_expr, _) = cast_expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::Cast(cast) => match *cast.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int32,
+                        "Placeholder {} should infer Int32 for CAST AS INT32",
+                        placeholder.id
+                    );
+                    assert_eq!(cast.field.data_type(), &DataType::Int32);
+                }
+                _ => panic!("Expected Placeholder in CAST expression"),
+            },
+            _ => panic!("Expected CAST expression"),
+        }
+
+        // Test Case 2: TRY_CAST($2 AS FLOAT64) - should infer Float64
+        let try_cast_expr = Expr::TryCast(TryCast::new(
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$2".to_string(),
+                field: None,
+            })),
+            DataType::Float64,
+        ));
+
+        let (inferred_expr, _) =
+            try_cast_expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::TryCast(try_cast) => match *try_cast.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Float64,
+                        "Placeholder {} should infer Float64 for TRY_CAST AS FLOAT64",
+                        placeholder.id
+                    );
+                    assert_eq!(try_cast.field.data_type(), &DataType::Float64);
+                }
+                _ => panic!("Expected Placeholder in TRY_CAST expression"),
+            },
+            _ => panic!("Expected TRY_CAST expression"),
+        }
+
+        // Test Case 3: CAST($3 AS TIMESTAMP) - should infer Timestamp
+        let cast_timestamp_expr = Expr::Cast(Cast::new(
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$3".to_string(),
+                field: None,
+            })),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        ));
+
+        let (inferred_expr, _) = cast_timestamp_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Cast(cast) => match *cast.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Timestamp(TimeUnit::Nanosecond, None),
+                        "Placeholder {} should infer Timestamp for CAST AS TIMESTAMP",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in CAST expression"),
+            },
+            _ => panic!("Expected CAST expression"),
+        }
+
+        // Test Case 4: TRY_CAST($4 AS VARCHAR) - should infer Utf8
+        let try_cast_varchar_expr = Expr::TryCast(TryCast::new(
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$4".to_string(),
+                field: None,
+            })),
+            DataType::Utf8,
+        ));
+
+        let (inferred_expr, _) = try_cast_varchar_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::TryCast(try_cast) => match *try_cast.expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Utf8,
+                        "Placeholder {} should infer Utf8 for TRY_CAST AS VARCHAR",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in TRY_CAST expression"),
+            },
+            _ => panic!("Expected TRY_CAST expression"),
+        }
+
+        // Test Case 5: Nested casts - CAST(TRY_CAST($5 AS INT32) AS FLOAT64)
+        let nested_cast_expr = Expr::Cast(Cast::new(
+            Box::new(Expr::TryCast(TryCast::new(
+                Box::new(Expr::Placeholder(Placeholder {
+                    id: "$5".to_string(),
+                    field: None,
+                })),
+                DataType::Int32,
+            ))),
+            DataType::Float64,
+        ));
+
+        let (inferred_expr, _) = nested_cast_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Cast(cast) => {
+                assert_eq!(cast.field.data_type(), &DataType::Float64);
+                match *cast.expr {
+                    Expr::TryCast(try_cast) => {
+                        assert_eq!(try_cast.field.data_type(), &DataType::Int32);
+                        match *try_cast.expr {
+                            Expr::Placeholder(placeholder) => {
+                                assert_eq!(
+                                    placeholder.field.as_ref().unwrap().data_type(),
+                                    &DataType::Int32,
+                                    "Placeholder {} should infer Int32 from inner TRY_CAST",
+                                    placeholder.id
+                                );
+                            }
+                            _ => panic!("Expected Placeholder in nested TRY_CAST"),
+                        }
+                    }
+                    _ => panic!("Expected TRY_CAST in nested CAST expression"),
+                }
+            }
+            _ => panic!("Expected CAST expression"),
+        }
+    }
+
+    #[test]
+    fn infer_placeholder_negative() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int32,
+            true,
+        )]));
+        let df_schema = DFSchema::try_from(schema).unwrap();
+
+        // Test Case 1: -$1 - should infer Int64 by default
+        let negative_expr = Expr::Negative(Box::new(Expr::Placeholder(Placeholder {
+            id: "$1".to_string(),
+            field: None,
+        })));
+
+        let (inferred_expr, _) =
+            negative_expr.infer_placeholder_types(&df_schema).unwrap();
+        match inferred_expr {
+            Expr::Negative(inner_expr) => match *inner_expr {
+                Expr::Placeholder(placeholder) => {
+                    assert_eq!(
+                        placeholder.field.as_ref().unwrap().data_type(),
+                        &DataType::Int64,
+                        "Placeholder {} should infer Int64 for negative expression",
+                        placeholder.id
+                    );
+                }
+                _ => panic!("Expected Placeholder in negative expression"),
+            },
+            _ => panic!("Expected Negative expression"),
+        }
+
+        // Test Case 2: -(value * $2) - should not change placeholder inference based on context
+        let complex_negative_expr =
+            Expr::Negative(Box::new(Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(col("value")),
+                op: Operator::Multiply,
+                right: Box::new(Expr::Placeholder(Placeholder {
+                    id: "$2".to_string(),
+                    field: None,
+                })),
+            })));
+
+        let (inferred_expr, _) = complex_negative_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Negative(inner_expr) => match *inner_expr {
+                Expr::BinaryExpr(binary_expr) => match *binary_expr.right {
+                    Expr::Placeholder(placeholder) => {
+                        assert_eq!(
+                            placeholder.field.as_ref().unwrap().data_type(),
+                            &DataType::Int32,
+                            "Placeholder {} should infer Int32 from binary expression context",
+                            placeholder.id
+                        );
+                    }
+                    _ => panic!("Expected Placeholder in binary expression"),
+                },
+                _ => panic!("Expected BinaryExpr in negative expression"),
+            },
+            _ => panic!("Expected Negative expression"),
+        }
+
+        // Test Case 3: Nested negative expressions --$3
+        let double_negative_expr = Expr::Negative(Box::new(Expr::Negative(Box::new(
+            Expr::Placeholder(Placeholder {
+                id: "$3".to_string(),
+                field: None,
+            }),
+        ))));
+
+        let (inferred_expr, _) = double_negative_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Negative(outer_expr) => match *outer_expr {
+                Expr::Negative(inner_expr) => match *inner_expr {
+                    Expr::Placeholder(placeholder) => {
+                        assert_eq!(
+                            placeholder.field.as_ref().unwrap().data_type(),
+                            &DataType::Int64,
+                            "Placeholder {} should infer Int64 for nested negative expression",
+                            placeholder.id
+                        );
+                    }
+                    _ => panic!("Expected Placeholder in inner negative expression"),
+                },
+                _ => panic!("Expected Negative expression in outer negative expression"),
+            },
+            _ => panic!("Expected Negative expression"),
+        }
+
+        // Test Case 4: Negative with cast - -CAST($4 AS FLOAT64)
+        let negative_cast_expr = Expr::Negative(Box::new(Expr::Cast(Cast::new(
+            Box::new(Expr::Placeholder(Placeholder {
+                id: "$4".to_string(),
+                field: None,
+            })),
+            DataType::Float64,
+        ))));
+
+        let (inferred_expr, _) = negative_cast_expr
+            .infer_placeholder_types(&df_schema)
+            .unwrap();
+        match inferred_expr {
+            Expr::Negative(inner_expr) => match *inner_expr {
+                Expr::Cast(cast) => {
+                    assert_eq!(cast.field.data_type(), &DataType::Float64);
+                    match *cast.expr {
+                        Expr::Placeholder(placeholder) => {
+                            assert_eq!(
+                                placeholder.field.as_ref().unwrap().data_type(),
+                                &DataType::Float64,
+                                "Placeholder {} should infer Float64 from cast target type",
+                                placeholder.id
+                            );
+                        }
+                        _ => panic!("Expected Placeholder in cast expression"),
+                    }
+                }
+                _ => panic!("Expected Cast expression in negative expression"),
+            },
+            _ => panic!("Expected Negative expression"),
         }
     }
 

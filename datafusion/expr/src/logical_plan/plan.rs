@@ -1510,7 +1510,6 @@ impl LogicalPlan {
     ) -> Result<LogicalPlan> {
         let param_values = param_values.into();
         let plan_with_values = self.replace_params_with_values(&param_values)?;
-
         // unwrap Prepare
         Ok(
             if let LogicalPlan::Statement(Statement::Prepare(prepare_lp)) =
@@ -1956,6 +1955,9 @@ impl LogicalPlan {
                             (_, Some(field)) => {
                                 param_types.insert(id.clone(), Some(Arc::clone(field)));
                             }
+                            // Keep an already-inferred type rather than
+                            // downgrading it to unknown.
+                            (Some(Some(_)), None) => {}
                             _ => {
                                 param_types.entry(id.clone()).or_insert(None);
                             }
@@ -4398,7 +4400,7 @@ impl Aggregate {
     }
 
     /// Get the output expressions.
-    fn output_expressions(&self) -> Result<Vec<&Expr>> {
+    pub(crate) fn output_expressions(&self) -> Result<Vec<&Expr>> {
         static INTERNAL_ID_EXPR: LazyLock<Expr> = LazyLock::new(|| {
             Expr::Column(Column::from_name(Aggregate::INTERNAL_GROUPING_ID))
         });
@@ -4893,6 +4895,24 @@ impl Join {
             null_aware,
             null_aware_value_keys: 0,
         })
+    }
+
+    /// How many leading `on` pairs compare `NOT IN` values, 0 for a join that
+    /// is not null-aware. A plan converter must keep the NULL rules of these
+    /// pairs or refuse the join.
+    pub fn null_aware_value_key_count(&self) -> Result<usize> {
+        if !self.null_aware {
+            return Ok(0);
+        }
+        match (self.null_aware_value_keys, self.on.len()) {
+            // An unset count is allowed for a single key.
+            (0, 1) => Ok(1),
+            (count, keys) if (1..=keys).contains(&count) => Ok(count),
+            (count, keys) => plan_err!(
+                "null_aware {} join has {count} value keys and {keys} equi-join keys",
+                self.join_type
+            ),
+        }
     }
 
     /// Sets the number of `NOT IN` value keys of a null-aware join, see
@@ -7722,6 +7742,45 @@ mod tests {
             "USING join should have all fields"
         );
         assert_eq!(using_join.join_constraint, JoinConstraint::Using);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolved_placeholder_limit() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("A", DataType::Int32, true)]));
+        let source = Arc::new(LogicalTableSource::new(Arc::clone(&schema)));
+
+        let placeholder_value = "$1";
+
+        // SELECT * FROM my_table LIMIT $1
+        let plan = LogicalPlan::Limit(Limit {
+            skip: None,
+            fetch: Some(Box::new(Expr::Placeholder(Placeholder {
+                id: placeholder_value.to_string(),
+                field: None,
+            }))),
+            input: Arc::new(LogicalPlan::TableScan(TableScan {
+                table_name: TableReference::from("my_table"),
+                source,
+                projected_schema: Arc::new(DFSchema::try_from(schema.as_ref().clone())?),
+                projection: None,
+                filters: vec![],
+                fetch: None,
+                skip: None,
+                statistics_requests: Box::default(),
+            })),
+        });
+
+        let params = plan.get_parameter_types().expect("to infer type");
+        assert_eq!(params.len(), 1);
+
+        let parameter_type = params
+            .clone()
+            .get(placeholder_value)
+            .expect("to get type")
+            .clone();
+        assert_eq!(parameter_type, Some(DataType::Int64));
 
         Ok(())
     }

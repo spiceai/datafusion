@@ -304,7 +304,7 @@ mod tests {
     use datafusion::scalar::ScalarValue;
     use datafusion_catalog::TableFunctionArgs;
     use datafusion_execution::TaskContextProvider;
-    use datafusion_expr::Expr;
+    use datafusion_expr::{Expr, Volatility};
 
     use super::*;
 
@@ -312,6 +312,10 @@ mod tests {
     struct TestUDTF {}
 
     impl TableFunctionImpl for TestUDTF {
+        fn volatility(&self) -> Volatility {
+            Volatility::Immutable
+        }
+
         fn call_with_args(
             &self,
             args: TableFunctionArgs,

@@ -92,6 +92,12 @@ pub trait TableSource: Any + Sync + Send {
         TableType::Base
     }
 
+    /// Whether two scans in one query can return different rows, as for a table function
+    /// with [`Volatility::Volatile`](crate::Volatility::Volatile).
+    fn is_volatile(&self) -> bool {
+        false
+    }
+
     /// Tests whether the table provider can make use of any or all filter expressions
     /// to optimize data retrieval. Only non-volatile expressions are passed to this function.
     fn supports_filters_pushdown(

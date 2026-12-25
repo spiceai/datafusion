@@ -19,7 +19,7 @@ use futures::future::BoxFuture;
 
 use datafusion_expr::dml::{InsertOp, MergeIntoClause};
 use datafusion_expr::{
-    CreateExternalTable, LogicalPlan, TableProviderFilterPushDown, TableType,
+    CreateExternalTable, LogicalPlan, TableProviderFilterPushDown, TableType, Volatility,
 };
 use datafusion_physical_plan::ExecutionPlan;
 
@@ -756,6 +756,29 @@ impl<'e, 's> TableFunctionArgs<'e, 's> {
 
 /// A trait for table function implementations
 pub trait TableFunctionImpl: Debug + Sync + Send + Any {
+    /// Whether two calls in one query with the same arguments return the same rows.
+    ///
+    /// The default is [`Volatility::Volatile`], which is always safe. `ANY`, `ALL` and
+    /// `IN` refuse a subquery that calls such a function, so a function that returns the
+    /// same rows, also one that only reads a table, should return
+    /// [`Volatility::Immutable`] or [`Volatility::Stable`]. An implementation that wraps
+    /// another one has to forward this.
+    fn volatility(&self) -> Volatility {
+        Volatility::Volatile
+    }
+
+    /// Bind a function with a relational input. The returned expressions are evaluated
+    /// against the input at execution time. Return `None` to use the provider path for
+    /// ordinary calls. A correlated call requires an input-aware implementation.
+    fn bind_with_input(
+        &self,
+        _args: TableFunctionArgs,
+        _input: &datafusion_common::DFSchema,
+    ) -> Result<Option<datafusion_physical_plan::table_function::TableFunctionBinding>>
+    {
+        Ok(None)
+    }
+
     /// Create a table provider
     #[deprecated(
         since = "53.0.0",

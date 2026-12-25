@@ -1045,6 +1045,63 @@ impl TryFrom<CreateFunction> for ScalarFunctionWrapper {
     }
 }
 
+/// A volatile default or body makes the function volatile, whatever it declares.
+#[tokio::test]
+async fn create_scalar_function_is_as_volatile_as_its_body_and_defaults() -> Result<()> {
+    let ctx = SessionContext::new()
+        .with_function_factory(Arc::new(CustomFunctionFactory::default()));
+    for (definition, expected) in [
+        (
+            "(DOUBLE, DOUBLE DEFAULT random()) RETURNS DOUBLE IMMUTABLE RETURN $2",
+            Volatility::Volatile,
+        ),
+        (
+            "(DOUBLE, DOUBLE DEFAULT random()) RETURNS DOUBLE STABLE RETURN $2",
+            Volatility::Volatile,
+        ),
+        (
+            "(DOUBLE) RETURNS DOUBLE IMMUTABLE RETURN $1 + random()",
+            Volatility::Volatile,
+        ),
+        (
+            "(DOUBLE) RETURNS DOUBLE IMMUTABLE RETURN $1 + (SELECT random())",
+            Volatility::Volatile,
+        ),
+        (
+            "(DOUBLE, DOUBLE DEFAULT 2.0) RETURNS DOUBLE IMMUTABLE RETURN $2",
+            Volatility::Immutable,
+        ),
+        (
+            "(DOUBLE) RETURNS DOUBLE STABLE RETURN $1",
+            Volatility::Stable,
+        ),
+    ] {
+        ctx.sql(&format!("CREATE OR REPLACE FUNCTION f{definition}"))
+            .await?;
+        assert_eq!(
+            ctx.udf("f")?.signature().volatility,
+            expected,
+            "{definition}"
+        );
+    }
+
+    ctx.sql("CREATE OR REPLACE FUNCTION f(DOUBLE, DOUBLE DEFAULT random()) RETURNS DOUBLE IMMUTABLE RETURN $2")
+        .await?;
+    let error = ctx
+        .sql("SELECT 1.0 = ANY (SELECT f(x) FROM (VALUES (1.0)) t(x))")
+        .await?
+        .collect()
+        .await
+        .expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("ANY, ALL or IN over a subquery with a volatile function"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn create_scalar_function_from_sql_statement() -> Result<()> {
     let function_factory = Arc::new(CustomFunctionFactory::default());
