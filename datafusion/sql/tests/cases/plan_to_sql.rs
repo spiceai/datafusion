@@ -13929,34 +13929,39 @@ fn test_bigquery_timestamp_literal_cast_follows_the_offset_it_renders() -> Resul
         "a literal carrying an offset is the instant type"
     );
 
-    // An offset-bearing literal keeps its zone where the dialect has a zoned
-    // type, and changes nothing where it has none.
+    // The zone must not reach the cast target in any other dialect.
     let cast_target = |sql: String| sql.rsplit_once("' ").map(|(_, t)| t.to_string());
     for dialect in [
         &UnparserDefaultDialect {} as &dyn UnparserDialect,
         &UnparserPostgreSqlDialect {},
-    ] {
-        let unparser = Unparser::new(dialect);
-        assert_eq!(
-            cast_target(unparser.expr_to_sql(&naive)?.to_string()).as_deref(),
-            Some("AS TIMESTAMP)")
-        );
-        assert_eq!(
-            cast_target(unparser.expr_to_sql(&aware)?.to_string()).as_deref(),
-            Some("AS TIMESTAMP WITH TIME ZONE)")
-        );
-    }
-    for dialect in [
-        &UnparserMySqlDialect {} as &dyn UnparserDialect,
+        &UnparserMySqlDialect {},
         &SqliteDialect {},
     ] {
         let unparser = Unparser::new(dialect);
         assert_eq!(
             cast_target(unparser.expr_to_sql(&naive)?.to_string()),
-            cast_target(unparser.expr_to_sql(&aware)?.to_string())
+            cast_target(unparser.expr_to_sql(&aware)?.to_string()),
+            "the shared literal path must not gain a zone-dependent cast target"
         );
     }
 
+    Ok(())
+}
+
+/// Spark and Databricks have no `TIMESTAMP WITH TIME ZONE` type, and their dialects
+/// set no timestamp type of their own, so the default has to be plain `TIMESTAMP`.
+#[test]
+fn test_default_dialect_casts_a_zoned_timestamp_literal_to_timestamp() -> Result<()> {
+    let literal = lit(datafusion_common::ScalarValue::TimestampSecond(
+        Some(1_704_067_200),
+        Some("+00:00".into()),
+    ));
+    assert_eq!(
+        Unparser::new(&UnparserDefaultDialect {})
+            .expr_to_sql(&literal)?
+            .to_string(),
+        "CAST('2024-01-01T00:00:00+00:00' AS TIMESTAMP)"
+    );
     Ok(())
 }
 

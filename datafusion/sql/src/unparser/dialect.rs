@@ -168,6 +168,23 @@ pub trait Dialect: Send + Sync {
         ast::DataType::Timestamp(None, tz_info)
     }
 
+    /// The SQL type to cast a timestamp *literal* to.
+    ///
+    /// Separate from [`Self::timestamp_cast_dtype`] because a literal is emitted
+    /// as text that either carries a zone offset or does not, so the cast target
+    /// has to agree with the string and not only with the Arrow type.
+    ///
+    /// The default discards `tz`, which is the rendering every dialect has always
+    /// received; only a dialect whose timestamp type depends on the zone needs to
+    /// override it.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        _tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, &None)
+    }
+
     /// How this dialect spells a decimal of `precision` and `scale`.
     ///
     /// `None` keeps `DECIMAL(precision, scale)`, which is what every dialect has
@@ -1828,6 +1845,17 @@ impl Dialect for BigQueryDialect {
         } else {
             ast::DataType::Datetime(None)
         }
+    }
+
+    /// Without this, the tz-blind default would send a tz-aware literal — which
+    /// renders with its offset — to `DATETIME`, and BigQuery refuses an
+    /// offset-bearing string as a datetime ("Invalid datetime string").
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
     }
 
     /// BigQuery holds microseconds, and its client refuses a longer literal
