@@ -37,9 +37,9 @@ use datafusion::optimizer::{
 use datafusion::prelude::{ParquetReadOptions, SessionContext, cast, col, make_array};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
-use datafusion_common::Column;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_expr::Expr;
+use datafusion_common::{Column, DFSchemaRef};
+use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_sql::sqlparser::ast;
 use datafusion_sql::unparser::dialect::{
     BigQueryDialect, CustomDialectBuilder, DefaultDialect, Dialect, DuckDBDialect,
@@ -2082,6 +2082,80 @@ async fn a_node_without_sql_beside_an_array_comparison_is_not_a_refusal() -> Res
             );
         }
     }
+    Ok(())
+}
+
+/// A node that has no SQL. The error that says so prints only its name, since printing a deep
+/// plan needs a deep stack too.
+#[derive(PartialEq, Eq, Hash)]
+struct NoSql(LogicalPlan);
+
+impl std::fmt::Debug for NoSql {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NoSql")
+    }
+}
+
+impl PartialOrd for NoSql {
+    fn partial_cmp(&self, _: &Self) -> Option<std::cmp::Ordering> {
+        None
+    }
+}
+
+impl UserDefinedLogicalNodeCore for NoSql {
+    fn name(&self) -> &str {
+        "NoSql"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![&self.0]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        self.0.schema()
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        vec![]
+    }
+
+    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        _: Vec<Expr>,
+        mut inputs: Vec<LogicalPlan>,
+    ) -> Result<Self> {
+        Ok(Self(inputs.remove(0)))
+    }
+}
+
+/// The search for a refused part adds a level to the stack for each node above it.
+#[tokio::test]
+async fn a_refusal_is_found_below_many_parts_without_sql() -> Result<()> {
+    let query = "SELECT [] AS e";
+    let mut plan = SessionContext::new()
+        .sql(query)
+        .await?
+        .into_unoptimized_plan();
+    for _ in 0..500 {
+        plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(NoSql(plan)),
+        });
+    }
+    let error = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            Unparser::new(&PostgreSqlDialect {})
+                .plan_to_sql(&plan)
+                .expect_err(query)
+                .strip_backtrace()
+        })?
+        .join()
+        .expect("the search");
+    assert!(error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON), "{error}");
     Ok(())
 }
 
