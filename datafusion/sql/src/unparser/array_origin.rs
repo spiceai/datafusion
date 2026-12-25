@@ -63,7 +63,7 @@ pub(super) fn refusal_beside(
     if is_refusal(&error) {
         return error;
     }
-    crate::stack::maybe_grow(|| refusal_in_plan(unparser, plan).unwrap_or(error))
+    refusal_in_plan(&unparser.with_own_render_state(), plan).unwrap_or(error)
 }
 
 /// [`refusal_beside`] for an expression without a plan.
@@ -75,7 +75,16 @@ pub(super) fn refusal_beside_expr(
     if is_refusal(&error) {
         return error;
     }
-    refusal_in_expr(unparser, expr).unwrap_or(error)
+    refusal_in_expr(&unparser.with_own_render_state(), expr).unwrap_or(error)
+}
+
+/// The refusal of `plan`, or of a part of it when `plan` has no SQL for another reason.
+fn refusal_of_plan(unparser: &Unparser, plan: &LogicalPlan) -> Option<DataFusionError> {
+    let error = unparser.plan_to_sql(plan).err()?;
+    if is_refusal(&error) {
+        return Some(error);
+    }
+    crate::stack::maybe_grow(|| refusal_in_plan(unparser, plan))
 }
 
 fn refusal_in_plan(unparser: &Unparser, plan: &LogicalPlan) -> Option<DataFusionError> {
@@ -92,11 +101,10 @@ fn refusal_in_plan(unparser: &Unparser, plan: &LogicalPlan) -> Option<DataFusion
             refusal = refusal.or_else(|| refused(unparser.array_to_sql(vec![])));
         }
     }
-    // Each input looks into its own inputs when it has no SQL.
     let mut inputs = plan.inputs().into_iter();
     refusal
         .or_else(|| refused(walked))
-        .or_else(|| inputs.find_map(|input| refused(unparser.plan_to_sql(input))))
+        .or_else(|| inputs.find_map(|input| refusal_of_plan(unparser, input)))
 }
 
 fn refusal_in_expr(unparser: &Unparser, expr: &Expr) -> Option<DataFusionError> {
@@ -108,7 +116,7 @@ fn refusal_in_expr(unparser: &Unparser, expr: &Expr) -> Option<DataFusionError> 
             }
             _ if holds_empty_array(e)? => refused(unparser.array_to_sql(vec![])),
             _ => subquery_of(e)
-                .and_then(|subquery| refused(unparser.plan_to_sql(&subquery.subquery))),
+                .and_then(|subquery| refusal_of_plan(unparser, &subquery.subquery)),
         };
         Ok(stop_if(refusal.is_some()))
     });

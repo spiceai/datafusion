@@ -569,7 +569,7 @@ impl Unparser<'_> {
                 unparser.render_statement(plan)
             });
             let sql = match sql {
-                Err(e) if found.can_be_refused => {
+                Err(e) if found.can_be_refused && !self.is_part => {
                     return Err(array_origin::refusal_beside(self, plan, e));
                 }
                 sql => sql?,

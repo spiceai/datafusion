@@ -22,8 +22,8 @@ use datafusion_expr::planner::{
     ContextProvider, ExprPlanner, PlannerResult, RawDictionaryExpr,
 };
 use datafusion_expr::{
-    AggregateUDF, Expr, HigherOrderUDF, JoinType, LogicalPlan, ScalarUDF, TableSource,
-    WindowFunctionDefinition, WindowUDF,
+    AggregateUDF, Distinct, Expr, HigherOrderUDF, JoinType, LogicalPlan, ScalarUDF,
+    TableSource, WindowFunctionDefinition, WindowUDF,
 };
 use datafusion_functions_nested::planner::{FieldAccessPlanner, NestedFunctionPlanner};
 use sqlparser::ast;
@@ -38,24 +38,46 @@ pub(super) fn check(plan: &LogicalPlan, sql: &ast::Statement) -> Result<()> {
     let context = PlanContext::try_new(plan)?;
     let planner = SqlToRel::new(&context);
     let replanned = DFParser::parse_sql(&sql.to_string()).and_then(|statements| {
-        let mut references = 0;
+        let mut counts = Counts::default();
         for statement in statements {
-            references += outer_references(&planner.statement_to_plan(statement)?)?;
+            counts.add(&planner.statement_to_plan(statement)?)?;
         }
-        Ok(references)
+        Ok(counts)
     });
-    let references = replanned.map_err(|e| {
+    let replanned = replanned.map_err(|e| {
         array_origin::array_refusal(format_args!(
             " in a query whose SQL DataFusion cannot plan again: {}",
             e.strip_backtrace()
         ))
     })?;
-    if references != outer_references(plan)? {
+    let mut counts = Counts::default();
+    counts.add(plan)?;
+    if replanned != counts {
         return Err(array_origin::array_refusal(
-            " in a query whose SQL would take a column from another subquery",
+            " in a query whose SQL would take a column from another subquery, or lose a DISTINCT ON",
         ));
     }
     Ok(())
+}
+
+/// What the SQL of a plan has to have as often as the plan.
+#[derive(Default, PartialEq)]
+struct Counts {
+    outer_references: usize,
+    distinct_on: usize,
+}
+
+impl Counts {
+    fn add(&mut self, plan: &LogicalPlan) -> Result<()> {
+        self.outer_references += outer_references(plan)?;
+        plan.apply_with_subqueries(|node| {
+            if matches!(node, LogicalPlan::Distinct(Distinct::On(_))) {
+                self.distinct_on += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
+    }
 }
 
 /// How many columns the subqueries of `plan` take from the queries around them, with the

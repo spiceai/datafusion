@@ -25,6 +25,7 @@
 use std::fs::ReadDir;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -39,6 +40,7 @@ use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider}
 use datafusion_common::Column;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_expr::Expr;
+use datafusion_sql::sqlparser::ast;
 use datafusion_sql::unparser::dialect::{
     BigQueryDialect, CustomDialectBuilder, DefaultDialect, Dialect, DuckDBDialect,
     MySqlDialect, PostgreSqlDialect, SnowflakeDialect, SqliteDialect,
@@ -1933,6 +1935,79 @@ async fn refusals_of_array_comparisons_have_the_text_that_callers_look_for() -> 
     Ok(())
 }
 
+/// An expression without SQL in 30 nested functions, which a dialect writes through the public
+/// API, takes about as many renders as it has pairs of functions, and not a power of them.
+#[tokio::test]
+async fn the_search_for_a_refusal_does_not_grow_with_a_power_of_the_depth() -> Result<()>
+{
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    impl Dialect for Counting {
+        fn identifier_quote_style(&self, _identifier: &str) -> Option<char> {
+            Some('"')
+        }
+
+        fn scalar_function_to_sql_overrides(
+            &self,
+            unparser: &Unparser,
+            func_name: &str,
+            args: &[Expr],
+        ) -> Result<Option<ast::Expr>> {
+            if func_name != "array_has" {
+                return Ok(None);
+            }
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let args = args.iter().map(|arg| unparser.expr_to_sql(arg));
+            Ok(Some(ast::Expr::Tuple(args.collect::<Result<_>>()?)))
+        }
+    }
+
+    const DEPTH: usize = 30;
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (flags BOOLEAN[], s VARCHAR) AS VALUES ([true], 'a')")
+        .await?
+        .collect()
+        .await?;
+    let binary = "CAST(s AS BYTEA) = CAST('a' AS BYTEA)";
+    // The first has no refusal, and the second one is found at the lowest level.
+    let refused = format!("({binary}) AND [] IS NULL");
+    let duckdb = DuckDBDialect::new();
+    let postgres = PostgreSqlDialect {};
+    for (leaf, is_refused) in [(binary, false), (refused.as_str(), true)] {
+        let nest = |start: &str, end: &str| {
+            format!("{}{leaf}{}", start.repeat(DEPTH), end.repeat(DEPTH))
+        };
+        let array_has = nest("array_has(flags, ", ")");
+        let counting = Counting::default();
+        for (dialect, nested, is_refused) in [
+            (&counting as &dyn Dialect, &array_has, false),
+            (&duckdb, &nest("(", ") = ANY(flags)"), false),
+            (&postgres, &array_has, is_refused),
+        ] {
+            let query = format!("SELECT {nested} AS r FROM t");
+            let plan = ctx.sql(&query).await?.into_unoptimized_plan();
+            let unparser = Unparser::new(dialect);
+            let errors = [
+                unparser.plan_to_sql(&plan).err(),
+                unparser.expr_to_sql(&plan.expressions()[0]).err(),
+            ];
+            for error in errors {
+                let error = error.expect(leaf).strip_backtrace();
+                let is_refusal = error.contains(REFUSAL_OF_AN_ARRAY_COMPARISON);
+                assert_eq!(is_refusal, is_refused, "{error}");
+            }
+        }
+        // One render for the error and one for each function, in a plan and in an expression.
+        let renders = counting.0.load(Ordering::Relaxed);
+        assert!(
+            renders <= 2 * (DEPTH + DEPTH * (DEPTH + 1) / 2),
+            "{renders}"
+        );
+    }
+    Ok(())
+}
+
 /// Federation asks whether each node of a plan has SQL, and stops at a refusal. A node that has
 /// no SQL on its own is not one: the plan above it can have SQL, and is pushed down whole.
 #[tokio::test]
@@ -2311,6 +2386,17 @@ async fn any_over_an_array_that_would_not_replan_is_refused_for_datafusion() -> 
             "SELECT id, x = ANY(a) AS r FROM (SELECT DISTINCT ON (x) * FROM t ORDER BY x, a, id) s".to_string(),
             None,
             Some("cannot plan again: Schema error"),
+        ),
+        // An `EXISTS` has no place for the `DISTINCT ON` of its body.
+        (
+            "SELECT id FROM t WHERE x = ANY(a) INTERSECT SELECT DISTINCT ON (x > 0) id FROM t u".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
+        ),
+        (
+            "SELECT id FROM t WHERE x = ANY(a) IS NOT TRUE AND struct(x, id) IS NOT NULL EXCEPT SELECT DISTINCT ON (x > 0) id FROM t u".to_string(),
+            Some("lose a DISTINCT ON"),
+            Some(key),
         ),
         // The same names on both sides, a mark that is not read, and a correlated subquery.
         (

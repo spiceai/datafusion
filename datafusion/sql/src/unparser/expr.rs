@@ -111,7 +111,12 @@ impl Unparser<'_> {
                 return self
                     .with_own_render_state()
                     .render_expr_to_sql(expr)
-                    .map_err(|e| array_origin::refusal_beside_expr(self, expr, e));
+                    .map_err(|e| {
+                        if self.is_part {
+                            return e;
+                        }
+                        array_origin::refusal_beside_expr(self, expr, e)
+                    });
             }
             self.render_expr_to_sql(expr)
         })

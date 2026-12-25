@@ -93,6 +93,10 @@ pub struct Unparser<'a> {
     /// Whether the statement being rendered has an `x = ANY (array)` and is for DataFusion.
     /// It is then planned again, and refused when that would be another query.
     is_replanned: bool,
+    /// Whether this renders a part of what the caller asked for. Only the outermost
+    /// render looks for a refusal when it fails: a dialect that writes the arguments
+    /// of a function through the public API would start the search again at each level.
+    is_part: bool,
 }
 
 /// The relation names a statement uses, and the names its correlated references
@@ -134,6 +138,7 @@ impl<'a> Unparser<'a> {
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statement_names: Arc::new(std::sync::OnceLock::new()),
             is_replanned: false,
+            is_part: false,
         }
     }
 
@@ -156,6 +161,7 @@ impl<'a> Unparser<'a> {
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statement_names: Arc::new(std::sync::OnceLock::new()),
             is_replanned: false,
+            is_part: true,
         }
     }
 
@@ -179,6 +185,7 @@ impl<'a> Unparser<'a> {
             statements_in_flight: Arc::clone(&self.statements_in_flight),
             statement_names: Arc::clone(&self.statement_names),
             is_replanned: self.is_replanned,
+            is_part: self.is_part,
         }
     }
 
@@ -319,6 +326,7 @@ impl Default for Unparser<'_> {
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statement_names: Arc::new(std::sync::OnceLock::new()),
             is_replanned: false,
+            is_part: false,
         }
     }
 }
