@@ -86,6 +86,20 @@ physical_plan
 02)--AsyncFuncExec: async_expr=[async_expr(name=__async_fn_0, expr=async_abs(x@0))]
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
+# The value of an async call over no rows is not known to the planner. An outer
+# row with no group would get NULL and not 7, so both queries are refused.
+statement ok
+create table async_inner(k int, v int) as values (1, 5), (1, 10), (2, 30);
+
+query error Unsupported LATERAL subquery
+select o.k, s.x, s.c from async_inner o cross join lateral (select async_abs(-7) as x, count(*) as c from async_inner i where i.k = o.k) s order by o.k, o.v;
+
+query error Unsupported correlated scalar subquery: its output holds
+select o.k, (select async_abs(-7) from async_inner i where i.k = o.k having count(*) < 5) from async_inner o order by o.k, o.v;
+
+statement ok
+drop table async_inner;
+
 statement ok
 set datafusion.sql_parser.dialect = databricks;
 

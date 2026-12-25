@@ -3,13 +3,14 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow::array::{Int32Array, RecordBatch, StringArray};
+use arrow::array::{BooleanArray, Int32Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use async_trait::async_trait;
 use datafusion::prelude::*;
 use datafusion_common::test_util::format_batches;
-use datafusion_common::{Result, assert_batches_eq};
+use datafusion_common::{Result, ScalarValue, assert_batches_eq, exec_err, plan_err};
 use datafusion_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -234,6 +235,103 @@ async fn test_async_udf_preserves_result_field_metadata() -> Result<()> {
     Ok(())
 }
 
+/// Rows passed to `CountingAsyncUDF`. Only `test_async_udf_limit_stops_early` uses it.
+static COUNTING_UDF_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// An async UDF that returns `true` for each row and counts the rows it gets,
+/// like a UDF that calls a remote service for each row.
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+struct CountingAsyncUDF {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for CountingAsyncUDF {
+    fn name(&self) -> &str {
+        "counting_async_udf"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        panic!("Call invoke_async_with_args instead")
+    }
+}
+
+#[async_trait]
+impl AsyncScalarUDFImpl for CountingAsyncUDF {
+    fn ideal_batch_size(&self) -> Option<usize> {
+        Some(10)
+    }
+
+    async fn invoke_async_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> Result<ColumnarValue> {
+        COUNTING_UDF_ROWS.fetch_add(args.number_rows, Ordering::SeqCst);
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
+            true;
+            args.number_rows
+        ]))))
+    }
+}
+
+// A LIMIT above a filter on an async UDF must stop after the first
+// `ideal_batch_size` rows, not evaluate the whole input batch.
+#[tokio::test]
+async fn test_async_udf_limit_stops_early() -> Result<()> {
+    let num_rows = 1000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("prompt", DataType::Utf8, false),
+    ]));
+    // One input batch that is larger than the UDF's ideal batch size
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from((0..num_rows).collect::<Vec<i32>>())),
+            Arc::new(StringArray::from(
+                (0..num_rows)
+                    .map(|i| format!("prompt{i}"))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.register_batch("test_table", batch)?;
+    ctx.register_udf(
+        AsyncScalarUDF::new(Arc::new(CountingAsyncUDF {
+            signature: Signature::exact(vec![DataType::Utf8], Volatility::Volatile),
+        }))
+        .into_scalar_udf(),
+    );
+
+    let result = ctx
+        .sql("SELECT id FROM test_table WHERE counting_async_udf(prompt) LIMIT 3")
+        .await?
+        .collect()
+        .await?;
+
+    let output_rows: usize = result.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(output_rows, 3);
+
+    let evaluated = COUNTING_UDF_ROWS.load(Ordering::SeqCst);
+    assert!(
+        evaluated <= 10,
+        "expected the async UDF to see at most 10 rows (its ideal batch size), \
+         but it saw {evaluated} of {num_rows} rows"
+    );
+
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 struct TestAsyncUDFImpl {
     batch_size: usize,
@@ -286,4 +384,102 @@ impl AsyncScalarUDFImpl for TestAsyncUDFImpl {
 #[expect(clippy::unused_async)]
 async fn call_external_service(arg1: ColumnarValue) -> Result<ColumnarValue> {
     Ok(arg1)
+}
+
+/// A user-defined signature may skip an optional parameter in a call with named
+/// arguments. The skipped one is NULL, so each argument keeps the place of its name.
+#[tokio::test]
+async fn test_async_udf_with_a_skipped_named_argument() -> Result<()> {
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Describe {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for Describe {
+        fn name(&self) -> &str {
+            "describe_call"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+            if arg_types.len() < 2 {
+                return plan_err!("describe_call: `labels` is required");
+            }
+            // The first argument is read as text, whatever its type is.
+            let mut types = arg_types.to_vec();
+            types[0] = DataType::Utf8;
+            Ok(types)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            panic!("Call invoke_async_with_args instead")
+        }
+    }
+
+    #[async_trait]
+    impl AsyncScalarUDFImpl for Describe {
+        async fn invoke_async_with_args(
+            &self,
+            args: ScalarFunctionArgs,
+        ) -> Result<ColumnarValue> {
+            let mut text = args.args[0].data_type().to_string();
+            for value in &args.args[1..] {
+                let ColumnarValue::Scalar(value) = value else {
+                    return exec_err!("describe_call: expected a constant");
+                };
+                text.push(',');
+                text.push_str(&value.to_string());
+            }
+            Ok(ColumnarValue::Scalar(ScalarValue::from(text)))
+        }
+    }
+
+    let ctx = register_table_and_udf()?;
+    let signature = Signature::user_defined(Volatility::Volatile).with_parameter_names(
+        ["input", "labels", "instructions", "model"]
+            .map(str::to_string)
+            .to_vec(),
+    )?;
+    ctx.register_udf(
+        AsyncScalarUDF::new(Arc::new(Describe { signature })).into_scalar_udf(),
+    );
+
+    let result = ctx
+        .sql(
+            "SELECT describe_call(id, 1, model => 'm') AS skipped, \
+             describe_call(id, 1, model => 'm', instructions => 'i') AS all_named, \
+             describe_call(id, 1, instructions => 'i') AS last, \
+             describe_call(id, model => 'm') AS two_skipped \
+             FROM test_table LIMIT 1",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        &[
+            "+---------------+------------+----------+------------------+",
+            "| skipped       | all_named  | last     | two_skipped      |",
+            "+---------------+------------+----------+------------------+",
+            "| Utf8,1,NULL,m | Utf8,1,i,m | Utf8,1,i | Utf8,NULL,NULL,m |",
+            "+---------------+------------+----------+------------------+",
+        ],
+        &result
+    );
+
+    let error = ctx
+        .sql("SELECT describe_call(id) FROM test_table")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("`labels` is required"),
+        "the function's own error is reported: {error}"
+    );
+    Ok(())
 }
