@@ -293,24 +293,27 @@ impl<T: CursorArray> FieldCursorStream<T> {
     fn convert_batch(&mut self, batch: &RecordBatch) -> Result<ArrayValues<T::Values>> {
         let value = self.sort.expr.evaluate(batch)?;
         let array = value.into_array(batch.num_rows())?;
-        // A column key is part of `batch`, so only a computed key needs memory
-        // of its own. The merge reserves `batch` until an output batch takes
+        // A column key is part of `batch`, so its array needs no memory of its
+        // own. A computed key does, and so does a cursor that copies the key
+        // (`copied_bytes`). The merge reserves `batch` until an output batch takes
         // its last row. When that row fills the output batch, the merge emits
         // it before dropping this cursor, so one column key is unreserved
         // during that emit.
-        let size_in_mem = if self.sort.expr.downcast_ref::<Column>().is_some() {
+        let array_size = if self.sort.expr.downcast_ref::<Column>().is_some() {
             0
         } else {
             array.get_buffer_memory_size()
         };
         let array = array.as_any().downcast_ref::<T>().expect("field values");
         let array_reservation = self.reservation.new_empty();
-        array_reservation.try_grow(size_in_mem)?;
-        Ok(ArrayValues::new(
-            self.sort.options,
-            array,
-            array_reservation,
-        ))
+        let copied = array.copied_bytes();
+        array_reservation.try_grow(array_size + copied)?;
+        let mut values = ArrayValues::new(self.sort.options, array, array_reservation);
+        if copied > 0 {
+            // The cursor holds the copy and not the array.
+            values.shrink_reservation(array_size);
+        }
+        Ok(values)
     }
 }
 
@@ -1142,6 +1145,74 @@ mod tests {
             };
             let (_cursor, _batch) = polled?;
             assert_eq!(pool.reserved(), expected, "sort key {expr}");
+        }
+        Ok(())
+    }
+
+    /// A cursor over a `Utf8View` key holds a compact copy of the strings the
+    /// views do not hold inline, so it reserves that copy.
+    #[test]
+    fn field_cursor_reserves_copied_view_keys() -> Result<()> {
+        use arrow::array::StringViewArray;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{BinaryExpr, lit};
+
+        const ROWS: usize = 1024;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            DataType::Utf8View,
+            false,
+        )]));
+        let column = col("a", &schema)?;
+        let computed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&column),
+            Operator::StringConcat,
+            lit(ScalarValue::Utf8View(Some("x".to_string()))),
+        ));
+        // A view takes 16 bytes and holds a string of up to 12 bytes inline.
+        for (expr, width, expected) in [
+            (&column, 12, 0),
+            (&column, 40, ROWS * (16 + 40)),
+            (&computed, 40, ROWS * (16 + 41)),
+        ] {
+            let keys = StringViewArray::from_iter_values(
+                (0..ROWS).map(|i| format!("{i:0width$}")),
+            );
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys)])?;
+            let cursor_reserves = |limit: usize| -> Result<usize> {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+                let reservation = MemoryConsumer::new("cursor").register(&pool);
+                let stream = MemoryStream::try_new(
+                    vec![batch.clone()],
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                let mut cursors = FieldCursorStream::<StringViewArray>::new(
+                    PhysicalSortExpr::new_default(Arc::clone(expr)),
+                    vec![Box::pin(stream)],
+                    reservation,
+                );
+                let waker = futures::task::noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
+                    panic!("expected a cursor");
+                };
+                let (_cursor, _batch) = polled?;
+                Ok(pool.reserved())
+            };
+            assert_eq!(
+                cursor_reserves(1 << 20)?,
+                expected,
+                "key {expr}, {width} bytes"
+            );
+            if expected > 0 {
+                // The copy is reserved before it is made.
+                assert!(matches!(
+                    cursor_reserves(expected - 1),
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ));
+            }
         }
         Ok(())
     }
