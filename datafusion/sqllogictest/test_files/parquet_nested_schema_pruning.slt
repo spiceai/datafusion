@@ -710,6 +710,7 @@ set datafusion.execution.parquet.pushdown_filters = false;
 statement ok
 DROP TABLE struct_map_evolved;
 
+##########
 # A struct-valued field access reads only the leaves under that field.
 ##########
 
