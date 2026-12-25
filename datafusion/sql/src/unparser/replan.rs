@@ -67,12 +67,18 @@ struct Counts {
     distinct_on: usize,
     /// How many `DISTINCT ON` the query does not need, see [`has_redundant_distinct_on`].
     redundant_distinct_on: usize,
+    /// How many nodes have a place in the SQL that an `EXISTS` in a `WHERE` can change, see
+    /// [`is_unordered_set_query`].
+    placed: usize,
 }
 
 impl Counts {
     fn add(&mut self, plan: &LogicalPlan) -> Result<()> {
         self.outer_references += outer_references(plan)?;
         plan.apply_with_subqueries(|node| {
+            if !is_unordered_set_query(node) {
+                self.placed += 1;
+            }
             match node {
                 LogicalPlan::Distinct(Distinct::On(_)) => self.distinct_on += 1,
                 LogicalPlan::Join(join) if has_redundant_distinct_on(join) => {
@@ -86,11 +92,36 @@ impl Counts {
     }
 
     /// Whether SQL with the counts `sql` lost nothing that matters. The counts do not say
-    /// which `DISTINCT ON` is gone, so one may be only when the query needs none of them.
+    /// which `DISTINCT ON` is gone, so one may be only when the query needs none of them, and
+    /// no node can be in another place than in the plan.
     fn are_kept_by(&self, sql: &Counts) -> bool {
         self.outer_references == sql.outer_references
             && (self.distinct_on == sql.distinct_on
-                || self.distinct_on == self.redundant_distinct_on)
+                || (self.distinct_on == self.redundant_distinct_on && self.placed == 0))
+    }
+}
+
+/// Whether `node` gives the same rows on either side of a filter. A window or a limit does not:
+/// the SQL writes the join of an `INTERSECT` as an `EXISTS` in the `WHERE` of its input, which
+/// is before the window of a `QUALIFY`. The `EXISTS` reads the outputs of that input by name, so
+/// a computed one has no place there either: its name can be the one of another column.
+fn is_unordered_set_query(node: &LogicalPlan) -> bool {
+    match node {
+        LogicalPlan::Projection(projection) => {
+            (projection.expr.iter()).all(|e| matches!(e, Expr::Column(_)))
+        }
+        LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) => true,
+        LogicalPlan::TableScan(scan) => scan.fetch.is_none(),
+        LogicalPlan::Distinct(Distinct::On(distinct)) => distinct.sort_expr.is_none(),
+        LogicalPlan::Distinct(Distinct::All(_)) => true,
+        LogicalPlan::Join(join) => matches!(
+            join.join_type,
+            JoinType::LeftSemi
+                | JoinType::LeftAnti
+                | JoinType::RightSemi
+                | JoinType::RightAnti
+        ),
+        _ => false,
     }
 }
 
