@@ -156,11 +156,15 @@ pub fn admitted_cast_can_overflow(
     }
     let (source, target) = (unwrap(source_type), unwrap(target_type));
 
-    if let (DataType::Timestamp(source_unit, _), DataType::Timestamp(target_unit, _)) =
-        (source, target)
+    if let (
+        DataType::Timestamp(source_unit, source_tz),
+        DataType::Timestamp(target_unit, target_tz),
+    ) = (source, target)
     {
-        // A finer unit multiplies the value.
-        return timestamp_unit_scale(source_unit) < timestamp_unit_scale(target_unit);
+        // A finer unit multiplies the value. A naive value outside the range of
+        // calendar dates cannot be read in a timezone.
+        return timestamp_unit_scale(source_unit) < timestamp_unit_scale(target_unit)
+            || (source_tz.is_none() && target_tz.is_some());
     }
 
     if is_decimal_type(target) {
@@ -467,8 +471,9 @@ fn timestamp_preimage(
 
     // Arrow reads a naive value as local wall-clock time in the target timezone
     // and shifts it to UTC (`adjust_timestamp_to_timezone`), which this unit
-    // arithmetic does not model, so the cast is kept.
-    if source_tz.is_none() && target_tz.is_some() {
+    // arithmetic does not model, so the cast is kept. In UTC the shift is zero.
+    let naive_read_in_utc = is_naive_to_utc_cast(source, target);
+    if source_tz.is_none() && target_tz.is_some() && !naive_read_in_utc {
         return None;
     }
 
@@ -525,8 +530,9 @@ fn timestamp_preimage(
 
     if lower == upper {
         // No source value maps to the literal, so only ordered comparisons can
-        // move the cast, and only when both sides share the source timezone.
-        if source_tz != target_tz
+        // move the cast, and only when both sides share the source timezone or the
+        // source is read in UTC.
+        if (source_tz != target_tz && !naive_read_in_utc)
             || !matches!(
                 op,
                 Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
@@ -675,6 +681,16 @@ pub fn cast_adds_utc_offset(from_type: &DataType, to_type: &DataType) -> bool {
         (from_type, to_type),
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(tz)))
             if !is_zero_offset(tz)
+    )
+}
+
+/// Returns true when a cast reads a timestamp without a time zone in UTC, so that the
+/// stored value changes only with the unit.
+fn is_naive_to_utc_cast(from_type: &DataType, to_type: &DataType) -> bool {
+    matches!(
+        (from_type, to_type),
+        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(tz)))
+            if matches!(tz.as_ref(), "UTC" | "+00:00")
     )
 }
 
@@ -1092,6 +1108,16 @@ mod tests {
             (Timestamp(Second, None), Timestamp(Millisecond, None), true),
             (Timestamp(Second, None), Timestamp(Second, None), false),
             (Timestamp(Nanosecond, None), Timestamp(Second, None), false),
+            (
+                Timestamp(Second, None),
+                Timestamp(Second, Some("UTC".into())),
+                true,
+            ),
+            (
+                Timestamp(Second, Some("UTC".into())),
+                Timestamp(Second, None),
+                false,
+            ),
             (Int32, Int64, false),
             (Utf8, Utf8View, false),
             (Date32, Date64, false),
@@ -2008,16 +2034,27 @@ mod tests {
             }
         }
 
-        // Conservative for every timezone, including fixed zero offsets:
-        // `Some("UTC")` is rejected like `Some("+07:00")`.
+        // Only the names "UTC" and "+00:00" are read as UTC, see
+        // `test_naive_to_utc_timestamp_matches_arrow`. Europe/London is at UTC at
+        // the literal, 2024-01-01T00:00:00Z, but not in summer.
         let source = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        for tz in ["UTC", "+00:00"] {
+        for tz in [
+            "Europe/London",
+            "America/Los_Angeles",
+            "GMT",
+            "Etc/UTC",
+            "-00:00",
+            "+00:01",
+        ] {
             let target = DataType::Timestamp(TimeUnit::Nanosecond, Some(tz.into()));
             assert_preimage_none(
                 &source,
                 &target,
                 Operator::Eq,
-                &ScalarValue::TimestampNanosecond(Some(0), Some(tz.into())),
+                &ScalarValue::TimestampNanosecond(
+                    Some(1_704_067_200_000_000_000),
+                    Some(tz.into()),
+                ),
             );
         }
 
@@ -2042,13 +2079,130 @@ mod tests {
     }
 
     #[test]
+    fn test_naive_to_utc_timestamp_matches_arrow() {
+        let units = [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ];
+        let ops = [
+            Operator::Eq,
+            Operator::NotEq,
+            Operator::Lt,
+            Operator::LtEq,
+            Operator::Gt,
+            Operator::GtEq,
+        ];
+        let timestamp_value = |scalar: &ScalarValue| match scalar {
+            ScalarValue::TimestampSecond(Some(value), _)
+            | ScalarValue::TimestampMillisecond(Some(value), _)
+            | ScalarValue::TimestampMicrosecond(Some(value), _)
+            | ScalarValue::TimestampNanosecond(Some(value), _) => *value,
+            scalar => unreachable!("unsupported literal {scalar:?}"),
+        };
+        let compare = |left: &ScalarValue, op, right: &ScalarValue| {
+            let ordering = left.partial_cmp(right).unwrap();
+            match op {
+                Operator::Eq => ordering.is_eq(),
+                Operator::NotEq => ordering.is_ne(),
+                Operator::Lt => ordering.is_lt(),
+                Operator::LtEq => ordering.is_le(),
+                Operator::Gt => ordering.is_gt(),
+                Operator::GtEq => ordering.is_ge(),
+                op => unreachable!("unsupported operator {op}"),
+            }
+        };
+        let (mut exact, mut range) = (0, 0);
+        for (source_unit, target_unit, tz) in
+            itertools::iproduct!(&units, &units, &["UTC", "+00:00"])
+        {
+            let source = DataType::Timestamp(*source_unit, None);
+            let target = DataType::Timestamp(*target_unit, Some((*tz).into()));
+            // The start of summer time in America/Los_Angeles, 2026-03-08T10:00:00Z, and
+            // 1900-01-01T00:00:00Z.
+            let instants = [1_772_964_000, -2_208_988_800]
+                .map(|seconds| seconds * timestamp_unit_scale(target_unit));
+            for (literal_value, op) in [-1_000_001, -1000, -1, 0, 1, 999, 1000]
+                .into_iter()
+                .chain(instants.into_iter().flat_map(|v| [v - 1, v, v + 1]))
+                .flat_map(|value| ops.map(|op| (value, op)))
+            {
+                let literal = timestamp_scalar(
+                    target_unit,
+                    Some((*tz).into()),
+                    Some(literal_value),
+                );
+                let preimage =
+                    cast_predicate_preimage(&source, &target, op, &literal).unwrap();
+                assert_preimage_data_type(preimage.as_ref(), &source);
+                // Only equality with a literal between two source values keeps the cast.
+                let ratio =
+                    timestamp_unit_scale(target_unit) / timestamp_unit_scale(source_unit);
+                let unaligned = ratio > 1 && literal_value % ratio != 0;
+                let expect_cast =
+                    unaligned && matches!(op, Operator::Eq | Operator::NotEq);
+                assert_eq!(
+                    preimage.is_none(),
+                    expect_cast,
+                    "{source} -> {target} {op} {literal}"
+                );
+
+                let bounds: Vec<i64> = match &preimage {
+                    None => continue,
+                    Some(CastPredicatePreimage::Exact(value)) => {
+                        exact += 1;
+                        vec![timestamp_value(value)]
+                    }
+                    Some(CastPredicatePreimage::Range(interval)) => {
+                        range += 1;
+                        vec![
+                            timestamp_value(interval.lower()),
+                            timestamp_value(interval.upper()),
+                        ]
+                    }
+                };
+                for value in bounds.iter().flat_map(|b| [b - 1, *b, b + 1]) {
+                    let source_value = timestamp_scalar(source_unit, None, Some(value));
+                    let with_cast =
+                        compare(&source_value.cast_to(&target).unwrap(), op, &literal);
+                    let without_cast = match bounds.as_slice() {
+                        [_] => {
+                            let Some(CastPredicatePreimage::Exact(bound)) = &preimage
+                            else {
+                                unreachable!()
+                            };
+                            compare(&source_value, op, bound)
+                        }
+                        [lower, upper] => match op {
+                            Operator::Eq => (*lower..*upper).contains(&value),
+                            Operator::NotEq => !(*lower..*upper).contains(&value),
+                            Operator::Lt => value < *lower,
+                            Operator::LtEq => value < *upper,
+                            Operator::Gt => value >= *upper,
+                            Operator::GtEq => value >= *lower,
+                            op => unreachable!("unsupported operator {op}"),
+                        },
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        with_cast, without_cast,
+                        "{source_value} {source} -> {target} {op} {literal}"
+                    );
+                }
+            }
+        }
+        assert!(exact > 0 && range > 0);
+    }
+
+    #[test]
     fn test_naive_to_timezone_dictionary_wrapped_rejected() {
         let dict = |inner: DataType| {
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(inner))
         };
         let naive_ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        let aware_ns = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
-        let literal = ScalarValue::TimestampNanosecond(Some(0), Some("UTC".into()));
+        let aware_ns = DataType::Timestamp(TimeUnit::Nanosecond, Some("+07:00".into()));
+        let literal = ScalarValue::TimestampNanosecond(Some(0), Some("+07:00".into()));
 
         // Timestamp preimages unwrap one level of dictionary, so a wrapped
         // naive -> aware pair is rejected like the bare pair.
@@ -2075,7 +2229,7 @@ mod tests {
             &aware_ns,
             Operator::Eq,
             &literal,
-            ScalarValue::TimestampNanosecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampNanosecond(Some(0), Some("+07:00".into())),
         );
     }
 

@@ -2447,6 +2447,19 @@ WHERE ts_tz IN (SELECT ts FROM timestamps);
 ----
 0
 
+# A view reads the naive operand in the session time zone too.
+statement ok
+CREATE VIEW naive_in_view AS
+SELECT '2024-11-01T00:00:00'::timestamp = '2024-11-01T00:00:00+08:00'::timestamptz AS eq;
+
+query BB
+SELECT eq, '2024-11-01T00:00:00'::timestamp = '2024-11-01T00:00:00+08:00'::timestamptz FROM naive_in_view;
+----
+true true
+
+statement ok
+DROP VIEW naive_in_view
+
 statement ok
 SET TIME ZONE = 'America/New_York'
 
@@ -2530,6 +2543,105 @@ SET datafusion.explain.logical_plan_only = false
 
 statement ok
 DROP TABLE mixed_tz_minus
+
+# A timezone-naive column compared with, or subtracted from, a constant that has a
+# time zone is read in UTC when no session time zone is set: the time zone of a
+# constant is only how that instant is written. Rows 1 to 4 are 10:00, 03:00, 15:30
+# and NULL; the constant is the instant 10:00Z, the start of summer time in
+# America/Los_Angeles.
+statement ok
+CREATE TABLE naive_ts AS SELECT
+  column1 AS id,
+  arrow_cast(column2, 'Timestamp(Millisecond, None)') AS ts_ms,
+  arrow_cast(column2, 'Timestamp(Microsecond, None)') AS ts_us,
+  arrow_cast(column2 || 'Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))') AS ts_la
+FROM (VALUES
+  (1, '2026-03-08T10:00:00'), (2, '2026-03-08T03:00:00'), (3, '2026-03-08T15:30:00'), (4, NULL)
+);
+
+# postgresql (session time zone UTC): the same values
+query IBBBBBB
+SELECT
+  id,
+  ts_us = arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+  ts_us < arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("Asia/Kolkata"))'),
+  ts_ms BETWEEN arrow_cast('2026-03-08T03:00:00Z', 'Timestamp(Microsecond, Some("Asia/Kolkata"))')
+    AND arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+  ts_us IN (arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))')),
+  ts_ms IN (
+    arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+    arrow_cast('2026-03-08T10:00:00.000001Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+    arrow_cast('2026-03-08T03:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+    arrow_cast('2026-03-08T11:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+    arrow_cast('2026-03-08T11:01:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+    arrow_cast('2026-03-08T11:02:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))')
+  ),
+  CASE ts_us WHEN arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))') THEN true ELSE false END
+FROM naive_ts ORDER BY id;
+----
+1 true false true true true true
+2 false true true false true false
+3 false false false false false false
+4 NULL NULL NULL NULL NULL false
+
+# postgresql (session time zone UTC): 00:00:00, -07:00:00, 05:30:00, NULL and the opposite
+query I??
+SELECT
+  id,
+  ts_ms - arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))'),
+  arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))') - ts_us
+FROM naive_ts ORDER BY id;
+----
+1 0 days 0 hours 0 mins 0.000000 secs 0 days 0 hours 0 mins 0.000000 secs
+2 0 days -7 hours 0 mins 0.000000 secs 0 days 7 hours 0 mins 0.000000 secs
+3 0 days 5 hours 30 mins 0.000000 secs 0 days -5 hours -30 mins 0.000000 secs
+4 NULL NULL
+
+# The time zone of a column is a property of the data, so a timezone-naive constant
+# or column is read in it: the instant 17:00Z here.
+query IBB
+SELECT id, ts_la = TIMESTAMP '2026-03-08 10:00:00', ts_la < TIMESTAMP '2026-03-08 10:00:00'
+FROM naive_ts ORDER BY id;
+----
+1 false true
+2 false true
+3 false true
+4 NULL NULL
+
+query I
+SELECT n.id FROM naive_ts n JOIN naive_ts z ON n.ts_us = z.ts_la WHERE z.id = 1;
+----
+2
+
+statement ok
+SET datafusion.explain.logical_plan_only = true
+
+# The column has no cast, so that the filter can prune and be pushed down
+query TT
+EXPLAIN SELECT id FROM naive_ts
+WHERE ts_us = arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))');
+----
+logical_plan
+01)Projection: naive_ts.id
+02)--Filter: naive_ts.ts_us = TimestampMicrosecond(1772964000000000, None)
+03)----TableScan: naive_ts projection=[id, ts_us]
+
+# An explicit cast reads the column in the time zone that it names, and stays
+query TT
+EXPLAIN SELECT id FROM naive_ts
+WHERE arrow_cast(ts_us, 'Timestamp(Microsecond, Some("America/Los_Angeles"))')
+  = arrow_cast('2026-03-08T10:00:00Z', 'Timestamp(Microsecond, Some("America/Los_Angeles"))');
+----
+logical_plan
+01)Projection: naive_ts.id
+02)--Filter: CAST(naive_ts.ts_us AS Timestamp(µs, "America/Los_Angeles")) = TimestampMicrosecond(1772964000000000, Some("America/Los_Angeles"))
+03)----TableScan: naive_ts projection=[id, ts_us]
+
+statement ok
+SET datafusion.explain.logical_plan_only = false
+
+statement ok
+DROP TABLE naive_ts
 
 # Interval - Timestamp => error
 query error Cannot coerce arithmetic expression Interval\(MonthDayNano\) - Timestamp\(ns\) to valid types
