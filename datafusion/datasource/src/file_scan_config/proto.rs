@@ -45,7 +45,41 @@ use crate::file_compression_type::FileCompressionType;
 use crate::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use crate::table_schema::TableSchema;
 
+#[cfg(feature = "parquet")]
+use parquet::arrow::async_reader::ObjectVersionType;
+
 impl FileScanConfig {
+    /// Encode an object version pin for the wire. An unpinned scan has none.
+    #[cfg(feature = "parquet")]
+    pub fn object_versioning_type_to_proto(
+        object_versioning_type: &ObjectVersionType,
+    ) -> i32 {
+        match object_versioning_type {
+            ObjectVersionType::ETag => protobuf::ObjectVersionType::ETag,
+            ObjectVersionType::Version => protobuf::ObjectVersionType::Version,
+        }
+        .into()
+    }
+
+    /// Decode [`Self::object_versioning_type_to_proto`]. A pin this build does
+    /// not know is an error, because the scan would read unpinned.
+    #[cfg(feature = "parquet")]
+    pub fn parse_object_versioning_type_from_proto(
+        value: Option<i32>,
+    ) -> Result<Option<ObjectVersionType>> {
+        value
+            .map(|value| match protobuf::ObjectVersionType::try_from(value) {
+                Ok(protobuf::ObjectVersionType::ETag) => Ok(ObjectVersionType::ETag),
+                Ok(protobuf::ObjectVersionType::Version) => {
+                    Ok(ObjectVersionType::Version)
+                }
+                Err(_) => Err(internal_datafusion_err!(
+                    "Unknown object version type: {value}"
+                )),
+            })
+            .transpose()
+    }
+
     /// Serialize the shared, format-agnostic part of a file scan into a
     /// [`protobuf::FileScanExecConf`].
     ///
@@ -75,6 +109,8 @@ impl FileScanConfig {
             // remains centralized.
             statistics: _,
             output_partitioning,
+            #[cfg(feature = "parquet")]
+            object_versioning_type,
         } = self;
 
         // Non-default factories are executable behavior with no protobuf
@@ -163,6 +199,12 @@ impl FileScanConfig {
             output_partitioning: proto_output_partitioning,
             file_compression_type: proto_file_compression_type,
             preserve_order: Some(*preserve_order),
+            #[cfg(feature = "parquet")]
+            object_versioning_type: object_versioning_type
+                .as_ref()
+                .map(Self::object_versioning_type_to_proto),
+            #[cfg(not(feature = "parquet"))]
+            object_versioning_type: None,
         })
     }
 
@@ -198,6 +240,7 @@ impl FileScanConfig {
             output_partitioning,
             file_compression_type,
             preserve_order,
+            object_versioning_type,
         } = conf;
 
         let expression_schema = parse_file_scan_schema(proto_schema.as_ref())?;
@@ -317,6 +360,19 @@ impl FileScanConfig {
                 .with_batch_size(decoded_batch_size)
                 .with_file_compression_type(decoded_file_compression_type)
                 .build();
+
+        #[cfg(feature = "parquet")]
+        {
+            config.object_versioning_type =
+                Self::parse_object_versioning_type_from_proto(*object_versioning_type)?;
+        }
+        // Reading unpinned could mix two versions of a replaced object.
+        #[cfg(not(feature = "parquet"))]
+        if object_versioning_type.is_some() {
+            return datafusion_common::not_impl_err!(
+                "A scan pinned to an object version needs the `parquet` feature"
+            );
+        }
 
         // Presence distinguishes a new explicit `false` from a legacy payload,
         // which must retain the builder's ordering-derived behavior.

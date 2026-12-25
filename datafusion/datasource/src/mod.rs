@@ -26,6 +26,7 @@ pub mod file_scan_config;
 pub mod file_sink_config;
 pub mod file_stream;
 pub mod memory;
+pub mod metadata;
 pub mod morsel;
 pub mod projection;
 /// Protobuf conversions for [`FileRange`], [`PartitionedFile`] and
@@ -54,6 +55,8 @@ use datafusion_common::{ScalarValue, Statistics};
 use datafusion_physical_expr::LexOrdering;
 use futures::Stream;
 use object_store::{ObjectMeta, path::Path};
+#[doc(hidden)]
+pub use statistics::MinMaxStatistics;
 pub use statistics::compute_all_files_statistics;
 use std::any::Any;
 use std::pin::Pin;
@@ -111,7 +114,8 @@ impl FileRange {
 /// - `distinct_count = 1` (single distinct value per file for each partition column)
 ///
 /// A null partition value instead gives `null_count = num_rows`, `distinct_count = 0`
-/// and absent `min`/`max`.
+/// and absent `min`/`max`. A file known to hold no rows has no value in any partition
+/// column, so it gets `distinct_count = 0` and no `min`/`max` either.
 ///
 /// This enables query optimizers to use partition column bounds for pruning and planning.
 pub struct PartitionedFile {
@@ -137,7 +141,8 @@ pub struct PartitionedFile {
     ///
     /// These statistics cover the full table schema: file columns plus partition columns.
     /// When set via [`Self::with_statistics`], partition column statistics are automatically
-    /// computed from [`Self::partition_values`] with exact min/max/null_count/distinct_count.
+    /// computed from [`Self::partition_values`] with exact min/max/null_count/distinct_count,
+    /// except that a file known to hold no rows gets no min/max.
     pub statistics: Option<Arc<Statistics>>,
     /// The known lexicographical ordering of the rows in this file, if any.
     ///
@@ -336,6 +341,9 @@ impl PartitionedFile {
     ///
     /// A null partition value (e.g. a Hive default partition) instead gives
     /// `null_count = num_rows`, `distinct_count = 0` and absent `min`/`max`.
+    ///
+    /// When `file_statistics` says the file holds exactly zero rows, no row holds the
+    /// partition value: the partition columns get `distinct_count = 0` and no `min`/`max`.
     pub fn with_statistics(mut self, file_statistics: Arc<Statistics>) -> Self {
         if self.partition_values.is_empty() {
             // No partition columns, use stats as-is
@@ -343,9 +351,14 @@ impl PartitionedFile {
         } else {
             // Extend stats with exact partition column statistics
             let mut stats = Arc::unwrap_or_clone(file_statistics);
+            // An exact bound on an empty file would let `MIN`/`MAX` over the table be
+            // answered from statistics with the value of a partition that has no rows.
+            let holds_no_rows = stats.num_rows == Precision::Exact(0);
             for partition_value in &self.partition_values {
                 let (null_count, min_max, distinct_count) = if partition_value.is_null() {
                     (stats.num_rows, Precision::Absent, Precision::Exact(0))
+                } else if holds_no_rows {
+                    (Precision::Exact(0), Precision::Absent, Precision::Exact(0))
                 } else {
                     (
                         Precision::Exact(0),
@@ -533,9 +546,18 @@ pub fn verify_sort_integrity(file_groups: &[FileGroup]) -> bool {
             if let (Some(prev_stats), Some(curr_stats)) =
                 (&prev_file.statistics, &curr_file.statistics)
             {
-                let prev_max = &prev_stats.column_statistics[0].max_value;
-                let curr_min = &curr_stats.column_statistics[0].min_value;
-                if curr_min.get_value().unwrap() <= prev_max.get_value().unwrap() {
+                let (Some(prev_col_stats), Some(curr_col_stats)) = (
+                    prev_stats.column_statistics.first(),
+                    curr_stats.column_statistics.first(),
+                ) else {
+                    continue;
+                };
+                let prev_max = &prev_col_stats.max_value;
+                let curr_min = &curr_col_stats.min_value;
+                if let (Some(curr_min_val), Some(prev_max_val)) =
+                    (curr_min.get_value(), prev_max.get_value())
+                    && curr_min_val <= prev_max_val
+                {
                     return false;
                 }
             }
@@ -697,6 +719,32 @@ mod tests {
             Precision::Exact(1),
             "Partition column distinct_count should be Exact(1)"
         );
+    }
+
+    #[test]
+    fn test_with_statistics_gives_an_empty_file_no_partition_bounds() {
+        use crate::PartitionedFile;
+        use datafusion_common::stats::Precision;
+        use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
+
+        // The only file of partition `p=99`, holding no rows.
+        let mut pf = PartitionedFile::new("p=99/empty.parquet", 100);
+        pf.partition_values = vec![ScalarValue::Int32(Some(99))];
+        let file_stats = Arc::new(Statistics {
+            num_rows: Precision::Exact(0),
+            total_byte_size: Precision::Exact(0),
+            column_statistics: vec![ColumnStatistics::new_unknown()],
+        });
+
+        let stats = pf.with_statistics(file_stats).statistics.unwrap();
+
+        let partition_col_stats = &stats.column_statistics[1];
+        assert_eq!(partition_col_stats.null_count, Precision::Exact(0));
+        assert_eq!(partition_col_stats.distinct_count, Precision::Exact(0));
+        // An exact bound would let `MAX(p)` over the table be answered as 99 from
+        // statistics, although no row holds 99.
+        assert_eq!(partition_col_stats.min_value, Precision::Absent);
+        assert_eq!(partition_col_stats.max_value, Precision::Absent);
     }
 
     #[test]

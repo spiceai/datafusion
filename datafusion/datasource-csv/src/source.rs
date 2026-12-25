@@ -627,6 +627,16 @@ impl FileSource for CsvSource {
         &self.table_schema
     }
 
+    fn with_metadata_cols(
+        &self,
+        metadata_cols: Vec<datafusion_datasource::metadata::MetadataColumn>,
+    ) -> Option<Arc<dyn FileSource>> {
+        let mut source = self.clone();
+        source.table_schema = source.table_schema.with_metadata_cols(metadata_cols);
+        source.projection = SplitProjection::unprojected(&source.table_schema);
+        Some(Arc::new(source))
+    }
+
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource> {
         let mut conf = self.clone();
         conf.batch_size = Some(batch_size);
@@ -640,7 +650,7 @@ impl FileSource for CsvSource {
         let mut source = self.clone();
         let new_projection = self.projection.source.try_merge(projection)?;
         let split_projection =
-            SplitProjection::new(self.table_schema.file_schema(), &new_projection);
+            SplitProjection::new_with_table_schema(&self.table_schema, &new_projection);
         source.projection = split_projection;
         Ok(Some(Arc::new(source)))
     }
@@ -962,13 +972,7 @@ pub async fn plan_to_csv(
     while let Some(result) = join_set.join_next().await {
         match result {
             Ok(res) => res?, // propagate DataFusion error
-            Err(e) => {
-                if e.is_panic() {
-                    std::panic::resume_unwind(e.into_panic());
-                } else {
-                    unreachable!();
-                }
-            }
+            Err(e) => return Err(DataFusionError::from_join_error(e)),
         }
     }
 

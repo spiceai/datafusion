@@ -76,6 +76,8 @@ impl TryFrom<&PartitionedFile> for protobuf::PartitionedFile {
                 .collect::<Result<Vec<_>, _>>()?,
             range: file.range.as_ref().map(TryInto::try_into).transpose()?,
             statistics: file.statistics.as_ref().map(|s| s.as_ref().into()),
+            e_tag: file.object_meta.e_tag.clone(),
+            version: file.object_meta.version.clone(),
         })
     }
 }
@@ -90,8 +92,8 @@ impl TryFrom<&protobuf::PartitionedFile> for PartitionedFile {
             })?,
             last_modified: Utc.timestamp_nanos(file.last_modified_ns as i64),
             size: file.size,
-            e_tag: None,
-            version: None,
+            e_tag: file.e_tag.clone(),
+            version: file.version.clone(),
         })
         .with_partition_values(
             file.partition_values
@@ -234,6 +236,24 @@ mod tests {
 
         let decoded = PartitionedFile::try_from(&encoded)?;
         assert_eq!(decoded.arrow_schema.as_deref(), Some(arrow_schema.as_ref()));
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_file_roundtrip_keeps_the_object_identity() -> Result<()> {
+        for (e_tag, version) in [
+            (None, None),
+            (Some("etag"), None),
+            (None, Some("v1")),
+            (Some("etag"), Some("v1")),
+        ] {
+            let mut file = PartitionedFile::new("a.parquet", 1);
+            file.object_meta.e_tag = e_tag.map(str::to_string);
+            file.object_meta.version = version.map(str::to_string);
+            let decoded =
+                PartitionedFile::try_from(&protobuf::PartitionedFile::try_from(&file)?)?;
+            assert_eq!(decoded.object_meta, file.object_meta);
+        }
         Ok(())
     }
 

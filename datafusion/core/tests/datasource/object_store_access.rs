@@ -472,6 +472,81 @@ async fn query_partitioned_csv_file() {
     );
 }
 
+/// A partition-pruned query that misses the list-files cache lists only the
+/// partition it needs, never the whole table.
+#[tokio::test]
+async fn query_partitioned_csv_file_after_list_cache_eviction() {
+    let test = Test::new().with_partitioned_csv().await;
+
+    // Evict the listing cached when the table was registered
+    test.query("set datafusion.runtime.list_files_cache_limit=\"0K\"")
+        .await;
+    test.query("set datafusion.runtime.list_files_cache_limit=\"1M\"")
+        .await;
+
+    // A cache miss on a partition-pruned query lists only that partition
+    assert_snapshot!(
+        test.query("select * from csv_table_partitioned WHERE a='2'").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 2
+    - LIST prefix=data/a=2
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.csv
+    "
+    );
+
+    // A full-table query lists and caches the whole table
+    assert_snapshot!(
+        test.query("select * from csv_table_partitioned").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00001 | 1e-12 | true  | 1 | 10 | 100 |
+    | 0.00003 | 5e-12 | false | 1 | 10 | 100 |
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    | 0.00003 | 3e-12 | true  | 3 | 30 | 300 |
+    | 0.00003 | 5e-12 | false | 3 | 30 | 300 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 4
+    - LIST prefix=data
+    - GET  (opts) path=data/a=1/b=10/c=100/file_1.csv
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.csv
+    - GET  (opts) path=data/a=3/b=30/c=300/file_3.csv
+    "
+    );
+
+    // Partition-pruned queries are then served from that cached listing
+    assert_snapshot!(
+        test.query("select * from csv_table_partitioned WHERE a='2'").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.csv
+    "
+    );
+}
+
 // =====================================================================
 // JSON (NDJSON) tests — mirrors the CSV tests above
 // =====================================================================

@@ -355,8 +355,18 @@ impl ListingTableUrl {
 /// * `prefix` - Optional prefix relative to table base for filtering results
 ///
 /// # Cache Behavior:
-/// A full table listing can satisfy a prefix-filtered request by filtering the
-/// cached files. On cache miss, only the requested path is listed and cached.
+/// The cache key is always `table_base_path`. When a prefix-filtered listing
+/// is requested via `prefix`, the cache:
+/// - Looks up `table_base_path` in the cache
+/// - Filters results to match `table_base_path/prefix`
+/// - Returns filtered results without a storage call
+///
+/// On a cache miss without a prefix, the full table is listed and cached, so
+/// later prefix queries can be served from cache. On a cache miss with a
+/// prefix, only `table_base_path/prefix` is listed and nothing is cached: a
+/// partition-pruned query never pays for a listing of the whole table, which
+/// it would on every query wherever the cache entry is evicted or invalidated
+/// between scans.
 async fn list_with_cache<'b>(
     ctx: &'b dyn Session,
     store: &'b dyn ObjectStore,
@@ -394,10 +404,16 @@ async fn list_with_cache<'b>(
             let vec = if let Some(cached) = cache.get(&table_scoped_base_path) {
                 debug!("Hit list files cache");
                 cached.files_matching_prefix(&filter_prefix)
-            } else if let Some(cached) = cache.get(&table_scoped_list_path) {
-                debug!("Hit list files cache for requested path");
-                cached.files_matching_prefix(&None)
+            } else if prefix.is_some() {
+                // Cache miss on a prefix listing: list only the prefix. It is not
+                // cached, because invalidation removes only the table's base path.
+                return Ok(store
+                    .list(Some(&full_prefix))
+                    .map(|res| res.map_err(|e| DataFusionError::ObjectStore(Box::new(e))))
+                    .boxed());
             } else {
+                // Cache miss on the full table: list and cache it, so later
+                // prefix queries can be served from cache.
                 let mut vec = store
                     .list(Some(&full_prefix))
                     .try_collect::<Vec<ObjectMeta>>()
@@ -960,6 +976,7 @@ mod tests {
             vec![Some(Path::from("table/year=2024/month=06"))]
         );
 
+        // A prefix listing is not cached, so it is listed again.
         let results: Vec<String> = url
             .list_prefixed_files(&session, &store, Some(prefix), "parquet")
             .await?
@@ -972,7 +989,7 @@ mod tests {
         assert_eq!(results, vec!["table/year=2024/month=06/data2.parquet"]);
         assert_eq!(
             store.list_prefixes(),
-            vec![Some(Path::from("table/year=2024/month=06"))]
+            vec![Some(Path::from("table/year=2024/month=06")); 2]
         );
 
         Ok(())
