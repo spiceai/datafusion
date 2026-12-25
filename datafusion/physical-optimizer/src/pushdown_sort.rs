@@ -56,7 +56,9 @@ use datafusion_common::tree_node::{
 };
 use datafusion_physical_plan::SortOrderPushdownResult;
 use datafusion_physical_plan::buffer::BufferExec;
+use datafusion_physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::statistics::StatisticsContext;
@@ -148,10 +150,18 @@ fn pushdown_sorts(
                     // Preserve fetch (LIMIT) from the eliminated SortExec.
                     // Use LocalLimitExec (not Global) since input is multi-partition.
                     let inner = if let Some(fetch) = sort_child.fetch() {
-                        push_down_limits(
+                        let limited = push_down_limits(
                             Arc::new(LocalLimitExec::new(inner, fetch)),
                             stats_ctx,
-                        )?
+                        )?;
+                        // When the merge keeps at most `fetch` rows, the fetch
+                        // bounds the total output, not just each partition.
+                        if merge_fetch_covers(Some(fetch), spm.fetch()) {
+                            move_total_fetch_below_repartition(&limited, stats_ctx)?
+                                .unwrap_or(limited)
+                        } else {
+                            limited
+                        }
                     } else {
                         inner
                     };
@@ -313,6 +323,46 @@ fn pushdown_sorts(
         }
     })
     .data()
+}
+
+/// Moves a [`LocalLimitExec`] that a pushed-down fetch left above a
+/// [`RepartitionExec`] with a single input partition into the source below it, or
+/// returns `None` where there is none or the source takes no fetch.
+///
+/// Only correct where the caller keeps at most that many rows of the total output:
+/// every output partition is filled from that one input stream, so its first
+/// `fetch` rows are enough.
+fn move_total_fetch_below_repartition(
+    plan: &Arc<dyn ExecutionPlan>,
+    stats_ctx: &StatisticsContext,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let children = plan.children();
+    let [child] = children.as_slice() else {
+        return Ok(None);
+    };
+    let Some(limit) = plan.downcast_ref::<LocalLimitExec>() else {
+        return move_total_fetch_below_repartition(child, stats_ctx)?
+            .map(|child| replace_children_if_necessary(Arc::clone(plan), vec![child]))
+            .transpose();
+    };
+    let Some(repartition) = child.downcast_ref::<RepartitionExec>() else {
+        return Ok(None);
+    };
+    let source = repartition.input();
+    if source.output_partitioning().partition_count() != 1 {
+        return Ok(None);
+    }
+    let limited = push_down_limits(
+        Arc::new(LocalLimitExec::new(Arc::clone(source), limit.fetch())),
+        stats_ctx,
+    )?;
+    // A limit node that is still there has the same effect above the repartition.
+    if limited
+        .exists(|node| Ok(node.is::<LocalLimitExec>() || node.is::<GlobalLimitExec>()))?
+    {
+        return Ok(None);
+    }
+    replace_children_if_necessary(Arc::clone(child), vec![limited]).map(Some)
 }
 
 /// Whether a merge with `merge_fetch` returns the same rows when the

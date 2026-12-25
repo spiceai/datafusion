@@ -40,8 +40,10 @@ use crate::physical_optimizer::test_utils::{
     simple_projection_exec, sort_exec, sort_exec_with_fetch,
     sort_exec_with_fetch_and_preserve_partitioning, sort_expr, sort_expr_named,
     sort_preserving_merge_exec, sort_preserving_merge_exec_with_fetch,
-    splitting_exact_memory_exec, test_scan_with_ordering, union_exec,
+    splitting_exact_memory_exec, spr_repartition_exec, test_scan_with_ordering,
+    union_exec,
 };
+use datafusion_physical_plan::get_plan_string;
 
 #[test]
 fn test_sort_pushdown_disabled() {
@@ -815,6 +817,43 @@ fn test_sort_pushdown_through_projection_with_alias() {
 }
 
 #[test]
+fn test_no_sort_pushdown_for_projection_name_index_mismatch() {
+    // Regression: if a sort column's index points into a projection output but
+    // its name does not match the projected alias, do not rewrite by index only.
+    let schema = schema();
+
+    // Source has [a ASC] ordering
+    let a = sort_expr("a", &schema);
+    let source_ordering = LexOrdering::new(vec![a.clone()]).unwrap();
+    let source = parquet_exec_with_sort(schema.clone(), vec![source_ordering]);
+
+    // Projection: SELECT a, b
+    let projection = simple_projection_exec(source, vec![0, 1]);
+
+    // Mismatched column metadata: name "_score" at index 0.
+    // Even though index 0 maps to projected column `a`, this must not push down.
+    let mismatched = sort_expr_named("_score", 0);
+    let ordering = LexOrdering::new(vec![mismatched.reverse()]).unwrap();
+    let plan = sort_exec(ordering, projection);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: expr=[_score@0 DESC NULLS LAST], preserve_partitioning=[false]
+        -   ProjectionExec: expr=[a@0 as a, b@1 as b]
+        -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+      output:
+        Ok:
+          - SortExec: expr=[_score@0 DESC NULLS LAST], preserve_partitioning=[false]
+          -   ProjectionExec: expr=[a@0 as a, b@1 as b]
+          -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+    "
+    );
+}
+
+#[test]
 fn test_no_sort_pushdown_through_computed_projection() {
     use datafusion_expr::Operator;
 
@@ -1214,6 +1253,166 @@ fn test_sort_pushdown_exact_preserves_fetch_with_source_support() {
     );
 }
 
+/// Under a `SortPreservingMergeExec` that keeps `fetch` rows, the fetch of an
+/// eliminated sort bounds the total output. It crosses the round-robin
+/// repartition the planner puts above a single-partition source, whose output
+/// all comes from that one stream, and reaches the source rather than staying
+/// above the repartition as a per-partition limit.
+#[test]
+fn test_sort_fetch_reaches_source_through_single_input_repartition() -> Result<()> {
+    let schema = schema();
+    let ordering = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
+    let source = parquet_exec_with_sort(Arc::clone(&schema), vec![ordering.clone()]);
+    let projection = simple_projection_exec(repartition_exec(source), vec![0, 1]);
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        projection,
+    );
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    let optimized = PushdownSort::new().optimize(plan, &ConfigOptions::default())?;
+    assert_eq!(
+        get_plan_string(&optimized),
+        [
+            "SortPreservingMergeExec: [a@0 ASC], fetch=10",
+            "  BufferExec: capacity=1073741824",
+            "    ProjectionExec: expr=[a@0 as a, b@1 as b]",
+            "      RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true",
+            "        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], limit=10, output_ordering=[a@0 ASC], file_type=parquet",
+        ]
+    );
+    Ok(())
+}
+
+/// A repartition of several input partitions does not take the fetch: limiting
+/// each input would not bound its output. The fetch stays above it as a
+/// per-partition limit under the merge.
+#[test]
+fn test_sort_fetch_stays_above_a_multi_input_repartition() -> Result<()> {
+    let schema = schema();
+    let ordering = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
+    let source = parquet_exec_with_sort(Arc::clone(&schema), vec![ordering.clone()]);
+    let several_inputs = spr_repartition_exec(repartition_exec(source));
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        several_inputs,
+    );
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    let optimized = PushdownSort::new().optimize(plan, &ConfigOptions::default())?;
+    assert_eq!(
+        get_plan_string(&optimized),
+        [
+            "SortPreservingMergeExec: [a@0 ASC], fetch=10",
+            "  BufferExec: capacity=1073741824",
+            "    LocalLimitExec: fetch=10",
+            "      RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=10, preserve_order=true, sort_exprs=a@0 ASC",
+            "        RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true",
+            "          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet",
+        ]
+    );
+    Ok(())
+}
+
+/// A sorted scan that already returns at most 3 rows.
+fn sorted_scan_limited_to_three(
+    schema: &arrow::datatypes::SchemaRef,
+    ordering: &LexOrdering,
+) -> Arc<dyn ExecutionPlan> {
+    parquet_exec_with_sort(Arc::clone(schema), vec![ordering.clone()])
+        .with_fetch(Some(3))
+        .expect("the scan takes a limit")
+}
+
+/// A source that already stops sooner than the sort's fetch keeps its own limit.
+/// The sort stays: pushing it below a limit could change which rows the limit
+/// keeps, so the rule leaves the whole plan as it is.
+#[test]
+fn test_sort_fetch_keeps_a_tighter_source_limit() -> Result<()> {
+    let schema = schema();
+    let ordering = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
+    let scan = "DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], limit=3, output_ordering=[a@0 ASC], file_type=parquet";
+    let shapes = [
+        sort_preserving_merge_exec_with_fetch(
+            ordering.clone(),
+            sort_exec_with_fetch_and_preserve_partitioning(
+                ordering.clone(),
+                Some(10),
+                repartition_exec(sorted_scan_limited_to_three(&schema, &ordering)),
+            ),
+            10,
+        ),
+        sort_preserving_merge_exec_with_fetch(
+            ordering.clone(),
+            sort_exec_with_fetch_and_preserve_partitioning(
+                ordering.clone(),
+                Some(10),
+                sorted_scan_limited_to_three(&schema, &ordering),
+            ),
+            10,
+        ),
+        sort_exec_with_fetch(
+            ordering.clone(),
+            Some(10),
+            sorted_scan_limited_to_three(&schema, &ordering),
+        ),
+    ];
+    for plan in shapes {
+        let before = get_plan_string(&plan);
+        assert!(
+            before
+                .iter()
+                .any(|line| line.contains("SortExec: TopK(fetch=10)"))
+        );
+        assert_eq!(before.last().map(|line| line.trim()), Some(scan));
+        let optimized = PushdownSort::new().optimize(plan, &ConfigOptions::default())?;
+        assert_eq!(get_plan_string(&optimized), before);
+    }
+    Ok(())
+}
+
+/// The eliminated sort's fetch counts as a bound on the total output only under
+/// a merge that keeps at most that many rows. Without a merge fetch, or under a
+/// larger one, the per-partition `LocalLimitExec` stays above the single-input
+/// repartition and the source is left without a limit.
+#[test]
+fn test_sort_fetch_is_a_total_bound_only_under_a_merge_that_keeps_it() -> Result<()> {
+    let schema = schema();
+    let ordering = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
+    for (merge_fetch, merge) in [
+        (None, "SortPreservingMergeExec: [a@0 ASC]"),
+        (Some(3), "SortPreservingMergeExec: [a@0 ASC], fetch=3"),
+    ] {
+        let source = parquet_exec_with_sort(Arc::clone(&schema), vec![ordering.clone()]);
+        let sort = sort_exec_with_fetch_and_preserve_partitioning(
+            ordering.clone(),
+            Some(2),
+            repartition_exec(source),
+        );
+        let plan = match merge_fetch {
+            Some(fetch) => {
+                sort_preserving_merge_exec_with_fetch(ordering.clone(), sort, fetch)
+            }
+            None => sort_preserving_merge_exec(ordering.clone(), sort),
+        };
+        let optimized = PushdownSort::new().optimize(plan, &ConfigOptions::default())?;
+        assert_eq!(
+            get_plan_string(&optimized),
+            [
+                merge,
+                "  BufferExec: capacity=1073741824",
+                "    LocalLimitExec: fetch=2",
+                "      RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true",
+                "        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet",
+            ],
+            "merge fetch {merge_fetch:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A scan that answers `Exact` for any ordering, with `partitions` output
 /// partitions, that takes a fetch when `supports_fetch`.
 fn exact_scan(partitions: usize, supports_fetch: bool) -> Arc<dyn ExecutionPlan> {
@@ -1440,10 +1639,12 @@ fn test_sort_pushdown_standalone_partitioned_exact_places_local_limit_below_proj
 #[test]
 fn test_sort_pushdown_exact_keeps_limit_above_repartition() {
     // A round robin repartition splits one input partition into several, so a
-    // per-partition limit can't go below it.
+    // per-partition limit can't go below it when the source takes no fetch. A
+    // source that takes one is covered by
+    // `test_sort_fetch_reaches_source_through_single_input_repartition`.
     let schema = schema();
     let a = sort_expr("a", &schema);
-    let projection = simple_projection_exec(exact_scan(1, true), vec![0, 1]);
+    let projection = simple_projection_exec(exact_scan(1, false), vec![0, 1]);
     let repartition = repartition_exec(projection);
 
     let ordering = LexOrdering::new(vec![a.reverse()]).unwrap();

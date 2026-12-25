@@ -3,29 +3,35 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::{
-    ExternalSorter, get_reserved_bytes_for_record_batch, sort_batch, sort_batch_chunked,
+    ExternalSorter, SortExec, get_reserved_bytes_for_record_batch,
+    get_reserved_bytes_for_record_batch_size, sort_batch, sort_batch_chunked,
 };
+use crate::ExecutionPlan;
 use crate::metrics::ExecutionPlanMetricsSet;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
+use crate::test::TestMemoryExec;
 use arrow::array::{
-    ArrayRef, Decimal128Array, DictionaryArray, Int8Array, Int64Array, StringArray,
-    StringViewArray,
+    ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
+    Int64Array, StringArray, StringViewArray,
 };
 use arrow::compute::{SortOptions, concat_batches};
 use arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::{ExecutionOptions, SpillCompression};
 use datafusion_common::{DataFusionError, Result};
+use datafusion_execution::TaskContext;
+use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{CastExpr, Column};
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use futures::TryStreamExt;
 use std::fmt::{Display, Formatter};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +45,10 @@ struct AllocationState {
     peak: usize,
     denied: usize,
     unchecked_over_limit: usize,
+    /// Size of the last release that returned any bytes
+    last_release: usize,
+    /// See [`AdjustablePool::take_freed`]
+    take_freed: bool,
 }
 
 /// Existing allocations survive a lower limit, but fresh allocations must fit.
@@ -63,6 +73,16 @@ impl AdjustablePool {
     fn set_limit(&self, limit: usize) {
         assert!(limit <= self.capacity);
         self.state.lock().unwrap().limit = limit;
+    }
+
+    /// While `take` is true, another consumer holds all free memory and takes
+    /// every byte a reservation releases, as another partition buffering its
+    /// input can. An operator that releases memory and then reserves it again
+    /// fails, while one that moves memory between its reservations does not.
+    fn take_freed(&self, take: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.take_freed = take;
+        state.limit = if take { state.used } else { self.capacity };
     }
 }
 
@@ -90,6 +110,12 @@ impl MemoryPool for AdjustablePool {
     fn shrink(&self, _: &MemoryReservation, shrink: usize) {
         let mut state = self.state.lock().unwrap();
         state.used = state.used.checked_sub(shrink).unwrap();
+        if shrink > 0 {
+            state.last_release = shrink;
+        }
+        if state.take_freed {
+            state.limit = state.limit.saturating_sub(shrink);
+        }
     }
 
     fn try_grow(&self, _: &MemoryReservation, additional: usize) -> Result<()> {
@@ -107,6 +133,11 @@ impl MemoryPool for AdjustablePool {
         state.used = requested;
         state.peak = state.peak.max(requested);
         Ok(())
+    }
+
+    fn transfer(&self, _: &MemoryReservation, _: &MemoryReservation, _: usize) {
+        // Like the pools that track only a total, moving bytes keeps it, and
+        // frees nothing for another consumer to take
     }
 
     fn reserved(&self) -> usize {
@@ -308,8 +339,9 @@ async fn test_spill_workspace_cleanup_after_drop_or_error() -> Result<()> {
         assert!(runtime.disk_manager.spilling_progress().active_files_count > 0);
         if inject_error {
             pool.set_limit(0);
+            // No spill makes room for the whole input
             let error = sorter
-                .insert_batch(fixture.batches[BUFFERED_BATCHES + 2].clone())
+                .insert_batch(fixture.parent.clone())
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -530,8 +562,9 @@ async fn test_chunked_string_view_spill_can_use_workspace() -> Result<()> {
     check_chunked_string_view_workspace(true).await
 }
 
-/// Prepared runs retain their workspace loans until merging starts. Looking
-/// ahead during the merge returns enough workspace for its batch and cursors.
+/// Prepared runs retain their workspace loans until merging starts. The loans
+/// they return as the merge takes their batches cover the merge's batches, and
+/// the cursors take nothing more, since the key column is part of each batch.
 async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     let batch_size = 1024;
     let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
@@ -613,7 +646,7 @@ async fn test_sort_preparation_retains_workspace_until_drop() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_sort_merge_lookahead_returns_cursor_workspace() -> Result<()> {
+async fn test_sort_merge_fits_in_returned_workspace() -> Result<()> {
     check_sort_preparation_workspace(true).await
 }
 
@@ -623,7 +656,8 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         "key",
         Arc::new(Int64Array::from_iter_values((0..8 * 4096).rev())) as ArrayRef,
     )])?;
-    // All runs share one input buffer, which must be reserved only once.
+    // Each slice is at most half of its buffer, so the sorter buffers a copy
+    // and every run holds a reservation of its own.
     let batches = (0..8)
         .map(|run| parent.slice(run * 4096, 4096))
         .collect::<Vec<_>>();
@@ -637,7 +671,9 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
             * batches.len();
     // Reserve the merge's cursor memory alongside the sorted batches.
     let merge_workspace = sorted_bytes;
-    let capacity = input_bytes + merge_workspace;
+    // Room for another consumer beside everything the sort holds.
+    let other_bytes = sorted_bytes;
+    let capacity = input_bytes + merge_workspace + other_bytes;
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(capacity)))
         .build_arc()?;
@@ -657,15 +693,18 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     }
     sorter.merge_reservation.free();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
+    // Each run keeps its sorted batch and, until the merge takes that batch, as
+    // much again for the merge's cursor.
     assert_eq!(
         runtime.memory_pool.reserved(),
-        sorted_bytes + merge_workspace
+        2 * sorted_bytes + merge_workspace
     );
 
     // Another consumer can take the released sort scratch space, while prepared
     // batches and merge workspace remain reserved for this sort.
     let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
-    other.try_grow(capacity - runtime.memory_pool.reserved())?;
+    other.try_grow(other_bytes)?;
+    assert_eq!(runtime.memory_pool.reserved(), capacity);
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     let expected = sort_batch(
         &concat_batches(&batches[0].schema(), &batches)?,
@@ -676,6 +715,195 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     drop(sorter);
     drop(other);
     assert_eq!(runtime.memory_pool.reserved(), 0);
+    Ok(())
+}
+
+/// Runs that share one input buffer reserve it once, and release it when they are
+/// sorted: a pool that has no free byte before then fits another consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_preparation_releases_shared_input() -> Result<()> {
+    let parent = RecordBatch::try_from_iter([(
+        "key",
+        Arc::new(Int64Array::from_iter_values((0..8192).rev())) as ArrayRef,
+    )])?;
+    // Slices of more than half of `parent` are buffered as they are.
+    let batches = (0..8)
+        .map(|run| parent.slice(run * 256, 6144))
+        .collect::<Vec<_>>();
+    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "key", 0,
+    )))]
+    .into();
+    let shared_bytes = get_record_batch_memory_size(&parent);
+    let sorted_bytes = batches[0].get_sliced_size()? * batches.len();
+    let workspace = sorted_bytes;
+    let capacity = shared_bytes + sorted_bytes + workspace;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(capacity)))
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        batches[0].schema(),
+        ordering.clone(),
+        8192,
+        workspace,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert!(!sorter.spilled_before());
+    assert_eq!(runtime.memory_pool.reserved(), capacity);
+    let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+    other
+        .try_grow(1)
+        .expect_err("the sort holds the whole pool before it sorts the runs");
+
+    sorter.merge_reservation.free();
+    let stream = sorter.in_mem_sort_stream(false, false).await?;
+    other.try_grow(shared_bytes)?;
+    assert_eq!(runtime.memory_pool.reserved(), capacity);
+
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    let schema = batches[0].schema();
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    drop(sorter);
+    drop(other);
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+    Ok(())
+}
+
+/// Runs that output several batches hand each batch, and room for the merge's
+/// cursors, over to the merge, so the merge completes while another consumer
+/// takes all free memory and every byte the sort releases. The cursors hold
+/// memory of their own: two keys merge in the row format, and a computed key
+/// is evaluated for each batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
+    let rows: i64 = 4096;
+    let a_b: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
+    ]
+    .into();
+    let int_keys = |run: i64| -> Vec<(&'static str, ArrayRef)> {
+        vec![
+            (
+                "a",
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| (i * 7 + run) % rows),
+                )),
+            ),
+            ("b", Arc::new(Int64Array::from_iter_values((0..rows).rev()))),
+        ]
+    };
+    // A payload makes each batch larger than its keys
+    check_merge_keeps_run_batches_reserved(&a_b, |run| {
+        let payload =
+            FixedSizeBinaryArray::try_from_iter((0..rows).map(|i| [i as u8; 64]))?;
+        Ok([int_keys(run), vec![("c", Arc::new(payload) as ArrayRef)]].concat())
+    })
+    .await?;
+    // Encoded keys are larger than the batch
+    check_merge_keeps_run_batches_reserved(&a_b, |run| Ok(int_keys(run))).await?;
+    // The row format pads strings, so their keys are larger than their bytes
+    check_merge_keeps_run_batches_reserved(&a_b, |run| {
+        let strings = |values: Vec<i64>| -> ArrayRef {
+            Arc::new(StringArray::from_iter_values(
+                values.into_iter().map(|v| format!("{v:040}")),
+            ))
+        };
+        Ok(vec![
+            (
+                "a",
+                strings((0..rows).map(|i| (i * 7 + run) % rows).collect()),
+            ),
+            ("b", strings((0..rows).rev().collect())),
+        ])
+    })
+    .await?;
+    // Each cursor reserves the computed key of its batch, and the runs hand
+    // over room for it only with their first batch
+    let cast_a = Arc::new(CastExpr::new(
+        Arc::new(Column::new("a", 0)),
+        DataType::Float64,
+        None,
+    ));
+    check_merge_keeps_run_batches_reserved(
+        &[PhysicalSortExpr::new_default(cast_a)].into(),
+        |run| {
+            let a =
+                Int64Array::from_iter_values((0..rows).map(|i| (i * 7) % rows * 4 + run));
+            Ok(vec![("a", Arc::new(a) as ArrayRef)])
+        },
+    )
+    .await
+}
+
+/// Sorts 4 runs of 4 batches each of `columns(run)` on the unique keys
+/// `ordering`, and checks that the merge keeps every sorted batch reserved and
+/// needs no memory from the pool, see [`AdjustablePool::take_freed`].
+async fn check_merge_keeps_run_batches_reserved(
+    ordering: &LexOrdering,
+    columns: impl Fn(i64) -> Result<Vec<(&'static str, ArrayRef)>>,
+) -> Result<()> {
+    let batch_size = 1024;
+    let batches = (0..4)
+        .map(|run| Ok(RecordBatch::try_from_iter(columns(run)?)?))
+        .collect::<Result<Vec<_>>>()?;
+    let mut sorted_bytes = 0;
+    for batch in &batches {
+        for sorted in sort_batch_chunked(batch, ordering, batch_size)? {
+            sorted_bytes += get_record_batch_memory_size(&sorted);
+        }
+    }
+    let pool = AdjustablePool::new(4 * sorted_bytes);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        batches[0].schema(),
+        ordering.clone(),
+        batch_size,
+        0,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    let mut stream = sorter.sort().await?;
+    pool.take_freed(true);
+
+    let mut output = vec![stream.try_next().await?.expect("output")];
+    // The merge holds the first batch of each run, and the runs hold the rest.
+    // The runs returned what the cursors did not take of their sorting
+    // reservations, which hold about twice their sorted batches.
+    let reserved = pool.reserved();
+    assert!(
+        (sorted_bytes..2 * sorted_bytes).contains(&reserved),
+        "{reserved} reserved for {sorted_bytes} sorted"
+    );
+    while let Some(batch) = stream.try_next().await? {
+        output.push(batch);
+    }
+    // Every batch has left the sorter
+    assert_eq!(pool.reserved(), 0);
+    let input = concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        concat_batches(&input.schema(), &output)?,
+        sort_batch(&input, ordering, None)?
+    );
+    drop(stream);
+    drop(sorter);
+    assert_released(&pool, &runtime).await;
     Ok(())
 }
 
@@ -1201,4 +1429,308 @@ async fn test_single_batch_spill_returns_live_workspace_loan_on_drop() -> Result
     drop(stream);
     assert_released(&pool, &runtime).await;
     Ok(())
+}
+
+/// The final merge of a spilled sort shares the pool with sibling partitions
+/// still sorting their input. Seating every run the pool admits leaves them
+/// nothing, so whatever the merge takes beyond its own workspace, it must leave
+/// as much free: while another consumer holds memory, and while sibling
+/// partitions still read their input even if they hold nothing at the moment.
+#[rstest::rstest]
+#[case::other_consumer_holds_memory(false)]
+#[case::idle_sibling_partitions(true)]
+#[tokio::test]
+async fn test_final_spilled_merge_leaves_headroom(#[case] siblings: bool) -> Result<()> {
+    let fixture = fixture()?;
+    let schema = fixture.parent.schema();
+    let capacity = 16 * fixture.capacity;
+    let pool = AdjustablePool::new(capacity);
+    // Spill under the fixture's limit, then merge with room for every run.
+    pool.set_limit(fixture.capacity);
+    let (sorter, runtime) = sorter(&fixture, Arc::clone(&pool))?;
+    let mut sorter = sorter.with_partitions_reading_input(Arc::new(AtomicUsize::new(
+        1 + usize::from(siblings),
+    )));
+    for batch in &fixture.batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    if !sorter.in_mem_batches.is_empty() {
+        sorter.sort_and_spill_in_mem_batches(0).await?;
+    }
+    // What the merge reserves to read each run with two buffers.
+    let needs: Vec<usize> = sorter
+        .finished_spill_files
+        .iter()
+        .map(|spill| {
+            let size = spill.max_record_batch_memory;
+            2 * get_reserved_bytes_for_record_batch_size(size, size)
+        })
+        .collect();
+    assert!(needs.len() >= 3, "need three runs, got {}", needs.len());
+    let all: usize = needs.iter().sum();
+    let smallest = *needs.iter().min().unwrap();
+    pool.set_limit(capacity);
+
+    let mut stream = sorter.sort().await?;
+    drop(sorter);
+    // The merge already holds its workspace. Leave it room to seat every
+    // run, but not to seat them all and leave as much free.
+    let workspace = pool.reserved();
+    let free = (2 * all)
+        .checked_sub(2 * workspace + smallest)
+        .expect("the runs must need more than the workspace");
+    assert!(all <= free + workspace);
+    // Either another consumer holds the rest of the pool, or idle siblings
+    // hold nothing and the pool is only as large as the merge may use.
+    let contender =
+        MemoryConsumer::new("sibling partition").register(&runtime.memory_pool);
+    let limit = if siblings {
+        pool.set_limit(workspace + free);
+        workspace + free
+    } else {
+        contender.try_grow(capacity - workspace - free)?;
+        capacity
+    };
+
+    let first = stream
+        .try_next()
+        .await?
+        .expect("the merge must produce output");
+    let taken = (pool.reserved() - contender.size()).saturating_sub(workspace);
+    assert!(
+        limit - pool.reserved() >= taken,
+        "the final merge takes {taken} bytes beyond its workspace and leaves {} free",
+        limit - pool.reserved()
+    );
+    drop(contender);
+
+    let mut output = vec![first];
+    while let Some(batch) = stream.try_next().await? {
+        output.push(batch);
+    }
+    assert_eq!(
+        concat_batches(&schema, &output)?,
+        sort_batch(&fixture.parent, &fixture.ordering, None)?
+    );
+    drop(stream);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
+/// What partition 1 does before partition 0 runs.
+#[derive(Debug, Clone, Copy)]
+enum Sibling {
+    /// Never executed, so it still counts as reading its input.
+    Idle,
+    /// Read all its (empty) input.
+    Finished,
+    /// Executed, then its stream dropped without being polled.
+    Dropped,
+}
+
+/// Whether a `SortExec` keeps fan-in headroom follows its partitions still
+/// reading input. The pool fits every run's buffers but not the headroom on
+/// top, so with headroom the final merge seats fewer runs and rewrites rows in
+/// an extra pass. Partition 0 runs alone, so nothing else ever holds pool
+/// memory and the outcome is deterministic. In the last two cases its sibling
+/// has read all its input or has been dropped before it could, so there is
+/// nobody to keep headroom for.
+#[rstest::rstest]
+#[case::lone_partition(1, Sibling::Idle, false)]
+#[case::idle_sibling(2, Sibling::Idle, true)]
+#[case::finished_sibling(2, Sibling::Finished, false)]
+#[case::dropped_sibling(2, Sibling::Dropped, false)]
+#[tokio::test]
+async fn test_sort_exec_keeps_headroom_only_while_siblings_read_input(
+    #[case] input_partitions: usize,
+    #[case] sibling: Sibling,
+    #[case] rewrites_rows: bool,
+) -> Result<()> {
+    let (sort, context, total_rows) = headroom_sort_exec(input_partitions)?;
+    match sibling {
+        Sibling::Idle => {}
+        Sibling::Finished => {
+            let output: Vec<RecordBatch> =
+                sort.execute(1, Arc::clone(&context))?.try_collect().await?;
+            assert!(output.is_empty());
+        }
+        Sibling::Dropped => drop(sort.execute(1, Arc::clone(&context))?),
+    }
+    let output: Vec<RecordBatch> = sort.execute(0, context)?.try_collect().await?;
+
+    assert_eq!(
+        output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        total_rows
+    );
+    let spilled_rows = sort.metrics().unwrap().spilled_rows().unwrap();
+    if rewrites_rows {
+        assert!(spilled_rows > total_rows, "{spilled_rows} <= {total_rows}");
+    } else {
+        assert_eq!(spilled_rows, total_rows);
+    }
+    Ok(())
+}
+
+/// Executing a lone partition again without `reset_state` finds the count of
+/// partitions reading input at zero. The count must stay there instead of
+/// wrapping, or the third run would keep headroom for nobody.
+#[tokio::test]
+async fn test_sort_exec_rerun_without_reset_state_keeps_no_headroom() -> Result<()> {
+    let (sort, context, total_rows) = headroom_sort_exec(1)?;
+    for run in 1..=3 {
+        let output: Vec<RecordBatch> =
+            sort.execute(0, Arc::clone(&context))?.try_collect().await?;
+        assert_eq!(
+            output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            total_rows
+        );
+        let spilled_rows = sort.metrics().unwrap().spilled_rows().unwrap();
+        assert_eq!(spilled_rows, run * total_rows, "run {run}");
+    }
+    Ok(())
+}
+
+/// A `SortExec` over `input_partitions` partitions with all rows in partition
+/// 0, and a context whose pool fits every run's buffers but not the headroom
+/// on top. Returns the sort, the context, and the number of rows.
+fn headroom_sort_exec(
+    input_partitions: usize,
+) -> Result<(SortExec, Arc<TaskContext>, usize)> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let (batches, rows) = (64, 1024);
+    let batches = (0..batches)
+        .map(|batch| {
+            let keys = (0..rows).map(|row| ((batch * rows + row) * 2654435761) % 1000003);
+            let payload = (0..rows).map(|row| format!("{row:0120}"));
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(keys)),
+                Arc::new(StringArray::from_iter_values(payload)),
+            ];
+            Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut partitions = vec![batches];
+    partitions.resize(input_partitions, vec![]);
+    let input = TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "key", 0,
+    )))]
+    .into();
+    let sort = SortExec::new(ordering, input).with_preserve_partitioning(true);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(3500 * 1024)))
+        .build_arc()?;
+    let context = Arc::new(
+        TaskContext::default()
+            .with_session_config(
+                SessionConfig::new()
+                    .with_batch_size(1024)
+                    .with_sort_spill_reservation_bytes(128 * 1024),
+            )
+            .with_runtime(runtime),
+    );
+    Ok((sort, context, total_rows))
+}
+
+/// A batch makes a sorter spill its `buffered_batches` while another consumer
+/// takes all free memory and every byte the sorter releases. Each sorted run
+/// hands its batches over to the merge of the runs, or to the writer when the
+/// spill sorts one batch or their concatenation, and the writer reserves each
+/// batch with what was handed over, so the spill needs no memory from the pool.
+/// The sorter returns the rest as it writes, except what the incoming batch
+/// needs, and ends up holding that and its `workspace`.
+/// The incoming batch stays counted, so a later batch that shares its buffers
+/// reserves only its sorted copy.
+async fn check_spill_while_another_consumer_takes_freed_memory(
+    buffered_batches: usize,
+    sort_in_place_threshold_bytes: usize,
+    workspace: usize,
+) -> Result<()> {
+    let fixture = fixture()?;
+    let pool = AdjustablePool::new(fixture.capacity);
+    let (mut sorter, runtime) = sorter(&fixture, Arc::clone(&pool))?;
+    sorter.sort_in_place_threshold_bytes = sort_in_place_threshold_bytes;
+    sorter.sort_spill_reservation_bytes = workspace;
+    for batch in &fixture.batches[..buffered_batches] {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert!(!sorter.spilled_before());
+
+    let buffered = sorter.reservation.size();
+    pool.take_freed(true);
+    let shared = &fixture.batches[buffered_batches];
+    // Slices of more than half of `shared` are buffered as they are, sharing its
+    // buffers; smaller ones are copied.
+    let quarter = shared.num_rows() / 4;
+    let incoming = shared.slice(0, 3 * quarter);
+    sorter.insert_batch(incoming.clone()).await?;
+    assert!(sorter.spilled_before());
+    let incoming_bytes = get_reserved_bytes_for_record_batch(&incoming)?;
+    assert_eq!(sorter.reservation.size(), incoming_bytes);
+    assert_eq!(pool.reserved(), workspace + incoming_bytes);
+    let (denied, last_release) = {
+        let state = pool.state.lock().unwrap();
+        (state.denied, state.last_release)
+    };
+    // Only the growth that made the sorter spill asked the pool
+    assert_eq!(denied, 1);
+    assert!(
+        last_release < buffered / 10,
+        "{last_release} of {buffered} bytes released when the spill ended"
+    );
+
+    pool.take_freed(false);
+    let rest = shared.slice(quarter, shared.num_rows() - quarter);
+    let sorted_copy = rest.get_sliced_size()?;
+    sorter.insert_batch(rest.clone()).await?;
+    assert_eq!(sorter.reservation.size(), incoming_bytes + sorted_copy);
+
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let batches: Vec<RecordBatch> = stream.try_collect().await?;
+    let actual = concat_batches(&fixture.parent.schema(), &batches)?;
+    let input = concat_batches(
+        &fixture.parent.schema(),
+        fixture.batches[..buffered_batches]
+            .iter()
+            .chain([&incoming, &rest]),
+    )?;
+    assert_eq!(actual, sort_batch(&input, &fixture.ordering, None)?);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::merge(BUFFERED_BATCHES, 0, MERGE_BYTES)]
+#[case::one_batch(1, 0, MERGE_BYTES)]
+// Concatenating returns idle workspace to the pool, see
+// https://github.com/apache/datafusion/issues/25804
+#[case::concat(BUFFERED_BATCHES, usize::MAX, 0)]
+#[tokio::test]
+async fn test_spill_while_another_consumer_takes_freed_memory(
+    #[case] buffered_batches: usize,
+    #[case] sort_in_place_threshold_bytes: usize,
+    #[case] workspace: usize,
+) -> Result<()> {
+    check_spill_while_another_consumer_takes_freed_memory(
+        buffered_batches,
+        sort_in_place_threshold_bytes,
+        workspace,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_spill_while_another_consumer_takes_freed_memory_multithreaded() -> Result<()>
+{
+    check_spill_while_another_consumer_takes_freed_memory(
+        BUFFERED_BATCHES,
+        0,
+        MERGE_BYTES,
+    )
+    .await
 }

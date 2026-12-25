@@ -336,6 +336,12 @@ pub trait CursorArray: Array + 'static {
     type Values: CursorValues;
 
     fn values(&self) -> Self::Values;
+
+    /// Returns the bytes [`Self::values`] allocates: 0 when it shares the
+    /// buffers of this array. The merge reserves them.
+    fn copied_bytes(&self) -> usize {
+        0
+    }
 }
 
 impl<T: ArrowPrimitiveType> CursorArray for PrimitiveArray<T>
@@ -497,6 +503,18 @@ impl CursorArray for StringViewArray {
     fn values(&self) -> Self {
         self.gc()
     }
+
+    /// `gc` shares the views when all strings are inline. Otherwise it writes
+    /// new views and copies the other strings.
+    fn copied_bytes(&self) -> usize {
+        if self.data_buffers().is_empty() {
+            return 0;
+        }
+        match self.total_buffer_bytes_used() {
+            0 => 0,
+            strings => strings + size_of_val(self.views().as_ref()),
+        }
+    }
 }
 
 impl CursorValues for StringViewArray {
@@ -591,7 +609,7 @@ pub struct ArrayValues<T: CursorValues> {
 
     /// Tracks the memory used by the values array,
     /// freed on drop.
-    _reservation: MemoryReservation,
+    reservation: MemoryReservation,
 }
 
 impl<T: CursorValues> ArrayValues<T> {
@@ -616,8 +634,13 @@ impl<T: CursorValues> ArrayValues<T> {
             null_threshold,
             options,
             has_nulls: null_count > 0,
-            _reservation: reservation,
+            reservation,
         }
+    }
+
+    /// Returns `bytes` of the reservation to the pool.
+    pub(crate) fn shrink_reservation(&mut self, bytes: usize) {
+        self.reservation.shrink(bytes);
     }
 
     #[inline(always)]
@@ -746,7 +769,7 @@ mod tests {
             null_threshold,
             options,
             has_nulls: null_count > 0,
-            _reservation: reservation,
+            reservation,
         };
 
         Cursor::new(values)
