@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# A CASE in a nested loop join filter evaluates a result only for the rows its WHEN
+# selects, also where the result reads one input only.
+# The expected rows are those of DuckDB.
+
+statement ok
+CREATE TABLE o AS SELECT CAST(column1 AS INT) AS k, CAST(column2 AS INT) AS v, column3 AS t FROM (VALUES (1,0,'2024-01-01'),(2,5,'2024-01-02'),(3,200,'2024-01-03'),(NULL,NULL,NULL)) t(column1,column2,column3);
+
+statement ok
+CREATE TABLE i AS SELECT CAST(column1 AS INT) AS k, CAST(column2 AS INT) AS n, column3 AS s, column4 AS d FROM (VALUES (1,2,'1','2024-01-01'),(1,0,'x','bad'),(2,5,'3','2024-01-02'),(3,0,'y','bad'),(NULL,NULL,NULL,NULL)) t(column1,column2,column3,column4);
+
+# EXISTS
+query I rowsort
+SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END);
+----
+1
+3
+
+# NOT EXISTS
+query I rowsort
+SELECT k FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END);
+----
+2
+NULL
+
+# inner join, =
+query IT rowsort
+SELECT o.k, i.s FROM o JOIN i ON CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END;
+----
+1 1
+3 3
+
+# left join
+query IT rowsort
+SELECT o.k, i.s FROM o LEFT JOIN i ON CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END;
+----
+1 1
+2 NULL
+3 3
+NULL NULL
+
+# right join
+query IT rowsort
+SELECT o.k, i.s FROM o RIGHT JOIN i ON CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END;
+----
+1 1
+3 3
+NULL NULL
+NULL x
+NULL y
+
+# full join
+query IT rowsort
+SELECT o.k, i.s FROM o FULL JOIN i ON CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END;
+----
+1 1
+2 NULL
+3 3
+NULL NULL
+NULL NULL
+NULL x
+NULL y
+
+# LATERAL
+query IT rowsort
+SELECT o.k, l.s FROM o, LATERAL (SELECT i.s FROM i WHERE CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END) l;
+----
+1 1
+3 3
+
+# division
+query IT rowsort
+SELECT o.k, i.s FROM o JOIN i ON CASE WHEN i.n = 0 THEN false ELSE 10 / i.n > o.k END;
+----
+1 1
+1 3
+2 1
+3 1
+
+# to_timestamp
+query IT rowsort
+SELECT o.k, i.s FROM o JOIN i ON CASE WHEN i.d = 'bad' THEN false ELSE to_timestamp(i.d) > to_timestamp(o.t) END;
+----
+1 3
+
+# substr, negative length
+query IT rowsort
+SELECT o.k, i.s FROM o JOIN i ON CASE WHEN i.n = 0 THEN false ELSE substr(i.d, 1, i.n - 1) < o.t END;
+----
+1 1
+1 3
+2 1
+2 3
+3 1
+3 3
+
+# guard on the other side, ELSE false
+query IT rowsort
+SELECT o.k, i.s FROM o JOIN i ON CASE WHEN o.v > 1000 THEN CAST(i.s AS INT) = o.k ELSE false END;
+----
+
+# value CASE, both sides
+query IT rowsort
+SELECT o.k, i.s FROM o JOIN i ON CASE WHEN i.s = 'x' OR i.s = 'y' THEN o.k ELSE CAST(i.s AS INT) END = 3;
+----
+1 3
+2 3
+3 3
+3 x
+3 y
+NULL 3
+
+# nested CASE
+query IT rowsort
+SELECT o.k, i.s FROM o JOIN i ON CASE WHEN i.s <> 'x' THEN CASE WHEN i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END ELSE false END;
+----
+1 1
+3 3
+
+statement ok
+DROP TABLE o;
+
+statement ok
+DROP TABLE i;

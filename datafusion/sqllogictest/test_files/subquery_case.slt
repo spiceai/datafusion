@@ -1,0 +1,369 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# A correlated subquery whose correlation is inside a CASE. Below an aggregate function
+# without GROUP BY, the join key moves out of the CASE so that the subquery becomes a
+# join. The CASE stays, so that a result that can fail is evaluated only for its rows.
+# The expected rows come from DuckDB. The expected errors are DataFusion's: DuckDB
+# returns rows for most of the refused queries.
+
+statement ok
+CREATE TABLE o AS SELECT CAST(column1 AS INT) AS k, CAST(column2 AS BIGINT) AS kb, CAST(column3 AS INT) AS k2,
+       CAST(column4 AS BIGINT) AS big
+FROM (VALUES (1, 1, 1, 1), (2, 2, 2, 3000000000), (3, 3, 3, 3), (NULL, NULL, NULL, NULL)) t;
+
+statement ok
+CREATE TABLE i AS SELECT CAST(column1 AS INT) AS k, CAST(column2 AS INT) AS v, column3 AS s, CAST(column4 AS INT) AS k2,
+       CAST(column5 AS BIGINT) AS big
+FROM (VALUES (1, 10, '10', 1, 1), (1, NULL, 'x', 1, 1), (1, 5, '7', 9, 1), (2, NULL, 'x', 2, 2),
+             (2, -1, 'y', 2, 2), (3, -4, '4', 3, 3), (3, 8, '8', 3, 3),
+             (NULL, 20, '20', NULL, 3000000000)) t;
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+# The key is the join key. The cast, which fails for 'x', stays behind its WHEN.
+query TT
+EXPLAIN SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 AND i.s <> 'x' THEN i.k = o.k AND CAST(i.s AS INT) > 7 ELSE false END) AS c FROM o;
+----
+logical_plan
+01)Projection: o.k, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END AS c
+02)--Left Join: o.k = __scalar_sq_1.k
+03)----TableScan: o projection=[k]
+04)----SubqueryAlias: __scalar_sq_1
+05)------Projection: count(Int64(1)) AS count(*), i.k, Boolean(true) AS __always_true
+06)--------Aggregate: groupBy=[[i.k]], aggr=[[count(Int64(1))]]
+07)----------Projection: i.k
+08)------------Filter: CASE WHEN i.v > Int32(0) AND i.s != Utf8("x") THEN CAST(i.s AS Int32) > Int32(7) ELSE Boolean(false) END
+09)--------------TableScan: i projection=[k, v, s]
+
+statement ok
+RESET datafusion.explain.logical_plan_only;
+
+##########
+# The key moves
+##########
+
+# THEN has the key
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# NULL, not 0, without a match
+query II rowsort
+SELECT k, (SELECT sum(i.v) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END) AS c FROM o;
+----
+1 15
+2 NULL
+3 8
+NULL NULL
+
+# No ELSE
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k END) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# ELSE NULL
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE NULL END) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# The key is reversed
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN o.k = i.k ELSE false END) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# ELSE has the key, and the WHEN is NULL for some rows
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v <= 0 THEN false ELSE i.k = o.k END) AS c FROM o;
+----
+1 3
+2 1
+3 1
+NULL 0
+
+# The first WHEN is NULL for a row that the second one selects
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v < 0 THEN false WHEN i.s = 'x' THEN i.k = o.k ELSE false END) AS c FROM o;
+----
+1 1
+2 1
+3 0
+NULL 0
+
+# Every branch has the key
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE i.k = o.k AND i.s = 'y' END) AS c FROM o;
+----
+1 2
+2 1
+3 1
+NULL 0
+
+# Nested CASE
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v IS NOT NULL THEN CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END ELSE false END) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# CASE with an operand
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE i.s WHEN 'x' THEN i.k = o.k ELSE false END) AS c FROM o;
+----
+1 1
+2 1
+3 0
+NULL 0
+
+# A key with a widening cast
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.kb ELSE false END) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# A key with a widening cast of the outer column
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.big = o.k ELSE false END) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# Two keys. For k = 1, the first one alone selects two rows
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k AND i.k2 = o.k2 ELSE false END) AS c FROM o;
+----
+1 1
+2 0
+3 1
+NULL 0
+
+# Two CASE conjuncts, each with its own key
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END AND CASE WHEN i.s = 'x' THEN false ELSE i.k2 = o.k2 END) AS c FROM o;
+----
+1 1
+2 0
+3 1
+NULL 0
+
+# The cast is not evaluated for 'x'
+query II rowsort
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 AND i.s <> 'x' THEN i.k = o.k AND CAST(i.s AS INT) > 7 ELSE false END) AS c FROM o;
+----
+1 1
+2 0
+3 1
+NULL 0
+
+# HAVING above the aggregate
+query II rowsort
+SELECT k, (SELECT max(i.v) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END HAVING max(i.v) > 8) AS c FROM o;
+----
+1 10
+2 NULL
+3 NULL
+NULL NULL
+
+# A GROUP BY between the CASE and the aggregate function
+query II rowsort
+SELECT k, (SELECT count(*) FROM (SELECT i.v FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END GROUP BY i.v) d) AS c FROM o;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# LATERAL
+query II rowsort
+SELECT o.k, l.c FROM o, LATERAL (SELECT count(*) AS c FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END) l;
+----
+1 2
+2 0
+3 1
+NULL 0
+
+# IN
+query I rowsort
+SELECT k FROM o WHERE 10 IN (SELECT max(i.v) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END);
+----
+1
+
+# ALL. The aggregate is NULL where it has no input, and 11 > NULL selects no row
+query I rowsort
+SELECT k FROM o WHERE 11 > ALL (SELECT max(i.v) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END);
+----
+1
+3
+
+# ANY
+query I rowsort
+SELECT k FROM o WHERE 9 > ANY (SELECT max(i.v) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END);
+----
+3
+
+# EXISTS. An aggregate without GROUP BY has a row for an empty input
+query I rowsort
+SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END);
+----
+1
+2
+3
+NULL
+
+# NOT EXISTS, with a HAVING that depends on the count
+query I rowsort
+SELECT k FROM o WHERE NOT EXISTS (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END HAVING count(*) > 1);
+----
+2
+3
+NULL
+
+##########
+# The key does not move, and the subquery is refused
+##########
+
+# One value of k has two groups, so the scalar subquery has two rows
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END GROUP BY i.v) AS c FROM o;
+
+# Volatile WHEN: every outer row needs its own values
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN random() < 2 THEN i.k = o.k ELSE false END) AS c FROM o;
+
+# Volatile THEN
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k AND random() < 2 ELSE false END) AS c FROM o;
+
+# A subquery in the CASE can hide a volatile function
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN (SELECT random()) < 2 THEN i.k = o.k ELSE false END) AS c FROM o;
+
+# The key can fail: outside the CASE, the cast would be evaluated for 'x' and 'y'
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.s <> 'x' AND i.s <> 'y' THEN CAST(i.s AS INT) = o.k ELSE false END) AS c FROM o;
+
+# The key can fail: the cast overflows for the row that the WHEN excludes
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v < 20 THEN CAST(i.big AS INT) = o.k ELSE false END) AS c FROM o;
+
+# The key can fail: the cast overflows for the outer row k = 2
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 100 THEN i.k = CAST(o.big AS INT) ELSE false END) AS c FROM o;
+
+# The key can fail with a division by zero for the outer row k = 2
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 100 THEN i.k = 2 / (o.k - 2) ELSE false END) AS c FROM o;
+
+# The key in the WHEN protects the cast: 'x' and 'y' do not belong to k = 3
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.k = o.k THEN i.k = o.k AND CAST(i.s AS INT) > 7 ELSE false END) AS c FROM o WHERE k = 3;
+
+# A row can pass without the key
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE true END) AS c FROM o;
+
+# The branches have different keys
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT k, (SELECT count(*) FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE i.k2 = o.k2 END) AS c FROM o;
+
+##########
+# A cast in the CASE is evaluated for the row k = 2, which no outer row matches. The
+# query fails in the same way with the key outside the CASE.
+##########
+
+# Key in the CASE
+query error Cannot cast string 'bad'
+SELECT k, (SELECT count(*) FROM (VALUES (1, '10'), (2, 'bad')) AS t(k, s) WHERE CASE WHEN t.k > 0 THEN t.k = p.k AND CAST(t.s AS INT) > 7 ELSE false END) AS c FROM (VALUES (1)) AS p(k);
+
+# Key outside the CASE
+query error Cannot cast string 'bad'
+SELECT k, (SELECT count(*) FROM (VALUES (1, '10'), (2, 'bad')) AS t(k, s) WHERE t.k = p.k AND CASE WHEN t.k > 0 THEN CAST(t.s AS INT) > 7 ELSE false END) AS c FROM (VALUES (1)) AS p(k);
+
+# A NULL result stays NULL, and NULL AND <cast> evaluates the cast. DuckDB fails too
+query error Cannot cast string 'bad'
+SELECT k, (SELECT count(*) FROM (VALUES (1, '10'), (2, 'bad')) AS t(k, s) WHERE CASE WHEN t.k > 0 THEN (CASE WHEN t.k > 9 THEN t.k = p.k ELSE NULL END) AND CAST(t.s AS INT) > 7 ELSE false END) AS c FROM (VALUES (1)) AS p(k);
+
+##########
+# No aggregate, or only grouped ones: the CASE is not split and stays in the join filter
+##########
+
+# EXISTS. The other key excludes the rows for which the cast fails
+query I rowsort
+SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.v = o.k + 5 AND CASE WHEN CAST(i.s AS INT) > 0 THEN i.k = o.kb ELSE false END);
+----
+3
+
+# NOT EXISTS
+query I rowsort
+SELECT k FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END);
+----
+2
+NULL
+
+# NOT IN on the key. The subquery is empty for k = 2 and NULL
+query I rowsort
+SELECT k FROM o WHERE o.k NOT IN (SELECT i.k FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END);
+----
+2
+NULL
+
+# NOT IN on the key, as a value
+query IB rowsort
+SELECT k, o.k NOT IN (SELECT i.k FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END) AS c FROM o;
+----
+1 false
+2 true
+3 false
+NULL true
+
+# ALL. The subquery is empty for k = 2 and NULL
+query I rowsort
+SELECT k FROM o WHERE o.k > ALL (SELECT i.k FROM i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END);
+----
+2
+NULL
+
+# NOT IN over grouping sets on the key. The subquery is empty for k = 2 and NULL
+query I rowsort
+SELECT o.k FROM o WHERE o.k NOT IN (SELECT i.k FROM i WHERE CASE WHEN i.k = 2 THEN false ELSE i.k = o.k END GROUP BY GROUPING SETS ((i.k), (i.k, i.v)));
+----
+2
+NULL
+
+# NOT IN with a NULL member for k = 1 and 2
+query I rowsort
+SELECT o.k FROM o WHERE 99 NOT IN (SELECT i.v FROM i WHERE CASE WHEN i.s <> 'y' THEN i.k = o.k ELSE false END);
+----
+3
+NULL
+
+statement ok
+DROP TABLE o;
+
+statement ok
+DROP TABLE i;
