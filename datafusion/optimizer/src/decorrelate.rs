@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
-use crate::utils::replace_qualified_name;
+use crate::utils::{is_repeatable, replace_qualified_name};
 
 use arrow::datatypes::DataType;
 use datafusion_common::nested_struct::is_injective_cast;
@@ -31,6 +31,7 @@ use datafusion_expr::{
     LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCtePlan, Operator,
     SkipType, Window, expr, lit,
 };
+use datafusion_physical_expr::expressions::CastExpr;
 
 /// This struct rewrite the sub query plan by pull up the correlated
 /// expressions(contains outer reference columns) from the inner subquery's
@@ -121,6 +122,10 @@ pub struct PullUpCorrelatedExpr {
     /// `f_down`'s `Limit` arm reads it: a `Limit` is only dropped from an
     /// `EXISTS` subquery when this holds for every node above it.
     depends_only_on_input_having_rows_above: Vec<bool>,
+    /// For each node on that same path, whether it is an `Aggregate` without `GROUP BY`
+    /// that computes an aggregate function. One entry per node, pushed and popped with
+    /// [`Self::column_refs_above`].
+    scalar_aggregate_flags_above: Vec<bool>,
 }
 
 impl Default for PullUpCorrelatedExpr {
@@ -151,6 +156,7 @@ impl PullUpCorrelatedExpr {
             correlated_filters: Vec::new(),
             column_refs_above: Vec::new(),
             depends_only_on_input_having_rows_above: Vec::new(),
+            scalar_aggregate_flags_above: Vec::new(),
         }
     }
 
@@ -215,6 +221,11 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         self.column_refs_above.push(column_refs);
         self.depends_only_on_input_having_rows_above
             .push(depends_only_on_input_having_rows(&plan));
+        self.scalar_aggregate_flags_above.push(matches!(
+            &plan,
+            LogicalPlan::Aggregate(aggregate)
+                if aggregate.group_expr.is_empty() && !aggregate.aggr_expr.is_empty()
+        ));
 
         // This match is exhaustive on purpose. A correlated filter moves above
         // a node only when the node is known to keep the result the same. Add
@@ -343,6 +354,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                         // is gone, so only one entry must remain pushed.
                         self.column_refs_above.pop();
                         self.depends_only_on_input_having_rows_above.pop();
+                        self.scalar_aggregate_flags_above.pop();
                         let mut t = self.f_down((*limit.input).clone())?;
                         t.transformed = true;
                         Ok(t)
@@ -419,6 +431,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         // `column_refs_above` holds only the nodes strictly above `plan`.
         self.column_refs_above.pop();
         self.depends_only_on_input_having_rows_above.pop();
+        self.scalar_aggregate_flags_above.pop();
 
         // A node that null-extends or regroups rows can put a NULL back into
         // a column that a correlated filter below it rejected, so the filters
@@ -429,7 +442,21 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         let subquery_schema = plan.schema();
         match &plan {
             LogicalPlan::Filter(plan_filter) => {
-                let subquery_filter_exprs = split_conjunction(&plan_filter.predicate);
+                // A correlated `CASE` stops the pull up at an aggregate function, so split it.
+                // Not if each one has a `GROUP BY`: a scalar subquery can return several rows.
+                let conjuncts_with_split_case =
+                    if self.scalar_aggregate_flags_above.contains(&true) {
+                        split_out_case_join_keys(
+                            &plan_filter.predicate,
+                            plan_filter.input.schema(),
+                        )
+                    } else {
+                        None
+                    };
+                let subquery_filter_exprs = match &conjuncts_with_split_case {
+                    Some(conjuncts) => conjuncts.iter().collect(),
+                    None => split_conjunction(&plan_filter.predicate),
+                };
                 for &expr in subquery_filter_exprs.iter().filter(|e| e.contains_outer()) {
                     self.can_pull_over_aggregation &=
                         can_pullup_over_aggregation(expr, plan_filter.input.schema());
@@ -1335,6 +1362,132 @@ fn split_column_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
         })
 }
 
+/// Splits a filter predicate into conjuncts, moving the join keys inside a `CASE` out of it:
+/// `CASE WHEN x THEN a = outer_ref(b) AND y ELSE false END` becomes
+/// `a = outer_ref(b) AND CASE WHEN x THEN y ELSE false END`. For filters only: where one is
+/// NULL the other can be false. The key runs for every row, so it must not be able to fail;
+/// `y` runs before the join, so it can fail for a row whose key matches no outer row.
+/// Returns `None` if no `CASE` can be split.
+fn split_out_case_join_keys(predicate: &Expr, schema: &DFSchema) -> Option<Vec<Expr>> {
+    let predicates = split_conjunction(predicate);
+    if !predicates.iter().any(|expr| matches!(expr, Expr::Case(_))) {
+        return None;
+    }
+    let mut has_split = false;
+    let mut conjuncts = vec![];
+    for conjunct in predicates {
+        match split_case_join_keys(conjunct, schema) {
+            Some((keys, rest)) => {
+                has_split = true;
+                conjuncts.extend(keys);
+                conjuncts.push(rest);
+            }
+            None => conjuncts.push(conjunct.clone()),
+        }
+    }
+    has_split.then_some(conjuncts)
+}
+
+/// The join keys of a `CASE` and the `CASE` without them, or `None` if the `CASE` would
+/// still have an outer reference. See [`split_out_case_join_keys`].
+fn split_case_join_keys(expr: &Expr, schema: &DFSchema) -> Option<(Vec<Expr>, Expr)> {
+    // Before the join, a volatile value would be shared by all outer rows. A subquery can
+    // hide a volatile function or an outer reference.
+    if !matches!(expr, Expr::Case(_)) || !expr.contains_outer() || !is_repeatable(expr) {
+        return None;
+    }
+    let mut candidates = vec![];
+    collect_result_join_keys(expr, schema, &mut candidates);
+    let mut keys = vec![];
+    let mut rest = expr.clone();
+    for key in candidates {
+        if let Some(without_key) = factor_out_join_key(&rest, key) {
+            keys.push(key.clone());
+            rest = without_key;
+        }
+    }
+    (!rest.contains_outer()).then_some((keys, rest))
+}
+
+/// Collects the distinct join keys that are a conjunct of a `CASE` result.
+fn collect_result_join_keys<'a>(
+    expr: &'a Expr,
+    schema: &DFSchema,
+    keys: &mut Vec<&'a Expr>,
+) {
+    for conjunct in split_conjunction(expr) {
+        if let Expr::Case(case) = conjunct {
+            let results = case.when_then_expr.iter().map(|(_, then)| then);
+            for result in results.chain(&case.else_expr) {
+                collect_result_join_keys(result, schema, keys);
+            }
+        } else if is_infallible_join_key(conjunct, schema) && !keys.contains(&conjunct) {
+            keys.push(conjunct);
+        }
+    }
+}
+
+/// Returns `rest` such that `key AND rest` is true for the same rows as `expr`, or `None`
+/// if this cannot show that `key` is true wherever `expr` is.
+///
+/// A key in a `WHEN` stays there: without it, the result would be evaluated for rows
+/// that the `WHEN` excludes.
+fn factor_out_join_key(expr: &Expr, key: &Expr) -> Option<Expr> {
+    if expr == key {
+        return Some(lit(true));
+    }
+    match expr {
+        // NULL stays NULL: unlike false, it does not stop the evaluation of an `AND`.
+        Expr::Literal(ScalarValue::Boolean(None | Some(false)), _) => Some(expr.clone()),
+        Expr::BinaryExpr(BinaryExpr {
+            op: Operator::And, ..
+        }) => {
+            let mut implies_key = false;
+            let rest = split_conjunction(expr)
+                .into_iter()
+                .map(|conjunct| match factor_out_join_key(conjunct, key) {
+                    Some(rest) => {
+                        implies_key = true;
+                        rest
+                    }
+                    None => conjunct.clone(),
+                })
+                .collect::<Vec<_>>();
+            implies_key.then(|| conjunction(rest)).flatten()
+        }
+        Expr::Case(case) => {
+            let mut case = case.clone();
+            let results = case.when_then_expr.iter_mut().map(|(_, then)| then);
+            for result in results.chain(&mut case.else_expr) {
+                **result = factor_out_join_key(result, key)?;
+            }
+            Some(Expr::Case(case))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` is `<column> = <outer column>`, or the reverse, where each side can
+/// have a cast that never fails.
+fn is_infallible_join_key(expr: &Expr, schema: &DFSchema) -> bool {
+    let Some((column_side, other)) = split_column_equality(expr) else {
+        return false;
+    };
+    let cast_never_fails = |expr: &Expr| match expr {
+        Expr::Cast(Cast { expr, field }) => expr
+            .get_type(schema)
+            .is_ok_and(|from| CastExpr::check_bigger_cast(field.data_type(), &from)),
+        _ => true,
+    };
+    let is_outer_column = match other {
+        Expr::Cast(Cast { expr, .. }) => {
+            matches!(&**expr, Expr::OuterReferenceColumn(..))
+        }
+        _ => matches!(other, Expr::OuterReferenceColumn(..)),
+    };
+    is_outer_column && cast_never_fails(column_side) && cast_never_fails(other)
+}
+
 fn collect_local_correlated_cols(
     plan: &LogicalPlan,
     all_cols_map: &HashMap<LogicalPlan, BTreeSet<Column>>,
@@ -1642,7 +1795,8 @@ fn filter_exprs_evaluation_result_on_empty_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_expr::{col, out_ref_col};
+    use arrow::datatypes::{Field, Schema};
+    use datafusion_expr::{col, out_ref_col, when};
 
     #[test]
     fn test_find_join_exprs_preserves_outer_references() {
@@ -1655,6 +1809,29 @@ mod tests {
             find_join_exprs(vec![&correlated, &self_equality, &local]),
             (vec![correlated], vec![local])
         );
+    }
+
+    #[test]
+    fn test_split_case_join_keys() -> Result<()> {
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]))?;
+        let key = col("a").eq(out_ref_col(DataType::Int32, "t.a"));
+        let case = |then| when(col("b").gt(lit(0)), then).otherwise(lit(false));
+        let local = col("b").lt(lit(9));
+        let correlated = col("b").lt(out_ref_col(DataType::Int32, "t.b"));
+
+        assert_eq!(
+            split_case_join_keys(&case(key.clone().and(local.clone()))?, &schema),
+            Some((vec![key.clone()], case(lit(true).and(local))?))
+        );
+        // The rest would still have an outer reference
+        assert_eq!(
+            split_case_join_keys(&case(key.and(correlated))?, &schema),
+            None
+        );
+        Ok(())
     }
 
     #[test]
