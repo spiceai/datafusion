@@ -24,7 +24,7 @@ use std::vec;
 use super::aggregate_hash_table::{accumulator_phases, create_group_accumulator};
 use super::order::GroupClustering;
 use super::skip_partial::SkipAggregationProbe;
-use super::{AggregateExec, format_human_display};
+use super::{AggregateExec, format_human_display, spill_ordering};
 use crate::aggregates::group_values::{
     AccumulatorPhase, AggregateAccumulatorMetrics, AggregateArgumentMetrics,
     GroupByMetrics, GroupValues, aggregate_sub_metrics, new_group_values,
@@ -54,7 +54,6 @@ use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryPool, MemoryReservation, MergeMemoryPool,
 };
 use datafusion_expr::{EmitTo, GroupsAccumulator};
-use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
@@ -483,27 +482,8 @@ impl GroupedHashAggregateStream {
             })
             .collect();
 
-        let output_ordering = agg.cache.output_ordering();
-
-        let spill_sort_exprs =
-            group_schema
-                .fields
-                .into_iter()
-                .enumerate()
-                .map(|(idx, field)| {
-                    let output_expr = Column::new(field.name().as_str(), idx);
-
-                    // Try to use the sort options from the output ordering, if available.
-                    // This ensures that spilled state is sorted in the required order as well.
-                    let sort_options = output_ordering
-                        .and_then(|o| o.get_sort_options(&output_expr))
-                        .unwrap_or_default();
-
-                    PhysicalSortExpr::new(Arc::new(output_expr), sort_options)
-                });
-        let Some(spill_ordering) = LexOrdering::new(spill_sort_exprs) else {
-            return internal_err!("Spill expression is empty");
-        };
+        let spill_ordering =
+            spill_ordering(agg, &agg.group_clustering_mode, &group_schema)?;
 
         let agg_fn_names = aggregate_exprs
             .iter()
@@ -1488,6 +1468,7 @@ mod tests {
     use datafusion_expr::{AggregateMetric, AggregateMetrics};
     use datafusion_functions_aggregate::{array_agg::array_agg_udaf, count::count_udaf};
     use datafusion_physical_expr::GroupsAccumulatorAdapter;
+    use datafusion_physical_expr::PhysicalSortExpr;
     use datafusion_physical_expr::aggregate::{
         AggregateExprBuilder, AggregateFunctionExpr,
     };
