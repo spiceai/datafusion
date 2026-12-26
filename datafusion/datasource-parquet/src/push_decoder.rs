@@ -212,6 +212,11 @@ impl RowGroupPruner {
             .collect::<Vec<_>>();
         let stats = RowGroupPruningStatistics {
             parquet_schema: self.parquet_metadata.file_metadata().schema_descr(),
+            column_orders: self
+                .parquet_metadata
+                .file_metadata()
+                .column_orders()
+                .map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema: self.arrow_schema.as_ref(),
             missing_null_counts_as_zero: missing_null_counts_are_zero(
