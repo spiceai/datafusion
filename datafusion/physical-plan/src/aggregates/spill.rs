@@ -11,15 +11,13 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_physical_expr::PhysicalSortExpr;
-use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use futures::StreamExt;
 
 use super::aggregate_hash_table::ClusteredAggregateTableMetrics;
 use super::clustered_final_stream::ClusteredFinalAggregateStream;
 use super::order::GroupClusteringMode;
-use super::{AggregateExec, AggregateMode};
+use super::{AggregateExec, AggregateMode, spill_ordering};
 use crate::SendableRecordBatchStream;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::sorts::IncrementalSortIterator;
@@ -128,9 +126,10 @@ impl AggregateSpill {
     /// as `label`.
     ///
     /// `group_clustering_mode` determines which group columns are already
-    /// contiguous. Spill files are sorted by those columns first, followed by
-    /// the remaining ones. Existing output sort options are retained so replay
-    /// preserves any advertised ordering as well as group clustering.
+    /// contiguous. Spill files are sorted by the orderings that `agg` declares,
+    /// then by those columns, followed by the remaining ones, so replay
+    /// preserves any advertised ordering as well as group clustering, see
+    /// [`spill_ordering`].
     /// Full group clustering aggregates in bounded memory and never spills.
     ///
     /// `spill_schema` is the schema of the intermediate state batches.
@@ -165,28 +164,10 @@ impl AggregateSpill {
             }
         };
 
-        let num_group_columns = group_schema.fields().len();
-        let contiguous_indices: &[usize] = match group_clustering_mode {
-            GroupClusteringMode::None => &[],
-            GroupClusteringMode::Partial(contiguous_indices) => contiguous_indices,
-            GroupClusteringMode::Full => {
-                return internal_err!("{label}: fully contiguous groups do not spill");
-            }
-        };
-        let spill_indices = contiguous_indices.iter().copied().chain(
-            (0..num_group_columns).filter(|idx| !contiguous_indices.contains(idx)),
-        );
-        let output_ordering = agg.cache.output_ordering();
-        let spill_sort_exprs = spill_indices.map(|idx| {
-            let output_expr = Column::new(group_schema.field(idx).name(), idx);
-            let sort_options = output_ordering
-                .and_then(|ordering| ordering.get_sort_options(&output_expr))
-                .unwrap_or_default();
-            PhysicalSortExpr::new(Arc::new(output_expr), sort_options)
-        });
-        let Some(spill_expr) = LexOrdering::new(spill_sort_exprs) else {
-            return internal_err!("{label}: spill expression is empty");
-        };
+        if *group_clustering_mode == GroupClusteringMode::Full {
+            return internal_err!("{label}: fully contiguous groups do not spill");
+        }
+        let spill_expr = spill_ordering(agg, group_clustering_mode, &group_schema)?;
 
         let spill_manager = SpillManager::new(
             context.runtime_env(),
