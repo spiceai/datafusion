@@ -294,7 +294,7 @@ ORDER BY a DESC LIMIT 3
 Plan with Metrics
 01)ProjectionExec: expr=[a@1 as a, count(Int64(1))@2 as count(*)], metrics=[<slt:ignore>]
 02)--GlobalLimitExec: skip=0, fetch=3, metrics=[<slt:ignore>]
-03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB,<slt:ignore>]
+03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB, spilled_rows=<slt:ignore>]
 <slt:ignore>
 
 query II
@@ -374,7 +374,7 @@ ORDER BY a DESC LIMIT 3
 Plan with Metrics
 01)ProjectionExec: expr=[a@1 as a, count(Int64(1))@2 as count(*)], metrics=[<slt:ignore>]
 02)--GlobalLimitExec: skip=0, fetch=3, metrics=[<slt:ignore>]
-03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB,<slt:ignore>]
+03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB, spilled_rows=<slt:ignore>]
 <slt:ignore>
 
 query II
@@ -440,7 +440,7 @@ ORDER BY a DESC LIMIT 3
 Plan with Metrics
 01)ProjectionExec: expr=[a@1 as a, count(Int64(1))@2 as count(*)], metrics=[<slt:ignore>]
 02)--GlobalLimitExec: skip=0, fetch=3, metrics=[<slt:ignore>]
-03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB,<slt:ignore>]
+03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB, spilled_rows=<slt:ignore>]
 <slt:ignore>
 
 query II
@@ -464,7 +464,7 @@ ORDER BY a DESC LIMIT 3
 Plan with Metrics
 01)ProjectionExec: expr=[a@1 as a, count(Int64(1))@2 as count(*)], metrics=[<slt:ignore>]
 02)--GlobalLimitExec: skip=0, fetch=3, metrics=[<slt:ignore>]
-03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB,<slt:ignore>]
+03)----AggregateExec: mode=Single, gby=[k@1 as k, a@0 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([1]), metrics=[<slt:ignore>spilled_bytes=<slt:ignore> KB, spilled_rows=<slt:ignore>]
 <slt:ignore>
 
 query II
