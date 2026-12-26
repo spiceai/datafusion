@@ -295,6 +295,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             .transpose()?;
         Ok(TableFunctionApply {
             function_name: name,
+            call_arguments: args,
             input: Arc::new(left),
             function,
             preserve_unmatched,
