@@ -37,7 +37,9 @@ use datafusion_common::{
     HashMap,
     cast::{as_large_list_array, as_list_array},
     metadata::FieldMetadata,
-    tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
+    tree_node::{
+        Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
+    },
 };
 use datafusion_expr::expr::HigherOrderFunction;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -49,12 +51,15 @@ use datafusion_expr::{Cast, TryCast, simplify::ExprSimplifyResult};
 use datafusion_expr::{expr::ScalarFunction, interval_arithmetic::NullableInterval};
 use datafusion_expr::{
     expr::{InList, InSubquery},
-    utils::{iter_conjunction, iter_conjunction_owned},
+    utils::{conjunction, iter_conjunction, iter_conjunction_owned},
 };
-use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionProps};
+use datafusion_physical_expr::{
+    create_physical_expr, execution_props::ExecutionProps, expressions::CastExpr,
+};
 
 use super::inlist_simplifier::ShortenInListSimplifier;
 use super::utils::*;
+use crate::common_subexpr_eliminate::is_common_subexpr_column;
 use crate::simplify_expressions::SimplifyContext;
 use crate::simplify_expressions::regex::simplify_regex_expr;
 use crate::simplify_expressions::unwrap_cast::{
@@ -110,6 +115,8 @@ pub struct ExprSimplifier {
     /// Should expressions be canonicalized before simplification? Defaults to
     /// true
     canonicalize: bool,
+    /// See [`Self::with_case_guards`]. Defaults to true
+    case_guards: bool,
     /// Maximum number of simplifier cycles
     max_simplifier_cycles: u32,
 }
@@ -127,6 +134,7 @@ impl ExprSimplifier {
             info,
             guarantees: vec![],
             canonicalize: true,
+            case_guards: true,
             max_simplifier_cycles: DEFAULT_MAX_SIMPLIFIER_CYCLES,
         }
     }
@@ -211,6 +219,7 @@ impl ExprSimplifier {
         mut expr: Expr,
     ) -> Result<(Transformed<Expr>, u32)> {
         let mut simplifier = Simplifier::new(&self.info);
+        simplifier.case_guards = self.case_guards;
         let config_options = Some(Arc::clone(self.info.config_options()));
         let mut const_evaluator = ConstEvaluator::try_new(config_options)?;
         let mut shorten_in_list_simplifier = ShortenInListSimplifier::new();
@@ -370,6 +379,13 @@ impl ExprSimplifier {
     /// ```
     pub fn with_canonicalize(mut self, canonicalize: bool) -> Self {
         self.canonicalize = canonicalize;
+        self
+    }
+
+    /// Whether a condition or result of a boolean `CASE` that can fail is kept from
+    /// being evaluated for the rows that the `CASE` excludes.
+    pub(crate) fn with_case_guards(mut self, case_guards: bool) -> Self {
+        self.case_guards = case_guards;
         self
     }
 
@@ -775,11 +791,15 @@ impl ConstEvaluator {
 /// * `expr = null` and `expr != null` to `null`
 struct Simplifier<'a> {
     info: &'a SimplifyContext,
+    case_guards: bool,
 }
 
 impl<'a> Simplifier<'a> {
     pub fn new(info: &'a SimplifyContext) -> Self {
-        Self { info }
+        Self {
+            info,
+            case_guards: true,
+        }
     }
 }
 
@@ -1538,6 +1558,11 @@ impl TreeNodeRewriter for Simplifier<'_> {
             //
             // Note: the rationale for this rewrite is that the expr can then be further
             // simplified using the existing rules for AND/OR
+            //
+            // AND/OR can evaluate A, Y, B and Q for rows that CASE does not evaluate
+            // them for, so one that can fail keeps a CASE around it: A becomes
+            // CASE X WHEN true THEN A ELSE X END. The ELSE is false there, so the guard
+            // is NULL only where A is.
             Expr::Case(Case {
                 expr: None,
                 when_then_expr,
@@ -1550,23 +1575,37 @@ impl TreeNodeRewriter for Simplifier<'_> {
                         && when_then_expr.iter().filter(|(_, then)| is_true(then)).count() < 3))
                 && info.is_boolean_type(&when_then_expr[0].1)? =>
             {
+                let guard = CaseBranchGuard::try_new(
+                    &when_then_expr,
+                    else_expr.as_deref(),
+                    self.case_guards,
+                    info,
+                )?;
+
                 // String disjunction of all the when predicates encountered so far. Not nullable.
                 let mut filter_expr = lit(false);
                 // The disjunction of all the cases
                 let mut out_expr = lit(false);
 
-                for (when, then) in when_then_expr {
-                    let when = is_exactly_true(*when, info)?;
-                    let case_expr =
-                        when.clone().and(filter_expr.clone().not()).and(*then);
+                for (i, (when, then)) in when_then_expr.into_iter().enumerate() {
+                    // Every row evaluates the first condition
+                    let when = if i == 0 {
+                        *when
+                    } else {
+                        guard.guard(*when, || filter_expr.clone().not(), self)?
+                    };
+                    let when = is_exactly_true(when, info)?;
+                    let taken = when.clone().and(filter_expr.clone().not());
+                    let then = guard.guard(*then, || taken.clone(), self)?;
 
-                    out_expr = out_expr.or(case_expr);
+                    out_expr = out_expr.or(taken.and(then));
                     filter_expr = filter_expr.or(when);
                 }
 
                 let else_expr = else_expr.map(|b| *b).unwrap_or_else(lit_bool_null);
-                let case_expr = filter_expr.not().and(else_expr);
-                out_expr = out_expr.or(case_expr);
+                let not_taken = filter_expr.not();
+                let else_expr = guard.guard(else_expr, || not_taken.clone(), self)?;
+                out_expr = out_expr.or(not_taken.and(else_expr));
 
                 // Do a first pass at simplification
                 out_expr.rewrite(self)?
@@ -2328,6 +2367,245 @@ fn inlist_except(mut l1: InList, l2: &InList) -> Result<Expr> {
         return Ok(lit(false));
     }
     Ok(Expr::InList(l1))
+}
+
+/// How the rewrite of a boolean `CASE` to `AND` and `OR` treats a condition or result
+/// that can fail.
+enum CaseBranchGuard {
+    /// Keep it from being evaluated for the rows that the `CASE` excludes.
+    Guard,
+    /// Leave it bare. Decorrelation and join planning need the bare predicate of a
+    /// `CASE` with a subquery or with columns of more than one relation.
+    Bare,
+}
+
+impl CaseBranchGuard {
+    fn try_new(
+        when_then_expr: &[(Box<Expr>, Box<Expr>)],
+        else_expr: Option<&Expr>,
+        case_guards: bool,
+        info: &SimplifyContext,
+    ) -> Result<Self> {
+        if !case_guards {
+            return Ok(Self::Bare);
+        }
+        let exprs = || {
+            when_then_expr
+                .iter()
+                .flat_map(|(when, then)| [when.as_ref(), then.as_ref()])
+                .chain(else_expr)
+        };
+        for expr in exprs() {
+            if expr.exists(|expr| {
+                Ok(matches!(
+                    expr,
+                    Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::ScalarSubquery(_)
+                        | Expr::SetComparison(_)
+                        | Expr::OuterReferenceColumn(..)
+                ))
+            })? {
+                return Ok(Self::Bare);
+            }
+        }
+
+        let mut columns = HashSet::new();
+        exprs().for_each(|expr| expr.add_column_refs(&mut columns));
+        // A column that stands for a common subexpression has no relation
+        let mut relations = columns
+            .iter()
+            .filter(|column| !is_common_subexpr_column(column))
+            .map(|column| &column.relation);
+        if let Some(first) = relations.next()
+            && relations.any(|relation| relation != first)
+        {
+            return Ok(Self::Bare);
+        }
+
+        // Without a guard, a filter around a `CASE` that never returns true folds, and
+        // nothing else in it is evaluated
+        if when_then_expr
+            .iter()
+            .map(|(_, then)| then.as_ref())
+            .chain(else_expr)
+            .all(|expr| is_false(expr) || is_null(expr))
+        {
+            return Ok(Self::Bare);
+        }
+
+        // A guard repeats the conditions, which have to give the same value again
+        if exprs().any(Expr::is_volatile) {
+            return Ok(Self::Bare);
+        }
+
+        // A guard repeats the conditions before it with their own guards, so the size
+        // grows exponentially with the number of conditions.
+        //
+        // A repeated condition can become a column of the input of an aggregate, which has
+        // to be nullable in the logical plan if it is in the physical plan. The two can
+        // differ for a searched `CASE`.
+        let (mut nested, mut searched) = (0, false);
+        for (when, _) in when_then_expr {
+            when.apply(|expr| {
+                if let Expr::Case(case) = expr {
+                    nested += 1;
+                    searched |= case.expr.is_none();
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if when_then_expr.len() > 3 || nested > 1 || searched {
+            return Ok(Self::Bare);
+        }
+
+        // Every row evaluates the first condition
+        for expr in exprs().skip(1) {
+            if can_fail(expr, info)? {
+                return Ok(Self::Guard);
+            }
+        }
+        Ok(Self::Bare)
+    }
+
+    /// Returns `expr` with its conjuncts that can fail evaluated only where `condition`
+    /// is true. `condition` is not NULL, and `expr` has no effect where it is false.
+    fn guard(
+        &self,
+        expr: Expr,
+        condition: impl Fn() -> Expr,
+        simplifier: &mut Simplifier,
+    ) -> Result<Expr> {
+        let info = simplifier.info;
+        if matches!(self, Self::Bare) || !can_fail(&expr, info)? {
+            return Ok(expr);
+        }
+        // What the passes after this one make of `expr`, in their order
+        let mut simplify = |mut expr: Expr| -> Result<Expr> {
+            let config_options = Some(Arc::clone(info.config_options()));
+            let mut const_evaluator = ConstEvaluator::try_new(config_options)?;
+            for _ in 0..DEFAULT_MAX_SIMPLIFIER_CYCLES {
+                let simplified = expr
+                    .rewrite(simplifier)?
+                    .transform_data(|expr| expr.rewrite(&mut const_evaluator))?;
+                expr = simplified.data;
+                if !simplified.transformed {
+                    break;
+                }
+            }
+            Ok(expr)
+        };
+        if simplify(condition()).is_ok_and(|condition| is_true(&condition)) {
+            return Ok(expr);
+        }
+        // They can remove what can fail, for example the inner one of two casts. They can
+        // also fail for a constant, unless the plan drops the part with it before that,
+        // which a guard could prevent.
+        let mut fails_after_simplification = |expr: Expr| -> Result<bool> {
+            simplify(expr).map_or(Ok(false), |expr| can_fail(&expr, info))
+        };
+        let (mut bare, mut guarded) = (vec![], vec![]);
+        for conjunct in iter_conjunction_owned(expr) {
+            let needs_guard = can_fail(&conjunct, info)?
+                && fails_after_simplification(conjunct.clone())?
+                && fails_after_simplification(condition().and(conjunct.clone()))?;
+            if needs_guard {
+                guarded.push(conjunct);
+            } else {
+                bare.push(conjunct);
+            }
+        }
+        if let Some(then) = conjunction(guarded) {
+            // The rewrite does not match `CASE condition WHEN true`, and whether it is
+            // nullable depends only on its results. For `CASE WHEN condition` both planners
+            // also analyze the condition, and the two analyses can differ.
+            let condition = Box::new(condition());
+            bare.push(Expr::Case(Case {
+                expr: Some(condition.clone()),
+                when_then_expr: vec![(Box::new(lit(true)), Box::new(then))],
+                else_expr: Some(condition),
+            }));
+        }
+        Ok(conjunction(bare).unwrap_or_else(|| lit(true)))
+    }
+}
+
+/// Whether evaluating `expr` can return an error for some row. Errs on the side of `true`,
+/// except for `TRY_CAST`, which is meant to return NULL instead.
+fn can_fail(expr: &Expr, info: &SimplifyContext) -> Result<bool> {
+    let has_type = |expr: &Expr, test: fn(&DataType) -> bool| {
+        info.get_data_type(expr).is_ok_and(|t| test(&t))
+    };
+    expr.exists(|expr| {
+        Ok(match expr {
+            Expr::Cast(Cast { expr, field }) => info
+                .get_data_type(expr)
+                .map_or(true, |from| cast_can_fail(&from, field.data_type())),
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+                Operator::Divide | Operator::Modulo | Operator::IntegerDivide => {
+                    !(is_safe_divisor(right) && has_type(left, DataType::is_integer))
+                }
+                Operator::Plus | Operator::Minus | Operator::Multiply => {
+                    // Integers wrap around
+                    let wraps = |t: &DataType| t.is_integer() || t.is_floating();
+                    !(has_type(left, wraps) && has_type(right, wraps))
+                }
+                Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+                | Operator::And
+                | Operator::Or
+                | Operator::BitwiseAnd
+                | Operator::BitwiseOr
+                | Operator::BitwiseXor
+                | Operator::StringConcat
+                | Operator::LikeMatch
+                | Operator::ILikeMatch
+                | Operator::NotLikeMatch
+                | Operator::NotILikeMatch => false,
+                _ => true,
+            },
+            Expr::ScalarFunction(_)
+            | Expr::HigherOrderFunction(_)
+            | Expr::SimilarTo(_)
+            | Expr::Negative(_) => true,
+            _ => false,
+        })
+    })
+}
+
+/// Whether `expr` is an integer literal that divides every integer without an error.
+/// The quotient of the smallest integer and -1 overflows.
+fn is_safe_divisor(expr: &Expr) -> bool {
+    let Expr::Literal(value, _) = expr else {
+        return false;
+    };
+    value.data_type().is_integer()
+        && matches!(
+            value.cast_to(&DataType::Int64),
+            Ok(ScalarValue::Int64(Some(divisor))) if !matches!(divisor, 0 | -1)
+        )
+}
+
+/// Whether a cast can return an error for some value of `from`.
+fn cast_can_fail(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Dictionary(_, from), to) => cast_can_fail(from, to),
+        // The keys can overflow
+        (_, DataType::Dictionary(..)) => true,
+        (DataType::Null, _) => false,
+        (DataType::Boolean, to) => !(to.is_numeric() || to.is_string()),
+        _ => {
+            !(CastExpr::check_bigger_cast(to, from)
+                || (to.is_string() && (from.is_string() || from.is_numeric()))
+                || (from.is_numeric() && to.is_floating()))
+        }
+    }
 }
 
 /// Returns expression testing a boolean `expr` for being exactly `true` (not `false` or NULL).

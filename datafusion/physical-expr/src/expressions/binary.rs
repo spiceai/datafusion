@@ -547,6 +547,14 @@ impl PhysicalExpr for BinaryExpr {
     }
 
     fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+        // The physical form of `IS TRUE` and the like, which is not nullable in the logical
+        // plan either
+        if matches!(
+            self.op,
+            Operator::IsDistinctFrom | Operator::IsNotDistinctFrom
+        ) {
+            return Ok(false);
+        }
         Ok(self.left.nullable(input_schema)? || self.right.nullable(input_schema)?)
     }
 
@@ -4403,6 +4411,20 @@ mod tests {
             &expected,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn is_distinct_from_is_not_nullable() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Boolean, true)]);
+        for (op, nullable) in [
+            (Operator::IsDistinctFrom, false),
+            (Operator::IsNotDistinctFrom, false),
+            (Operator::Eq, true),
+        ] {
+            let expr = binary(col("a", &schema)?, op, lit(true), &schema)?;
+            assert_eq!(expr.nullable(&schema)?, nullable, "{op}");
+        }
+        Ok(())
     }
 
     #[test]

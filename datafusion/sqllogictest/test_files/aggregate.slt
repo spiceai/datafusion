@@ -9640,3 +9640,20 @@ DROP TABLE count_wildcard_a;
 
 statement ok
 DROP TABLE count_wildcard_b;
+
+# An aggregate that uses the same IS TRUE, or the like, more than once
+statement ok
+CREATE TABLE nullable_flags(a BOOLEAN, n INT) AS VALUES (true, 1), (false, 2), (NULL, 4);
+
+query II
+SELECT count(*) FILTER (WHERE a IS TRUE), sum(n) FILTER (WHERE a IS TRUE) FROM nullable_flags;
+----
+1 1
+
+query II
+SELECT count(*) FILTER (WHERE a IS NOT FALSE), sum(n) FILTER (WHERE a IS NOT FALSE) FROM nullable_flags;
+----
+2 5
+
+statement ok
+DROP TABLE nullable_flags;
