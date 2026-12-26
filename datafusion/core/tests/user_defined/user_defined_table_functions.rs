@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashSet;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Seek;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,6 +30,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::test_util::batches_to_string;
 use datafusion::datasource::TableProvider;
+use datafusion::datasource::empty::EmptyTable;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
@@ -240,6 +243,126 @@ async fn test_udtf_type_coercion() -> Result<()> {
     // This should not panic - the array elements should be coerced to Float64
     let _ = ctx.sql("SELECT * FROM f(ARRAY[0.1, 1, 2])").await?;
 
+    Ok(())
+}
+
+/// Two calls of a table function have equal plans only if their arguments are equal
+#[tokio::test]
+async fn table_function_calls_with_different_arguments_have_different_plans() -> Result<()>
+{
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    #[derive(Debug)]
+    struct AnyArguments;
+    impl TableFunctionImpl for AnyArguments {
+        fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+            let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+            Ok(Arc::new(EmptyTable::new(Arc::new(schema))))
+        }
+
+        fn bind_with_input(
+            &self,
+            args: TableFunctionArgs,
+            input: &DFSchema,
+        ) -> Result<Option<datafusion_physical_plan::table_function::TableFunctionBinding>>
+        {
+            let is_correlated =
+                |arg: &&Expr| arg.column_refs().iter().any(|c| input.has_column(c));
+            let arguments: Vec<_> =
+                args.exprs().iter().filter(is_correlated).cloned().collect();
+            Ok((!arguments.is_empty()).then(|| {
+                datafusion_physical_plan::table_function::TableFunctionBinding {
+                    arguments,
+                    evaluator: Arc::new(Lookup),
+                }
+            }))
+        }
+    }
+    let ctx = SessionContext::new();
+    ctx.register_udtf("f", Arc::new(AnyArguments));
+    let state = ctx.state();
+
+    let arguments = [
+        "",
+        "1",
+        "2",
+        "1, 2",
+        "'1'",
+        "NULL",
+        "'NULL'",
+        "'a', 'b'",
+        "'2024-01-01'",
+        "DATE '2024-01-01'",
+        "TIMESTAMP '2024-01-01'",
+        r#"'a"), Utf8("b'"#,
+        r#"'["a", "b"]'"#,
+        r#"'["a, b"]'"#,
+        "a.b",
+        r#""a.b""#,
+        "5 - 2 - 1",
+        "5 - (2 - 1)",
+        "NOT (true AND false)",
+        "(NOT true) AND false",
+        "(SELECT 1)",
+        "(SELECT 2)",
+        "x => 1",
+        "y => 1",
+        r#"x => 'a"'"#,
+        r#"y => 'a"'"#,
+        "x => 1 + 0, y => 3 + 0",
+        r#""x, Int64(3) + Int64(0) AS y" => 1 + 0"#,
+    ];
+    let mut plans: Vec<(String, LogicalPlan)> = vec![];
+    for lateral in ["", "LATERAL "] {
+        for arguments in arguments {
+            // Only LATERAL calls take named arguments
+            if lateral.is_empty() && arguments.contains("=>") {
+                continue;
+            }
+            let sql = format!("SELECT g.v FROM {lateral}f({arguments}) AS g");
+            let plan = state.create_logical_plan(&sql).await?;
+            assert_eq!(plan, state.create_logical_plan(&sql).await?, "{sql}");
+            for (other_arguments, other) in &plans {
+                assert_eq!(
+                    plan == *other,
+                    arguments == other_arguments,
+                    "f({arguments}) and f({other_arguments}):\n{plan}\n{other}"
+                );
+            }
+            plans.push((arguments.to_string(), plan));
+        }
+    }
+
+    // The static arguments of a correlated call are not in the bound arguments
+    let mut hashes = HashSet::new();
+    for arguments in [
+        "q.k",
+        "q.k, 0",
+        "q.k, 0.0",
+        "q.k, 1",
+        "q.k, x => 1",
+        "q.k, y => 1",
+    ] {
+        let sql = format!(
+            "SELECT g.hit FROM (VALUES (1)) AS q(k) CROSS JOIN LATERAL f({arguments}) AS g"
+        );
+        let hash = async || -> Result<u64> {
+            let mut hasher = DefaultHasher::new();
+            state.create_logical_plan(&sql).await?.hash(&mut hasher);
+            Ok(hasher.finish())
+        };
+        let first = hash().await?;
+        assert_eq!(first, hash().await?, "{sql}");
+        assert!(hashes.insert(first), "another call has the hash of {sql}");
+    }
+
+    // The names of result columns have the text of the call
+    let sql = "SELECT v + 1 FROM f(5 - (2 - 1))";
+    let plan = state.create_logical_plan(sql).await?;
+    assert_eq!(
+        plan.schema().field(0).name(),
+        "f(Int64(5) - Int64(2) - Int64(1)).v + Int64(1)"
+    );
     Ok(())
 }
 
