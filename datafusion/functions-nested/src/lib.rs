@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/apache/datafusion/19fe44cf2f30cbdd63d4a4f52c74055163c6cc38/docs/logos/standalone_logo/logo_original.svg",
@@ -44,6 +31,7 @@ pub mod array_add;
 pub mod array_any_match;
 pub mod array_avg;
 pub mod array_compact;
+pub mod array_eq_any;
 pub mod array_filter;
 pub mod array_first;
 pub mod array_has;
@@ -99,6 +87,7 @@ pub mod expr_fn {
     pub use super::array_any_match::array_any_match;
     pub use super::array_avg::array_avg;
     pub use super::array_compact::array_compact;
+    pub use super::array_eq_any::array_eq_any;
     pub use super::array_filter::array_filter;
     pub use super::array_first::array_first;
     pub use super::array_has::array_has;
@@ -178,6 +167,7 @@ pub fn all_default_nested_functions() -> Vec<Arc<ScalarUDF>> {
         extract::array_slice_udf(),
         extract::array_any_value_udf(),
         make_array::make_array_udf(),
+        array_eq_any::array_eq_any_udf(),
         array_has::array_has_udf(),
         array_has::array_has_all_udf(),
         array_has::array_has_any_udf(),

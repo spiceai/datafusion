@@ -1,25 +1,15 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`Unparser`] for converting `Expr` to SQL text
 
+mod array_origin;
 pub mod ast;
 mod expr;
 mod plan;
+mod precedence;
+mod replan;
 mod rewrite;
 mod utils;
 
@@ -100,6 +90,13 @@ pub struct Unparser<'a> {
     /// hides. Set by the top-level render and shared with every render nested in
     /// it; see [`StatementNames`].
     statement_names: Arc<std::sync::OnceLock<StatementNames>>,
+    /// Whether the statement being rendered has an `x = ANY (array)` and is for DataFusion.
+    /// It is then planned again, and refused when that would be another query.
+    is_replanned: bool,
+    /// Whether this renders a part of what the caller asked for. Only the outermost
+    /// render looks for a refusal when it fails: a dialect that writes the arguments
+    /// of a function through the public API would start the search again at each level.
+    is_part: bool,
 }
 
 /// The relation names a statement uses, and the names its correlated references
@@ -140,6 +137,8 @@ impl<'a> Unparser<'a> {
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statement_names: Arc::new(std::sync::OnceLock::new()),
+            is_replanned: false,
+            is_part: false,
         }
     }
 
@@ -161,6 +160,8 @@ impl<'a> Unparser<'a> {
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statement_names: Arc::new(std::sync::OnceLock::new()),
+            is_replanned: false,
+            is_part: true,
         }
     }
 
@@ -183,6 +184,8 @@ impl<'a> Unparser<'a> {
             derived_depth: Arc::clone(&self.derived_depth),
             statements_in_flight: Arc::clone(&self.statements_in_flight),
             statement_names: Arc::clone(&self.statement_names),
+            is_replanned: self.is_replanned,
+            is_part: self.is_part,
         }
     }
 
@@ -322,6 +325,8 @@ impl Default for Unparser<'_> {
             derived_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             statement_names: Arc::new(std::sync::OnceLock::new()),
+            is_replanned: false,
+            is_part: false,
         }
     }
 }

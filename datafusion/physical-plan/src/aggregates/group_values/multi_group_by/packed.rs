@@ -904,7 +904,7 @@ mod tests {
     use crate::aggregates::group_values::{
         GroupValues, new_group_values, packs_group_keys,
     };
-    use crate::aggregates::order::GroupOrdering;
+    use crate::aggregates::order::GroupClustering;
 
     struct Rng(u64);
 
@@ -974,6 +974,8 @@ mod tests {
             assert_eq!(got.len(), keys.len(), "{what}: one id per row");
             let old = self.groups.len();
             let mut new_keys: HashMap<usize, Vec<ScalarValue>> = HashMap::new();
+            #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
+            // ScalarValue has interior mutability but is intentionally used as hash key
             let mut new_ids: HashMap<Vec<ScalarValue>, usize> = HashMap::new();
             for (key, &id) in keys.into_iter().zip(got) {
                 if let Some(&want) = self.index.get(&key) {
@@ -1254,10 +1256,10 @@ mod tests {
         let mut rng = Rng(seed);
         let schema = schema_of(columns);
         assert!(
-            packs_group_keys(&schema, &GroupOrdering::None),
+            packs_group_keys(&schema, &GroupClustering::None),
             "{columns:?} must take the packed group values"
         );
-        let mut packed = new_group_values(Arc::clone(&schema), &GroupOrdering::None)
+        let mut packed = new_group_values(Arc::clone(&schema), &GroupClustering::None)
             .expect("packed group values");
         let mut column = GroupValuesColumn::<false>::try_new(Arc::clone(&schema))
             .expect("column group values");
@@ -1382,7 +1384,7 @@ mod tests {
     #[test]
     fn duplicate_values_and_both_kinds_of_null_share_groups() {
         let schema = schema_of(&[STRINGS, Column::Int64 { nullable: true }]);
-        let mut packed = new_group_values(Arc::clone(&schema), &GroupOrdering::None)
+        let mut packed = new_group_values(Arc::clone(&schema), &GroupClustering::None)
             .expect("packed group values");
         let values: ArrayRef = Arc::new(StringArray::from(vec![
             Some("a"),
@@ -1506,7 +1508,7 @@ mod tests {
             let schema = schema(fields);
             assert_eq!(packed_key_bits(&schema), want, "{schema:?}");
             assert_eq!(
-                packs_group_keys(&schema, &GroupOrdering::None),
+                packs_group_keys(&schema, &GroupClustering::None),
                 want.is_some(),
                 "{schema:?}"
             );
@@ -1515,7 +1517,7 @@ mod tests {
         let ordered = schema(vec![(strings.clone(), true), (DataType::Int64, true)]);
         assert!(!packs_group_keys(
             &ordered,
-            &GroupOrdering::Full(crate::aggregates::order::GroupOrderingFull::new())
+            &GroupClustering::Full(crate::aggregates::order::GroupClusteringFull::new())
         ));
         // The id field takes the bits the primitives leave.
         assert_eq!(
@@ -1537,7 +1539,7 @@ mod tests {
     #[test]
     fn partial_emits_release_emitted_values() {
         let schema = schema_of(&[STRINGS, Column::Int64 { nullable: true }]);
-        let mut packed = new_group_values(Arc::clone(&schema), &GroupOrdering::None)
+        let mut packed = new_group_values(Arc::clone(&schema), &GroupClustering::None)
             .expect("packed group values");
         let mut oracle = Oracle::default();
         let mut sizes = vec![];

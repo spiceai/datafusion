@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::HashMap;
 
@@ -320,6 +307,33 @@ async fn test_named_parameter_not_bound() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_optimize_union_of_aliased_placeholders_before_binding() -> Result<()> {
+    let ctx = SessionContext::new();
+    let state = ctx.state();
+    let plan = state
+        .create_logical_plan("SELECT $1 AS a UNION ALL SELECT $2 AS a")
+        .await?;
+
+    let optimized = state.optimize(&plan)?;
+    let bound = optimized.replace_params_with_values(&ParamValues::List(vec![
+        ScalarValue::from("x").into(),
+        ScalarValue::from("y").into(),
+    ]))?;
+    let batches = ctx.execute_logical_plan(bound).await?.collect().await?;
+
+    assert_snapshot!(batches_to_sort_string(&batches), @r"
+    +---+
+    | a |
+    +---+
+    | x |
+    | y |
+    +---+
+    ");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_query_parameters_with_metadata() -> Result<()> {
     let ctx = SessionContext::new();
 
@@ -356,6 +370,79 @@ async fn test_query_parameters_with_metadata() -> Result<()> {
     | 1  | two |
     +----+-----+
     ");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_limit_offset_parameters_named() -> Result<()> {
+    let ctx = SessionContext::new();
+    let df = ctx
+        .sql(
+            "SELECT value FROM (VALUES (10), (20), (30)) AS t(value) \
+             ORDER BY value LIMIT $rows OFFSET $skip",
+        )
+        .await?;
+    assert_eq!(
+        df.logical_plan().get_parameter_types()?,
+        HashMap::from([
+            ("$rows".to_string(), Some(DataType::Int64)),
+            ("$skip".to_string(), Some(DataType::Int64)),
+        ])
+    );
+    let results = df
+        .with_param_values(vec![
+            ("rows", ScalarValue::Int64(Some(1))),
+            ("skip", ScalarValue::Int64(Some(1))),
+        ])?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+-------+",
+            "| value |",
+            "+-------+",
+            "| 20    |",
+            "+-------+"
+        ],
+        &results
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_limit_offset_parameters_keep_field_metadata() -> Result<()> {
+    let ctx = SessionContext::new();
+    let metadata = HashMap::from([("some_key".to_string(), "some_value".to_string())]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("value", DataType::Int32, false).with_metadata(metadata.clone()),
+    ]));
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 1]))])?,
+    )?;
+
+    for clause in ["LIMIT", "OFFSET"] {
+        let sql = format!("SELECT $1 AS value FROM t WHERE value = $1 {clause} $1");
+        let df = ctx.sql(&sql).await?;
+        let results = df
+            .with_param_values(ParamValues::List(vec![ScalarAndMetadata::new(
+                ScalarValue::Int32(Some(1)),
+                Some(metadata.clone().into()),
+            )]))?
+            .collect()
+            .await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 1     |",
+                "+-------+"
+            ],
+            &results
+        );
+    }
 
     Ok(())
 }
@@ -491,5 +578,126 @@ async fn test_recursive_cte_batch_schema_stable_with_order_by_limit() -> Result<
             "batch {i} schema field names leaked from recursive branch"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_conditional_functions_field_metadata() -> Result<()> {
+    let ctx = SessionContext::new();
+    let a_metadata = HashMap::from([
+        ("shared".to_string(), "a".to_string()),
+        ("only_a".to_string(), "a".to_string()),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("flag", DataType::Utf8, true).with_metadata(HashMap::from([(
+            "only_flag".to_string(),
+            "flag".to_string(),
+        )])),
+        Field::new("a", DataType::Utf8, true).with_metadata(a_metadata.clone()),
+        Field::new("b", DataType::Utf8, true).with_metadata(HashMap::from([
+            ("shared".to_string(), "b".to_string()),
+            ("only_b".to_string(), "b".to_string()),
+        ])),
+    ]));
+    ctx.register_batch("t", RecordBatch::new_empty(schema))?;
+
+    let merged = HashMap::from([
+        ("shared".to_string(), "a".to_string()),
+        ("only_a".to_string(), "a".to_string()),
+        ("only_b".to_string(), "b".to_string()),
+    ]);
+    // `df.schema()` is the schema of the plan as first built, before these
+    // functions are rewritten to CASE.
+    for (sql, expected) in [
+        ("SELECT coalesce(a, b) FROM t", &merged),
+        ("SELECT nvl(a, b) FROM t", &merged),
+        ("SELECT ifnull(a, b) FROM t", &merged),
+        ("SELECT nvl2(flag, a, b) FROM t", &merged),
+        ("SELECT coalesce(NULL, a) FROM t", &a_metadata),
+    ] {
+        let df = ctx.sql(sql).await?;
+        assert_eq!(df.schema().field(0).metadata(), expected, "{sql}");
+    }
+    Ok(())
+}
+
+/// A dictionary can have a NULL as a value, under a key that is not NULL.
+#[tokio::test]
+async fn any_and_all_over_dictionaries_with_a_null_value() -> Result<()> {
+    use arrow::array::{DictionaryArray, Int32Array, Int64Array, ListArray};
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::Int32Type;
+
+    let dictionary = |keys: Vec<i32>| -> ArrayRef {
+        let values = Int64Array::from(vec![None, Some(1), Some(2), Some(3)]);
+        Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(keys),
+            Arc::new(values),
+        ))
+    };
+    // x: NULL, 1, 3, 3 and a: [1, 2], [NULL, 2], [NULL, 2], [1, 2]
+    let elements = dictionary(vec![1, 2, 0, 2, 0, 2, 1, 2]);
+    let item = Arc::new(Field::new_list_field(elements.data_type().clone(), true));
+    let a = ListArray::new(item, OffsetBuffer::from_lengths([2; 4]), elements, None);
+    // A field that is not nullable, although the dictionary has a NULL.
+    let not_nullable = RecordBatch::try_from_iter_with_nullable([
+        ("x", dictionary(vec![0, 1, 3, 3]), false),
+        ("a", Arc::new(a.clone()) as ArrayRef, false),
+    ])?;
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        (
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            true,
+        ),
+        ("x", dictionary(vec![0, 1, 3, 3]), true),
+        ("a", Arc::new(a), true),
+    ])?;
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", batch)?;
+    for (any, all, reference) in [
+        ("x = ANY(a)", "x <> ALL(a)", "x = a[1] OR x = a[2]"),
+        (
+            "x = ANY(ARRAY[1, 2])",
+            "x <> ALL(ARRAY[1, 2])",
+            "x = 1 OR x = 2",
+        ),
+        (
+            "x = ANY(ARRAY[1, NULL])",
+            "x <> ALL(ARRAY[1, NULL])",
+            "x = 1 OR x = NULL",
+        ),
+        ("3 = ANY(a)", "3 <> ALL(a)", "3 = a[1] OR 3 = a[2]"),
+        (
+            "x = ANY(ARRAY[x, id])",
+            "x <> ALL(ARRAY[x, id])",
+            "x = x OR x = id",
+        ),
+    ] {
+        let rows = |any: String| {
+            let ctx = &ctx;
+            async move {
+                let query = format!("SELECT id, {any} AS r FROM t ORDER BY id");
+                let batches = ctx.sql(&query).await?.collect().await?;
+                Ok::<_, datafusion_common::DataFusionError>(batches_to_sort_string(
+                    &batches,
+                ))
+            }
+        };
+        let expected = rows(reference.to_string()).await?;
+        assert_eq!(rows(any.to_string()).await?, expected, "{any}");
+        assert_eq!(rows(format!("NOT ({all})")).await?, expected, "{all}");
+    }
+
+    let count = |table: &'static str| {
+        let ctx = &ctx;
+        async move {
+            let query = format!("SELECT count(*) FROM {table} WHERE x <> ALL(a)");
+            let batches = ctx.sql(&query).await?.collect().await?;
+            Ok::<_, datafusion_common::DataFusionError>(batches_to_sort_string(&batches))
+        }
+    };
+    ctx.register_batch("not_nullable", not_nullable)?;
+    assert_eq!(count("not_nullable").await?, count("t").await?);
     Ok(())
 }

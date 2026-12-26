@@ -1,25 +1,14 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::fmt::Write as _;
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock},
 };
 
+use super::array_origin;
 use super::{
     Unparser, utils::bigquery_array_element_to_sql, utils::bigquery_date_trunc_to_sql,
     utils::bigquery_filtered_aggregate_to_sql, utils::bigquery_percentile_to_sql,
@@ -32,13 +21,22 @@ use super::{
 use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, TimeUnit};
 use chrono::DateTime;
-use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
-use datafusion_expr::{Expr, SortExpr};
+use datafusion_common::tree_node::TreeNode;
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, internal_err, not_impl_err,
+};
+use datafusion_expr::utils::is_volatile_over;
+use datafusion_expr::{Expr, Operator, SortExpr, lit, when};
+use datafusion_functions_nested::{
+    expr_fn::{array_has, array_length},
+    position::array_position_udf,
+};
 use regex::Regex;
 use sqlparser::tokenizer::Span;
 use sqlparser::{
     ast::{
-        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo, WindowFrameBound,
+        self, BinaryOperator, Function, Ident, ObjectName, TimezoneInfo,
+        WindowFrameBound, helpers::attached_token::AttachedToken,
     },
     keywords::ALL_KEYWORDS,
 };
@@ -176,8 +174,8 @@ pub trait Dialect: Send + Sync {
     /// as text that either carries a zone offset or does not, so the cast target
     /// has to agree with the string and not only with the Arrow type.
     ///
-    /// The default discards `tz`, which is the rendering every dialect has always
-    /// received; only a dialect whose timestamp type depends on the zone needs to
+    /// The default discards `tz`, since not every SQL has a type with a zone, as Spark.
+    /// A dialect whose `TIMESTAMP` does not keep the instant of such a text has to
     /// override it.
     fn timestamp_literal_cast_dtype(
         &self,
@@ -458,6 +456,46 @@ pub trait Dialect: Send + Sync {
         _rhs: ast::Expr,
     ) -> Option<ast::Expr> {
         None
+    }
+
+    /// How the dialect spells `lhs op rhs` when it does not have DataFusion's `op`, or
+    /// reads the symbol as another operation: a function that builds it from the
+    /// already-unparsed operands. Returning `None` (the default) keeps the operator.
+    ///
+    /// The builder takes the operands by value so that a deep one is never copied, which
+    /// recurses without protection and can overflow the stack.
+    fn binary_operator_to_sql(
+        &self,
+        _op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        None
+    }
+
+    /// Whether the SQL is for DataFusion, where each function, comparison and sort has the
+    /// same result. `x = ANY (array)` is then written for every array.
+    fn is_datafusion(&self) -> bool {
+        false
+    }
+
+    /// Whether this function of an array, or that returns one, has the same result in the
+    /// engine: the same elements in the same order, with their NULLs, and NULL for the same
+    /// arguments. `x = ANY (array)` is refused when its array is made with another function.
+    /// The comparison itself is the function `array_eq_any`.
+    ///
+    /// The default has none, so a dialect refuses each `= ANY` and `<> ALL` over an array. A
+    /// dialect that wraps another one has to forward this. Add a function only after a
+    /// comparison of its results, with NULL, empty and nested arrays, elements that are NULL
+    /// or `-0.0`, and arguments out of range. SQL that fails there counts as another result.
+    ///
+    /// `make_array` without arguments is an empty array. A dialect with `array_eq_any` but
+    /// without it refuses each `[]`, also in a query without a comparison.
+    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
+        false
+    }
+
+    /// Whether `x = ANY (array)` compares `x` with the elements of an array of arrays.
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        false
     }
 
     /// Allows the dialect to override scalar function unparsing if the dialect has specific rules.
@@ -766,7 +804,7 @@ pub(crate) fn is_utc_equivalent_fixed_offset(tz: &str) -> bool {
 /// Build the AST for `input AT TIME ZONE 'tz'`.
 pub(crate) fn at_time_zone_to_ast(input: ast::Expr, tz: &str) -> ast::Expr {
     ast::Expr::AtTimeZone {
-        timestamp: Box::new(input),
+        timestamp: Box::new(super::precedence::postfix_operand(input)),
         time_zone: Box::new(ast::Expr::value(ast::Value::SingleQuotedString(
             tz.to_string(),
         ))),
@@ -817,7 +855,6 @@ pub(crate) fn convert_timezone_to_ast(input: ast::Expr, tz: &str) -> ast::Expr {
             ObjectName::from(vec![Ident::new("TIMESTAMP_NTZ")]),
             vec![],
         ),
-        array: false,
         format: None,
     }
 }
@@ -845,11 +882,32 @@ impl Dialect for DefaultDialect {
             || identifier.chars().any(|c| c.is_ascii_uppercase());
         if needs_quote { Some('"') } else { None }
     }
+
+    fn is_datafusion(&self) -> bool {
+        true
+    }
+
+    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
+        true
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        true
+    }
 }
 
 pub struct PostgreSqlDialect {}
 
 impl Dialect for PostgreSqlDialect {
+    /// `TIMESTAMP` ignores the offset in the text of the literal, which moves the instant.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn use_array_keyword_for_array_literals(&self) -> bool {
         true
     }
@@ -890,14 +948,40 @@ impl Dialect for PostgreSqlDialect {
         DistinctFromStyle::FullText
     }
 
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        match func_name {
+            // `ARRAY[]` has no type.
+            "make_array" => !args.is_empty(),
+            "array_length" => args.len() == 1,
+            // An array of arrays is one array with two dimensions, and `= ANY` reads its
+            // numbers, so `supports_any_over_nested_arrays` stays false.
+            "array_eq_any" | "array_append" | "array_prepend" | "string_to_array"
+            | "cardinality" | "coalesce" | "array_agg" => true,
+            _ => false,
+        }
+    }
+
     fn scalar_function_to_sql_overrides(
         &self,
         unparser: &Unparser,
         func_name: &str,
         args: &[Expr],
     ) -> Result<Option<ast::Expr>> {
+        // A set-returning function there: it makes rows, also of the columns beside it.
+        if func_name == "generate_series" {
+            return Err(array_origin::array_refusal(
+                ", or generate_series as an array in PostgreSQL, which returns a row for each element",
+            ));
+        }
+
         if func_name == "array_has" {
-            return self.array_has_to_sql_any(unparser, args);
+            return self.array_has_to_sql(unparser, args);
+        }
+
+        if func_name == "array_length"
+            && let [array] = args
+        {
+            return self.array_length_to_sql(unparser, array);
         }
 
         if func_name == "round" {
@@ -911,7 +995,32 @@ impl Dialect for PostgreSqlDialect {
 }
 
 impl PostgreSqlDialect {
-    fn array_has_to_sql_any(
+    /// `array_length` needs a dimension, and is NULL for an empty array.
+    fn array_length_to_sql(
+        &self,
+        unparser: &Unparser,
+        array: &Expr,
+    ) -> Result<Option<ast::Expr>> {
+        if is_volatile_over(array, &[])? {
+            return Err(array_origin::array_refusal(
+                ", or array_length of a volatile array in PostgreSQL, which would read the array twice",
+            ));
+        }
+        let array = || unparser.expr_to_sql_with_nesting(array);
+        let first = ast::Expr::value(ast::Value::Number("1".to_string(), false));
+        Ok(Some(function_call(
+            "coalesce",
+            [
+                function_call("array_length", [array()?, first]),
+                function_call("cardinality", [array()?]),
+            ],
+        )))
+    }
+
+    /// `array_has` is false, and not NULL as `= ANY`, when the element is not found and the
+    /// array has a NULL. `array_positions` has no element then. It also finds a NULL, where
+    /// `array_has` is NULL.
+    fn array_has_to_sql(
         &self,
         unparser: &Unparser,
         args: &[Expr],
@@ -919,14 +1028,48 @@ impl PostgreSqlDialect {
         let [haystack, needle] = args else {
             return internal_err!("array_has expected 2 arguments, got {}", args.len());
         };
+        if is_volatile_over(needle, &[])? {
+            return Err(array_origin::array_refusal(
+                ", or array_has with a volatile element in PostgreSQL, which would read the element twice",
+            ));
+        }
 
-        Ok(Some(ast::Expr::AnyOp {
-            // Recurse through the annotated entry point so the stack-growth
-            // protection engages on nested arguments; see issue #23056.
-            left: Box::new(unparser.expr_to_sql_with_nesting(needle)?),
-            compare_op: BinaryOperator::Eq,
-            right: Box::new(unparser.expr_to_sql_with_nesting(haystack)?),
-            is_some: false,
+        let positions = || {
+            Ok::<_, DataFusionError>(function_call(
+                "array_positions",
+                [
+                    unparser.expr_to_sql_with_nesting(haystack)?,
+                    unparser.expr_to_sql_with_nesting(needle)?,
+                ],
+            ))
+        };
+        let found = ast::Expr::BinaryOp {
+            left: Box::new(function_call("cardinality", [positions()?])),
+            op: BinaryOperator::Gt,
+            right: Box::new(ast::Expr::value(ast::Value::Number("0".to_string(), false))),
+        };
+        if matches!(needle, Expr::Literal(value, _) if !value.is_null()) {
+            return Ok(Some(ast::Expr::Nested(Box::new(found))));
+        }
+        let mut condition = unparser.expr_to_sql(&needle.clone().is_not_null())?;
+        if needle.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))? {
+            // PostgreSQL takes the type of a parameter from its first use, and `IS NOT NULL`
+            // gives it none.
+            condition = ast::Expr::BinaryOp {
+                left: Box::new(ast::Expr::IsNotNull(Box::new(positions()?))),
+                op: BinaryOperator::And,
+                right: Box::new(condition),
+            };
+        }
+        Ok(Some(ast::Expr::Case {
+            case_token: AttachedToken::empty(),
+            end_token: AttachedToken::empty(),
+            operand: None,
+            conditions: vec![ast::CaseWhen {
+                condition,
+                result: found,
+            }],
+            else_result: None,
         }))
     }
 
@@ -1024,9 +1167,28 @@ fn wrap_in_numeric(expr: &mut ast::Expr) {
         kind: ast::CastKind::Cast,
         expr: Box::new(argument),
         data_type: ast::DataType::Numeric(ast::ExactNumberInfo::None),
-        array: false,
         format: None,
     };
+}
+
+fn function_call(name: &str, args: impl IntoIterator<Item = ast::Expr>) -> ast::Expr {
+    ast::Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|arg| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg)))
+                .collect(),
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+        parameters: ast::FunctionArguments::None,
+        uses_odbc_syntax: false,
+    })
 }
 
 #[derive(Default)]
@@ -1044,6 +1206,16 @@ impl DuckDBDialect {
 }
 
 impl Dialect for DuckDBDialect {
+    /// `TIMESTAMP` drops the zone, and a comparison then reads the literal in the zone of
+    /// the session.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('"')
     }
@@ -1054,6 +1226,41 @@ impl Dialect for DuckDBDialect {
 
     fn division_operator(&self) -> BinaryOperator {
         BinaryOperator::DuckIntegerDivide
+    }
+
+    /// DuckDB reads `^` as a power, and its `~` has to match the whole string. It has
+    /// no `~*` or `!~*`.
+    ///
+    /// In a pattern, DuckDB's `\w`, `\d`, `\s` and `\b` know only ASCII and DataFusion's
+    /// know Unicode, so `'é' ~ '\w'` is false there with either spelling.
+    fn binary_operator_to_sql(
+        &self,
+        op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        fn matches(lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
+            function_call("regexp_matches", [lhs, rhs])
+        }
+        fn matches_ignoring_case(lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
+            let options =
+                ast::Expr::value(ast::Value::SingleQuotedString("i".to_string()));
+            function_call("regexp_matches", [lhs, rhs, options])
+        }
+        fn not(expr: ast::Expr) -> ast::Expr {
+            ast::Expr::Nested(Box::new(ast::Expr::UnaryOp {
+                op: ast::UnaryOperator::Not,
+                expr: Box::new(expr),
+            }))
+        }
+        match op {
+            Operator::BitwiseXor => Some(|lhs, rhs| function_call("xor", [lhs, rhs])),
+            Operator::RegexMatch => Some(matches),
+            Operator::RegexIMatch => Some(matches_ignoring_case),
+            Operator::RegexNotMatch => Some(|lhs, rhs| not(matches(lhs, rhs))),
+            Operator::RegexNotIMatch => {
+                Some(|lhs, rhs| not(matches_ignoring_case(lhs, rhs)))
+            }
+            _ => None,
+        }
     }
 
     fn with_custom_scalar_overrides(
@@ -1083,6 +1290,14 @@ impl Dialect for DuckDBDialect {
                 self.character_length_style(),
                 args,
             );
+        }
+
+        if func_name == "array_eq_any"
+            && let [array, element] = args
+        {
+            return duckdb_eq_any(array, element)
+                .and_then(|expr| unparser.expr_to_sql(&expr))
+                .map(Some);
         }
 
         Ok(None)
@@ -1122,6 +1337,59 @@ impl Dialect for DuckDBDialect {
     fn distinct_from_style(&self) -> DistinctFromStyle {
         DistinctFromStyle::FullText
     }
+
+    /// Measured with DuckDB 1.5.2 and 2.0.1. Compare again for a new version.
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        match func_name {
+            "array_eq_any" | "make_array" | "array_append" | "array_prepend"
+            | "array_reverse" | "array_pop_front" | "array_pop_back"
+            | "array_element" | "named_struct" | "get_field" | "coalesce"
+            | "array_agg" => true,
+            // DuckDB has only the first dimension.
+            "array_length" => args.len() == 1,
+            // Not of dates: DuckDB has another day of the month with an interval.
+            "range" | "generate_series" => {
+                args.len() < 3
+                    || matches!(args[2], Expr::Literal(ScalarValue::Int64(_), _))
+            }
+            // A negative stride starts at another element.
+            "array_slice" => {
+                args.len() == 3
+                    || matches!(
+                        args,
+                        [_, _, _, Expr::Literal(ScalarValue::Int64(Some(1..)), _)]
+                    )
+            }
+            // NULL for a NULL size here, and empty there.
+            "array_resize" => {
+                matches!(args.get(1), Some(Expr::Literal(size, _)) if !size.is_null())
+            }
+            _ => false,
+        }
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        true
+    }
+}
+
+/// `element = ANY(array)` for DuckDB, which has the operator but plans it as a subquery.
+/// That fails in the condition of an outer, semi or anti join and in a lambda, and is
+/// false for a NULL array.
+fn duckdb_eq_any(array: &Expr, element: &Expr) -> Result<Expr> {
+    if is_volatile_over(array, &[])? {
+        return Err(array_origin::array_refusal(
+            " that is volatile, which the SQL for DuckDB would read more than once",
+        ));
+    }
+    let has_null = array_position_udf()
+        .call(vec![array.clone(), lit(ScalarValue::Null)])
+        .is_not_null();
+    let not_found =
+        when(has_null, lit(ScalarValue::Boolean(None))).otherwise(lit(false))?;
+    Ok(array_length(array.clone())
+        .not_eq(lit(0))
+        .and(array_has(array.clone(), element.clone()).or(not_found)))
 }
 
 pub struct MySqlDialect {}
@@ -1176,6 +1444,10 @@ impl Dialect for MySqlDialect {
         ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
     }
 
+    fn int8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
+    }
+
     /// `DATETIME` with the fractional precision the Arrow unit calls for: none
     /// for seconds, three digits for milliseconds, and six -- the most MySQL
     /// holds -- for microseconds and nanoseconds.
@@ -1195,11 +1467,11 @@ impl Dialect for MySqlDialect {
         _tz: &Option<Arc<str>>,
     ) -> ast::DataType {
         let precision = match time_unit {
-            TimeUnit::Second => 0,
-            TimeUnit::Millisecond => 3,
-            TimeUnit::Microsecond | TimeUnit::Nanosecond => 6,
+            TimeUnit::Second => None,
+            TimeUnit::Millisecond => Some(3),
+            TimeUnit::Microsecond | TimeUnit::Nanosecond => Some(6),
         };
-        ast::DataType::Datetime(Some(precision))
+        ast::DataType::Datetime(precision)
     }
 
     /// MySQL holds six sub-second digits and *rounds* a longer literal to them, so a
@@ -1240,11 +1512,11 @@ impl Dialect for MySqlDialect {
         lhs: ast::Expr,
         rhs: ast::Expr,
     ) -> Option<ast::Expr> {
-        Some(ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
-            left: Box::new(lhs),
-            op: BinaryOperator::MyIntegerDivide,
-            right: Box::new(rhs),
-        })))
+        Some(ast::Expr::Nested(Box::new(super::precedence::binary(
+            lhs,
+            BinaryOperator::MyIntegerDivide,
+            rhs,
+        ))))
     }
 
     /// MySQL and MariaDB read `||` as logical `OR` unless the session's
@@ -1253,23 +1525,7 @@ impl Dialect for MySqlDialect {
     /// `CONCAT` concatenates under every `sql_mode`, and like `||` it is `NULL`
     /// when any argument is `NULL`.
     fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
-        Some(ast::Expr::Function(Function {
-            name: ObjectName::from(vec![Ident::new("CONCAT")]),
-            args: ast::FunctionArguments::List(ast::FunctionArgumentList {
-                duplicate_treatment: None,
-                args: vec![
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(lhs)),
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(rhs)),
-                ],
-                clauses: vec![],
-            }),
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: vec![],
-            parameters: ast::FunctionArguments::None,
-            uses_odbc_syntax: false,
-        }))
+        Some(function_call("CONCAT", [lhs, rhs]))
     }
 
     fn scalar_function_to_sql_overrides(
@@ -1304,6 +1560,11 @@ impl Dialect for MySqlDialect {
 
         if func_name == "date_part" {
             return date_part_to_sql(unparser, self.date_field_extract_style(), args);
+        }
+
+        // https://dev.mysql.com/doc/refman/9.7/en/mathematical-functions.html#function_rand
+        if func_name == "random" {
+            return Ok(Some(unparser.scalar_function_to_sql("rand", args)?));
         }
 
         Ok(None)
@@ -1421,11 +1682,11 @@ fn bigquery_date_part_to_sql(
     // Matching one of them meant the rewrite silently never fired for an
     // `EXTRACT(DOW FROM …)`, and the call reached BigQuery as `date_part(…)`,
     // which has no such function.
-    let field = match field {
-        ScalarValue::Utf8(Some(field))
-        | ScalarValue::LargeUtf8(Some(field))
-        | ScalarValue::Utf8View(Some(field)) => field,
-        _ => return Ok(None),
+    let (ScalarValue::Utf8(Some(field))
+    | ScalarValue::LargeUtf8(Some(field))
+    | ScalarValue::Utf8View(Some(field))) = field
+    else {
+        return Ok(None);
     };
 
     // `dow` is deliberately absent. Two spellings of a weekday reach this
@@ -1503,7 +1764,7 @@ impl Dialect for BigQueryDialect {
             let mut encoded_name = String::new();
             for c in alias.chars() {
                 if special_chars.contains(&c) {
-                    encoded_name.push_str(&format!("_{}", c as u32));
+                    write!(encoded_name, "_{}", c as u32).ok();
                 } else {
                     encoded_name.push(c);
                 }
@@ -1904,6 +2165,11 @@ impl Dialect for BigQueryDialect {
             return bigquery_array_element_to_sql(unparser, args);
         }
 
+        // https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/mathematical_functions#rand
+        if func_name == "random" {
+            return Ok(Some(unparser.scalar_function_to_sql("rand", args)?));
+        }
+
         Ok(None)
     }
 }
@@ -1935,6 +2201,16 @@ impl SnowflakeDialect {
 }
 
 impl Dialect for SnowflakeDialect {
+    /// `TIMESTAMP` is `TIMESTAMP_NTZ` unless the account maps it otherwise, and that
+    /// ignores the offset in the text of the literal.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.timestamp_cast_dtype(time_unit, tz)
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('"')
     }

@@ -1,25 +1,14 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! File-level pruning based on partition values and file-level statistics
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::datatypes::{FieldRef, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, SchemaRef};
+use datafusion_common::stats::{Precision, Statistics};
 use datafusion_common::{Result, internal_datafusion_err, pruning::PrunableStatistics};
 use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::DynamicFilterTracking;
@@ -28,6 +17,7 @@ use datafusion_physical_plan::metrics::Count;
 use log::debug;
 
 use crate::build_pruning_predicate;
+use crate::pruning_predicate::dynamic_filter_columns;
 
 /// Prune based on file-level statistics.
 ///
@@ -103,8 +93,13 @@ impl FilePruner {
         if !partitioned_file.has_statistics() && !tracking.contains_dynamic_filter() {
             return None;
         }
+        let file_stats = without_float_bounds(
+            file_stats,
+            file_schema,
+            &dynamic_filter_columns(&predicate),
+        );
         let file_stats_pruning =
-            PrunableStatistics::new(vec![file_stats.clone()], Arc::clone(file_schema));
+            PrunableStatistics::new(vec![file_stats], Arc::clone(file_schema));
         Some(Self {
             predicate,
             tracking,
@@ -153,7 +148,7 @@ impl FilePruner {
         };
         match pruning_predicate.prune(&self.file_stats_pruning) {
             Ok(values) => {
-                assert!(values.len() == 1);
+                assert_eq!(values.len(), 1);
                 // We expect a single container -> if all containers are false skip this file
                 if values.into_iter().all(|v| !v) {
                     return Ok(true);
@@ -168,4 +163,33 @@ impl FilePruner {
 
         Ok(false)
     }
+}
+
+/// `statistics` without the min and max of the float columns in `columns`.
+///
+/// The bounds of a file leave out NaN values without saying so, but a dynamic
+/// filter can accept them, see [`PruningPredicate::dynamic_filter_columns`].
+///
+/// [`PruningPredicate::dynamic_filter_columns`]: crate::PruningPredicate::dynamic_filter_columns
+fn without_float_bounds(
+    statistics: &Arc<Statistics>,
+    schema: &SchemaRef,
+    columns: &HashSet<String>,
+) -> Arc<Statistics> {
+    let mut statistics = Arc::clone(statistics);
+    for (index, field) in schema.fields().iter().enumerate() {
+        let value_type = match field.data_type() {
+            DataType::Dictionary(_, value_type) => value_type,
+            data_type => data_type,
+        };
+        if value_type.is_floating()
+            && columns.contains(field.name())
+            && index < statistics.column_statistics.len()
+        {
+            let column = &mut Arc::make_mut(&mut statistics).column_statistics[index];
+            column.min_value = Precision::Absent;
+            column.max_value = Precision::Absent;
+        }
+    }
+    statistics
 }

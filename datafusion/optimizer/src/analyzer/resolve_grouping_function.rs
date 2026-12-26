@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Analyzed rule to replace TableScan references
 //! such as DataFrames and Views and inlines the LogicalPlan.
@@ -27,9 +14,7 @@ use crate::analyzer::AnalyzerRule;
 use arrow::datatypes::DataType;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, internal_datafusion_err, plan_err,
-};
+use datafusion_common::{Column, Result, ScalarValue, internal_datafusion_err, plan_err};
 use datafusion_expr::expr::{AggregateFunction, Alias};
 use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::utils::grouping_set_to_exprlist;
@@ -51,7 +36,7 @@ impl ResolveGroupingFunction {
 
 impl AnalyzerRule for ResolveGroupingFunction {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up(analyze_internal).data()
+        plan.transform_down(analyze_internal).data()
     }
 
     fn name(&self) -> &str {
@@ -72,21 +57,28 @@ fn group_expr_to_bitmap_index(group_expr: &[Expr]) -> Result<HashMap<&Expr, usiz
         .collect::<HashMap<_, _>>())
 }
 
+/// Computes the grouping functions of `aggregate` in a projection above it. The
+/// projection also returns the internal grouping id if `keep_grouping_id` is set.
 #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn replace_grouping_exprs(
-    input: Arc<LogicalPlan>,
-    schema: &DFSchema,
-    group_expr: Vec<Expr>,
-    aggr_expr: Vec<Expr>,
+    aggregate: Aggregate,
+    keep_grouping_id: bool,
 ) -> Result<LogicalPlan> {
+    let Aggregate {
+        input,
+        group_expr,
+        aggr_expr,
+        schema,
+        ..
+    } = aggregate;
     // Create HashMap from Expr to index in the grouping_id bitmap
     let is_grouping_set = matches!(group_expr.as_slice(), [Expr::GroupingSet(_)]);
     let group_expr_to_bitmap_index = group_expr_to_bitmap_index(&group_expr)?;
     let columns = schema.columns();
     let mut new_agg_expr = Vec::new();
-    let mut projection_exprs = Vec::new();
-    let grouping_id_len = if is_grouping_set { 1 } else { 0 };
+    let grouping_id_len = usize::from(is_grouping_set);
     let group_expr_len = columns.len() - aggr_expr.len() - grouping_id_len;
+    let mut projection_exprs = Vec::with_capacity(group_expr_len + aggr_expr.len());
     projection_exprs.extend(
         columns
             .iter()
@@ -141,6 +133,9 @@ fn replace_grouping_exprs(
             }
         }
     }
+    if keep_grouping_id && is_grouping_set {
+        projection_exprs.push(internal_grouping_id());
+    }
     // Recreate aggregate without grouping functions
     let new_aggregate =
         LogicalPlan::Aggregate(Aggregate::try_new(input, group_expr, new_agg_expr)?);
@@ -155,22 +150,45 @@ fn replace_grouping_exprs(
 fn analyze_internal(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     // rewrite any subqueries in the plan first
     let transformed_plan =
-        plan.map_subqueries(|plan| plan.transform_up(analyze_internal))?;
+        plan.map_subqueries(|plan| plan.transform_down(analyze_internal))?;
 
     let transformed_plan = transformed_plan.transform_data(|plan| match plan {
-        LogicalPlan::Aggregate(Aggregate {
-            input,
-            group_expr,
-            aggr_expr,
-            schema,
-            ..
-        }) if contains_grouping_function(&aggr_expr) => Ok(Transformed::yes(
-            replace_grouping_exprs(input, schema.as_ref(), group_expr, aggr_expr)?,
-        )),
+        LogicalPlan::Aggregate(aggregate)
+            if contains_grouping_function(&aggregate.aggr_expr) =>
+        {
+            replace_grouping_exprs(aggregate, false).map(Transformed::yes)
+        }
+        LogicalPlan::Projection(mut projection) => {
+            let Some(aggregate) = aggregate_read_with_grouping_id(&projection) else {
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            };
+            let input = replace_grouping_exprs(aggregate.clone(), true)?;
+            projection.input = Arc::new(input);
+            Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+        }
         _ => Ok(Transformed::no(plan)),
     })?;
 
     Ok(transformed_plan)
+}
+
+fn internal_grouping_id() -> Expr {
+    Expr::Column(Column::from(Aggregate::INTERNAL_GROUPING_ID))
+}
+
+/// The aggregate below `projection` if it has grouping functions and `projection`
+/// also reads its internal grouping id, as a plan decoded from Substrait does.
+fn aggregate_read_with_grouping_id(projection: &Projection) -> Option<&Aggregate> {
+    let LogicalPlan::Aggregate(aggregate) = projection.input.as_ref() else {
+        return None;
+    };
+    let grouping_id = Column::from(Aggregate::INTERNAL_GROUPING_ID);
+    let reads_grouping_id = contains_grouping_function(&aggregate.aggr_expr)
+        && projection
+            .expr
+            .iter()
+            .any(|expr| expr.column_refs().contains(&grouping_id));
+    reads_grouping_id.then_some(aggregate)
 }
 
 /// Recursively unwrap `Expr::Alias` nodes to reach the inner `AggregateFunction`.
@@ -249,7 +267,7 @@ fn grouping_function_on_id(
         DataType::UInt64 => Expr::Literal(ScalarValue::from(value as u64), None),
         other => panic!("unexpected __grouping_id type: {other}"),
     };
-    let grouping_id_column = Expr::Column(Column::from(Aggregate::INTERNAL_GROUPING_ID));
+    let grouping_id_column = internal_grouping_id();
     if args.len() == group_by_expr.len()
         && args
             .iter()

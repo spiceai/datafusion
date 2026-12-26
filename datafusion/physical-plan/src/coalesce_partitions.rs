@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Defines the merge plan for executing partitions in parallel and then merging the results
 //! into a single partition
@@ -21,14 +8,15 @@
 use std::sync::Arc;
 
 use super::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+#[cfg(target_arch = "wasm32")]
+use super::stream::RecordBatchStreamAdapter;
 use super::stream::{ObservedStream, RecordBatchReceiverStream};
 use super::{
     DisplayAs, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream,
     Statistics,
 };
-use crate::execution_plan::{
-    CardinalityEffect, EvaluationType, SchedulingType, replace_children_if_necessary,
-};
+use crate::execution_plan::LimitBehavior;
+use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use crate::projection::{ProjectionExec, make_with_child};
 use crate::sort_pushdown::SortOrderPushdownResult;
@@ -229,6 +217,26 @@ impl ExecutionPlan for CoalescePartitionsExec {
             }
             _ => {
                 let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+
+                // wasm has no tokio reactor, so avoid `JoinSet::spawn`; poll
+                // input partitions cooperatively via `select_all` instead.
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let elapsed_compute = baseline_metrics.elapsed_compute().clone();
+                    let _timer = elapsed_compute.timer();
+
+                    let mut streams = Vec::with_capacity(input_partitions);
+                    for i in 0..input_partitions {
+                        streams.push(self.input.execute(i, Arc::clone(&context))?);
+                    }
+                    let merged = futures::stream::select_all(streams);
+                    return Ok(Box::pin(ObservedStream::new(
+                        Box::pin(RecordBatchStreamAdapter::new(self.schema(), merged)),
+                        baseline_metrics,
+                        self.fetch,
+                    )));
+                }
+
                 // record the (very) minimal work done so that
                 // elapsed_compute is not reported as 0
                 let elapsed_compute = baseline_metrics.elapsed_compute().clone();
@@ -281,8 +289,16 @@ impl ExecutionPlan for CoalescePartitionsExec {
         true
     }
 
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::Merge
+    }
+
     fn cardinality_effect(&self) -> CardinalityEffect {
-        CardinalityEffect::Equal
+        if self.fetch.is_none() {
+            CardinalityEffect::Equal
+        } else {
+            CardinalityEffect::LowerEqual
+        }
     }
 
     /// Tries to swap `projection` with its input, which is known to be a
@@ -321,18 +337,6 @@ impl ExecutionPlan for CoalescePartitionsExec {
         }))
     }
 
-    fn with_preserve_order(
-        &self,
-        preserve_order: bool,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
-        self.input
-            .with_preserve_order(preserve_order)
-            .and_then(|new_input| {
-                replace_children_if_necessary(Arc::new(self.clone()), vec![new_input])
-                    .ok()
-            })
-    }
-
     fn gather_filters_for_pushdown(
         &self,
         _phase: FilterPushdownPhase,
@@ -346,36 +350,34 @@ impl ExecutionPlan for CoalescePartitionsExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        // CoalescePartitionsExec merges multiple partitions into one, which loses
-        // global ordering. However, we can still push the sort requirement down
-        // to optimize individual partitions - the Sort operator above will handle
-        // the global ordering.
-        //
-        // Note: The result will always be at most Inexact (never Exact) when there
-        // are multiple partitions, because merging destroys global ordering.
         let result = self.input.try_pushdown_sort(order)?;
 
-        // If we have multiple partitions, we can't return Exact even if the
-        // underlying source claims Exact - merging destroys global ordering
-        let has_multiple_partitions =
-            self.input.output_partitioning().partition_count() > 1;
+        // Count partitions on the answer: an `Exact` input may have split into
+        // more partitions than it had.
+        if let SortOrderPushdownResult::Exact { inner } = &result
+            && inner.output_partitioning().partition_count() > 1
+        {
+            // Every partition is in order, so a merge can replace this coalesce:
+            // return the input itself, with more partitions than this node, and
+            // let the caller merge them (see `PushdownSort`).
+            if self.fetch.is_none() {
+                return Ok(result);
+            }
+            // This node's fetch keeps whichever rows arrive first, before the
+            // sort above. Replacing the coalesce with a merge would change which
+            // rows it keeps, so the coalesce and the sort stay. An exact rewrite
+            // then does not pay off: it may buffer a row group to read it back to
+            // front (see `FileScanConfig::try_pushdown_sort`). Keep the input as
+            // it was.
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
 
-        result
-            .try_map(|new_input| {
-                Ok(
-                    Arc::new(
-                        CoalescePartitionsExec::new(new_input).with_fetch(self.fetch),
-                    ) as Arc<dyn ExecutionPlan>,
-                )
-            })
-            .map(|r| {
-                if has_multiple_partitions {
-                    // Downgrade Exact to Inexact when merging multiple partitions
-                    r.into_inexact()
-                } else {
-                    r
-                }
-            })
+        result.try_map(|new_input| {
+            Ok(
+                Arc::new(CoalescePartitionsExec::new(new_input).with_fetch(self.fetch))
+                    as Arc<dyn ExecutionPlan>,
+            )
+        })
     }
 
     #[cfg(feature = "proto")]
@@ -383,14 +385,29 @@ impl ExecutionPlan for CoalescePartitionsExec {
         &self,
         ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        use datafusion_common::utils::usize_to_wire;
         use datafusion_proto_models::protobuf;
-        let input = ctx.encode_child(self.input())?;
+        // Destructure exhaustively (no `..`) so that adding a field to
+        // `CoalescePartitionsExec` is a compile error here until it is either
+        // serialized or explicitly documented as not needing to be.
+        let Self {
+            input,
+            // Runtime metrics, not part of the plan shape.
+            metrics: _,
+            // Derived plan properties, recomputed on decode.
+            cache: _,
+            fetch,
+        } = self;
+        let input = ctx.encode_child(input)?;
+        let fetch = fetch
+            .map(|fetch| usize_to_wire(fetch, "CoalescePartitionsExec", "fetch"))
+            .transpose()?;
         Ok(Some(protobuf::PhysicalPlanNode {
             physical_plan_type: Some(
                 protobuf::physical_plan_node::PhysicalPlanType::Merge(Box::new(
                     protobuf::CoalescePartitionsExecNode {
                         input: Some(Box::new(input)),
-                        fetch: self.fetch().map(|f| f as u32),
+                        fetch,
                     },
                 )),
             ),
@@ -411,20 +428,27 @@ impl CoalescePartitionsExec {
         node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
         ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion_common::utils::usize_from_wire;
         use datafusion_proto_models::protobuf;
         let merge = crate::expect_plan_variant!(
             node,
             protobuf::physical_plan_node::PhysicalPlanType::Merge,
             "CoalescePartitionsExec",
         );
+        // Destructure exhaustively so that a new field on
+        // `CoalescePartitionsExecNode` is a compile error here rather than a
+        // silently dropped field.
+        let protobuf::CoalescePartitionsExecNode { input, fetch } = &**merge;
         let input = ctx.decode_required_child(
-            merge.input.as_deref(),
+            input.as_deref(),
             "CoalescePartitionsExec",
             "input",
         )?;
+        let fetch = fetch
+            .map(|f| usize_from_wire(f, "CoalescePartitionsExec", "fetch"))
+            .transpose()?;
         Ok(Arc::new(
-            CoalescePartitionsExec::new(input)
-                .with_fetch(merge.fetch.map(|f| f as usize)),
+            CoalescePartitionsExec::new(input).with_fetch(fetch),
         ))
     }
 }
@@ -653,5 +677,22 @@ mod tests {
         assert_eq!(row_count, 400, "Should return exactly 400 rows");
 
         Ok(())
+    }
+
+    #[test]
+    fn test_cardinality_effect_with_fetch() {
+        let input = test::scan_partitioned(4);
+
+        let coalesce = CoalescePartitionsExec::new(Arc::clone(&input));
+        assert!(matches!(
+            coalesce.cardinality_effect(),
+            CardinalityEffect::Equal
+        ));
+
+        let coalesce = CoalescePartitionsExec::new(input).with_fetch(Some(10));
+        assert!(matches!(
+            coalesce.cardinality_effect(),
+            CardinalityEffect::LowerEqual
+        ));
     }
 }

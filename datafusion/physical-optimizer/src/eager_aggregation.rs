@@ -147,10 +147,10 @@ use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
-use datafusion_physical_plan::joins::HashJoinExec;
 use datafusion_physical_plan::joins::utils::{
     ColumnIndex, JoinFilter, build_join_schema,
 };
+use datafusion_physical_plan::joins::{HashJoinExec, HashJoinExecBuilder};
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 
@@ -780,17 +780,16 @@ fn try_push_aggregate(
         }
     };
 
-    let new_join = Arc::new(HashJoinExec::try_new(
-        new_left,
-        new_right,
-        new_on,
-        new_filter,
-        join.join_type(),
-        None,
-        *join.partition_mode(),
-        join.null_equality(),
-        join.null_aware,
-    )?) as Arc<dyn ExecutionPlan>;
+    // `new_on` keeps the order of the keys, which the count of `NOT IN` value
+    // keys relies on: those lead the correlation keys.
+    let new_join =
+        <HashJoinExecBuilder>::new(new_left, new_right, new_on, *join.join_type())
+            .with_filter(new_filter)
+            .with_partition_mode(*join.partition_mode())
+            .with_null_equality(join.null_equality())
+            .with_null_aware(join.null_aware)
+            .with_null_aware_value_keys(join.null_aware_value_keys)
+            .build_exec()?;
     let new_join_schema = new_join.schema();
 
     // We remap the parent aggregate's columns into the new (full) join output by

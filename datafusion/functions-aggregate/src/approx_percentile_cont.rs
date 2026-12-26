@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::fmt::Debug;
 use std::mem::size_of_val;
@@ -28,9 +15,10 @@ use arrow::{
 };
 use datafusion_common::types::{NativeType, logical_float64};
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, downcast_value, internal_err, not_impl_err,
+    Result, ScalarValue, downcast_value, internal_err, not_impl_err, plan_datafusion_err,
     plan_err,
 };
+use datafusion_expr::DistinctHandling;
 use datafusion_expr::expr::{AggregateFunction, Sort};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
@@ -44,9 +32,12 @@ use datafusion_functions_aggregate_common::tdigest::{
 use datafusion_macros::user_doc;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
-use crate::utils::{get_scalar_value, validate_percentile_expr};
+use crate::utils::{PercentileParam, get_scalar_value};
 
 create_func!(ApproxPercentileCont, approx_percentile_cont_udaf);
+
+// state field index for the percentile argument
+pub const STATE_PERCENTILE_IDX: usize = 6;
 
 /// Computes the approximate percentile continuous of a set of numbers
 pub fn approx_percentile_cont(
@@ -141,10 +132,9 @@ impl ApproxPercentileCont {
                         vec![TypeSignatureClass::Numeric],
                         NativeType::Float64,
                     ),
-                    Coercion::new_implicit(
-                        TypeSignatureClass::Native(logical_float64()),
+                    Coercion::new_implicit_native(
+                        logical_float64(),
                         vec![TypeSignatureClass::Numeric],
-                        NativeType::Float64,
                     ),
                 ]),
                 // 3 args - numeric, percentile (float), number of centroid for T-Digest (integer)
@@ -154,10 +144,9 @@ impl ApproxPercentileCont {
                         vec![TypeSignatureClass::Numeric],
                         NativeType::Float64,
                     ),
-                    Coercion::new_implicit(
-                        TypeSignatureClass::Native(logical_float64()),
+                    Coercion::new_implicit_native(
+                        logical_float64(),
                         vec![TypeSignatureClass::Numeric],
-                        NativeType::Float64,
                     ),
                     Coercion::new_implicit(
                         TypeSignatureClass::Integer,
@@ -175,20 +164,17 @@ impl ApproxPercentileCont {
         &self,
         args: &AccumulatorArgs,
     ) -> Result<ApproxPercentileAccumulator> {
-        let percentile =
-            validate_percentile_expr(&args.exprs[1], "APPROX_PERCENTILE_CONT")?;
-
         let is_descending = args
             .order_bys
             .first()
             .map(|sort_expr| sort_expr.options.descending)
             .unwrap_or(false);
 
-        let percentile = if is_descending {
-            1.0 - percentile
-        } else {
-            percentile
-        };
+        let percentile = PercentileParam::try_new(
+            &args.exprs[1],
+            "APPROX_PERCENTILE_CONT",
+            is_descending,
+        )?;
 
         let tdigest_max_size = if args.exprs.len() == 3 {
             Some(validate_input_max_size_expr(&args.exprs[2])?)
@@ -222,9 +208,8 @@ impl ApproxPercentileCont {
 
 fn validate_input_max_size_expr(expr: &Arc<dyn PhysicalExpr>) -> Result<usize> {
     let scalar_value = get_scalar_value(expr).map_err(|_e| {
-        DataFusionError::Plan(
+        plan_datafusion_err!(
             "Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be a literal"
-                .to_string(),
         )
     })?;
 
@@ -283,6 +268,11 @@ impl AggregateUDFImpl for ApproxPercentileCont {
                 Field::new_list_field(DataType::Float64, true),
                 false,
             ),
+            Field::new(
+                format_state_name(args.name, "percentile"),
+                DataType::Float64,
+                true,
+            ),
         ]
         .into_iter()
         .map(Arc::new)
@@ -328,17 +318,24 @@ impl AggregateUDFImpl for ApproxPercentileCont {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn distinct_handling(&self) -> DistinctHandling {
+        // Duplicate-sensitive, but the accumulator does not read
+        // `is_distinct` and today silently returns the non-distinct answer.
+        // The tag records the intent; enforcement is a follow-up change.
+        DistinctHandling::Unsupported
+    }
 }
 
 #[derive(Debug)]
 pub struct ApproxPercentileAccumulator {
     digest: TDigest,
-    percentile: f64,
+    percentile: PercentileParam,
     return_type: DataType,
 }
 
 impl ApproxPercentileAccumulator {
-    pub fn new(percentile: f64, return_type: DataType) -> Self {
+    pub fn new(percentile: PercentileParam, return_type: DataType) -> Self {
         Self {
             digest: TDigest::new(DEFAULT_MAX_SIZE),
             percentile,
@@ -346,8 +343,8 @@ impl ApproxPercentileAccumulator {
         }
     }
 
-    pub fn new_with_max_size(
-        percentile: f64,
+    pub(crate) fn new_with_max_size(
+        percentile: PercentileParam,
         return_type: DataType,
         max_size: usize,
     ) -> Self {
@@ -356,6 +353,15 @@ impl ApproxPercentileAccumulator {
             percentile,
             return_type,
         }
+    }
+
+    /// Callers must only invoke this when a percentile argument actually
+    /// exists in the current batch.
+    pub(crate) fn resolve_percentile(
+        &mut self,
+        percentile_array: &ArrayRef,
+    ) -> Result<()> {
+        self.percentile.resolve(percentile_array)
     }
 
     // pub(crate) for approx_percentile_cont_with_weight
@@ -433,10 +439,17 @@ impl ApproxPercentileAccumulator {
 
 impl Accumulator for ApproxPercentileAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(self.digest.to_scalar_state().into_iter().collect())
+        let mut state: Vec<ScalarValue> =
+            self.digest.to_scalar_state().into_iter().collect();
+        state.push(ScalarValue::Float64(self.percentile.get().ok()));
+        Ok(state)
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.len() > 1 {
+            self.resolve_percentile(&values[1])?;
+        }
+
         // Remove any nulls before computing the percentile
         let mut values = Arc::clone(&values[0]);
         if values.null_count() > 0 {
@@ -452,7 +465,9 @@ impl Accumulator for ApproxPercentileAccumulator {
         if self.digest.count() == 0.0 {
             return ScalarValue::try_from(self.return_type.clone());
         }
-        let q = self.digest.estimate_quantile(self.percentile);
+        let q = self
+            .digest
+            .estimate_quantile(self.percentile.effective_percentile()?);
 
         // These acceptable return types MUST match the validation in
         // ApproxPercentile::create_accumulator.
@@ -469,9 +484,14 @@ impl Accumulator for ApproxPercentileAccumulator {
             return Ok(());
         }
 
-        let states = (0..states[0].len())
+        if let Some(percentile_array) = states.get(STATE_PERCENTILE_IDX) {
+            self.percentile.resolve(percentile_array)?;
+        }
+
+        let tdigest_states = &states[..STATE_PERCENTILE_IDX];
+        let states = (0..tdigest_states[0].len())
             .map(|index| {
-                states
+                tdigest_states
                     .iter()
                     .map(|array| ScalarValue::try_from_array(array, index))
                     .collect::<Result<Vec<_>>>()
@@ -509,7 +529,22 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
-    use crate::approx_percentile_cont::ApproxPercentileAccumulator;
+    use crate::approx_percentile_cont::{
+        ApproxPercentileAccumulator, STATE_PERCENTILE_IDX,
+    };
+    use crate::utils::{PercentileParam, PercentileParamState};
+
+    fn make_accumulator() -> ApproxPercentileAccumulator {
+        ApproxPercentileAccumulator::new_with_max_size(
+            PercentileParam {
+                aggregate_fn_name: "APPROX_PERCENTILE_CONT".to_string(),
+                state: PercentileParamState::Resolved(0.5),
+                is_desc: false,
+            },
+            DataType::Float64,
+            100,
+        )
+    }
 
     /// The reference that `sort_total_order` must match: an
     /// [`ApproxPercentileAccumulator`] whose update sorts each batch with
@@ -584,7 +619,17 @@ mod tests {
                     .iter()
                     .map(|column| ScalarValue::try_from_array(column, row))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(digest_bits(&TDigest::from_scalar_state(&row)))
+                let (digest, percentile) = row.split_at(STATE_PERCENTILE_IDX);
+                let mut bits = digest_bits(&TDigest::from_scalar_state(digest));
+                for value in percentile {
+                    let ScalarValue::Float64(value) = value else {
+                        return datafusion_common::internal_err!(
+                            "percentile state is {value}"
+                        );
+                    };
+                    bits.push(value.map_or(0, f64::to_bits));
+                }
+                Ok(bits)
             })
             .collect()
     }
@@ -831,6 +876,14 @@ mod tests {
         Ok(take(values, &UInt32Array::from(indices), None)?)
     }
 
+    fn percentile_param(percentile: f64) -> PercentileParam {
+        PercentileParam {
+            aggregate_fn_name: "APPROX_PERCENTILE_CONT".to_string(),
+            state: PercentileParamState::Resolved(percentile),
+            is_desc: false,
+        }
+    }
+
     /// Feeds `batches` to an accumulator that sorts with `sort_total_order`
     /// and to a [`ComparisonSortAccumulator`], and requires their digests
     /// after each batch and their percentiles to have the same bits.
@@ -840,9 +893,12 @@ mod tests {
         percentile: f64,
         context: &str,
     ) -> Result<()> {
-        let mut radix = ApproxPercentileAccumulator::new(percentile, data_type.clone());
+        let mut radix = ApproxPercentileAccumulator::new(
+            percentile_param(percentile),
+            data_type.clone(),
+        );
         let mut comparison = ComparisonSortAccumulator(ApproxPercentileAccumulator::new(
-            percentile,
+            percentile_param(percentile),
             data_type.clone(),
         ));
         for (i, batch) in batches.iter().enumerate() {
@@ -880,8 +936,10 @@ mod tests {
         let adapter = |radix: bool| {
             let data_type = data_type.clone();
             GroupsAccumulatorAdapter::new(move || -> Result<Box<dyn Accumulator>> {
-                let accumulator =
-                    ApproxPercentileAccumulator::new(percentile, data_type.clone());
+                let accumulator = ApproxPercentileAccumulator::new(
+                    percentile_param(percentile),
+                    data_type.clone(),
+                );
                 Ok(if radix {
                     Box::new(accumulator)
                 } else {
@@ -1009,8 +1067,7 @@ mod tests {
         let t1 = TDigest::merge_digests(&digests);
         let t2 = TDigest::merge_digests(&digests);
 
-        let mut accumulator =
-            ApproxPercentileAccumulator::new_with_max_size(0.5, DataType::Float64, 100);
+        let mut accumulator = make_accumulator();
 
         accumulator.merge_digests(&[t1]);
         assert_eq!(accumulator.digest.count(), 50_000.0);

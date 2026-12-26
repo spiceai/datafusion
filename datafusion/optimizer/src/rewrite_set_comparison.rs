@@ -1,36 +1,36 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Optimizer rule rewriting `SetComparison` subqueries (e.g. `= ANY`,
 //! `> ALL`) into boolean expressions built from `EXISTS` subqueries
 //! that capture SQL three-valued logic.
 
-use crate::utils::NamePreserver;
+use crate::replace_distinct_aggregate::refuse_volatile_copies;
+use crate::utils::{NamePreserver, merge_into_schema};
 use crate::{OptimizerConfig, OptimizerRule};
+use arrow::datatypes::DataType;
 use datafusion_common::alias::AliasGenerator;
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, ExprSchema, Result, ScalarValue, plan_err};
-use datafusion_expr::expr::{self, Exists, SetComparison, SetQuantifier};
+use datafusion_common::nested_struct::is_injective_cast;
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, ExprSchema, Result, ScalarValue, not_impl_err,
+    plan_err,
+};
+use datafusion_expr::expr::{
+    self, Exists, InList, ScalarFunction, SetComparison, SetQuantifier,
+};
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::logical_plan::{Filter, Projection, Subquery, SubqueryAlias};
-use datafusion_expr::{DmlStatement, Expr, LogicalPlan, Operator, WriteOp, lit};
+use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion_expr::{
+    Cast, Distinct, Expr, ExprSchemable, LogicalPlan, Operator, binary_expr, lit,
+};
 use std::sync::Arc;
 
-use datafusion_expr::utils::merge_schema;
+use datafusion_expr::utils::{conjunction, is_volatile_over, merge_schema};
 
 /// Rewrite `SetComparison` expressions to scalar subqueries that return the
 /// correct boolean value (including SQL NULL semantics). After this rule
@@ -50,18 +50,15 @@ impl RewriteSetComparison {
         plan: LogicalPlan,
         alias_generator: &Arc<AliasGenerator>,
     ) -> Result<Transformed<LogicalPlan>> {
+        refuse_volatile_comparisons(&plan)?;
+        // `ReplaceDistinctWithAggregate` checks this too, but `f() AND NOT f()` is
+        // simplified to false before it.
+        if let LogicalPlan::Distinct(Distinct::On(on)) = &plan {
+            refuse_volatile_copies(on)?;
+        }
         let mut schema = merge_schema(&plan.inputs());
-        if let LogicalPlan::Dml(DmlStatement {
-            op: WriteOp::MergeInto(_),
-            table_name,
-            target,
-            ..
-        }) = &plan
-        {
-            schema.merge(&DFSchema::try_from_qualified_schema(
-                table_name.clone(),
-                &target.schema(),
-            )?);
+        if let Some(merge_schema) = merge_into_schema(&plan)? {
+            schema = merge_schema;
         }
         // This rule replaces `x > ALL (…)` with a `CASE WHEN EXISTS …`, whose display
         // name is not the name of the field it produces. Rewriting an expression
@@ -111,6 +108,25 @@ impl OptimizerRule for RewriteSetComparison {
 enum CorrelatedScalarSubquery {
     Allowed,
     NotAllowed,
+}
+
+/// The plans of a comparison with a subquery can evaluate either side more than once, or
+/// share one evaluation between two comparisons or two parts of one.
+fn refuse_volatile_comparisons(plan: &LogicalPlan) -> Result<()> {
+    let inputs = plan.inputs();
+    plan.apply_expressions(|expr| {
+        expr.apply(|expr| {
+            if matches!(expr, Expr::SetComparison(_) | Expr::InSubquery(_))
+                && is_volatile_over(expr, &inputs)?
+            {
+                return not_impl_err!(
+                    "ANY, ALL or IN over a subquery with a volatile function or table function. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    Ok(())
 }
 
 fn rewrite_set_comparison(
@@ -221,6 +237,52 @@ fn build_set_comparison_subquery(
         }));
     }
 
+    // The other HAVINGs and SELECT lists over a correlated aggregate are read in
+    // the outer query, over a scalar subquery for each aggregate value they use.
+    // The CASE evaluates the value only where the HAVING holds. The EXISTS form
+    // would lose the row the aggregate returns over no input.
+    if !subquery.outer_ref_columns.is_empty()
+        && let Some(over_aggregate) = OverAggregate::try_new(&subquery.subquery)
+        && let Some(having) = over_aggregate.having()
+    {
+        // One HAVING would evaluate the outer filter for rows the inner one drops.
+        if let Some((_, later)) = over_aggregate.filters.split_first()
+            && later
+                .iter()
+                .any(|filter| may_fail(filter, over_aggregate.aggregate.schema()))
+        {
+            return not_impl_err!(
+                "ANY or ALL over a correlated aggregate with a filter above its HAVING that can fail"
+            );
+        }
+        let value = over_aggregate.outputs[0].clone();
+        let (Some(having), Some(value)) = (
+            over_aggregate.in_outer_query(having, outer_schema, &subquery)?,
+            over_aggregate.in_outer_query(value, outer_schema, &subquery)?,
+        ) else {
+            return not_impl_err!(
+                "ANY or ALL over a correlated aggregate whose HAVING or SELECT list holds a subquery"
+            );
+        };
+        if !scalar_allowed {
+            return not_impl_err!(
+                "ANY or ALL over a correlated aggregate with a HAVING outside of a WHERE clause or a SELECT list"
+            );
+        }
+        return Ok(Expr::Case(expr::Case {
+            expr: None,
+            when_then_expr: vec![(
+                Box::new(having),
+                Box::new(Expr::BinaryExpr(expr::BinaryExpr::new(
+                    expr,
+                    op,
+                    Box::new(value),
+                ))),
+            )],
+            else_expr: Some(Box::new(lit(matches!(quantifier, SetQuantifier::All)))),
+        }));
+    }
+
     let left_expr = to_outer_reference(*expr, outer_schema)?;
     // The subquery can read a relation with the outer query's name, as in
     // `x = ANY (SELECT x FROM t)` over `t`. Decorrelation drops the outer
@@ -307,6 +369,118 @@ fn split_having_over_one_row(plan: &LogicalPlan) -> Option<(Expr, LogicalPlan)> 
     }
 }
 
+/// The outputs and filters of a plan, as expressions over the output of the
+/// aggregate without `GROUP BY` below it.
+struct OverAggregate {
+    outputs: Vec<Expr>,
+    filters: Vec<Expr>,
+    aggregate: LogicalPlan,
+}
+
+impl OverAggregate {
+    fn try_new(plan: &LogicalPlan) -> Option<Self> {
+        match plan {
+            LogicalPlan::Projection(projection) => {
+                let below = Self::try_new(&projection.input)?;
+                let outputs = projection
+                    .expr
+                    .iter()
+                    .map(|expr| below.over_aggregate(expr, &projection.input))
+                    .collect::<Option<_>>()?;
+                Some(Self { outputs, ..below })
+            }
+            LogicalPlan::SubqueryAlias(alias) => Self::try_new(&alias.input),
+            LogicalPlan::Filter(filter) => {
+                let mut below = Self::try_new(&filter.input)?;
+                let predicate = below.over_aggregate(&filter.predicate, &filter.input)?;
+                below.filters.push(predicate);
+                Some(below)
+            }
+            LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty() => {
+                Some(Self {
+                    outputs: plan
+                        .schema()
+                        .columns()
+                        .into_iter()
+                        .map(Expr::from)
+                        .collect(),
+                    filters: vec![],
+                    aggregate: plan.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Replaces the columns of `input`, which this describes.
+    fn over_aggregate(&self, expr: &Expr, input: &LogicalPlan) -> Option<Expr> {
+        expr.clone()
+            .transform_up(|expr| match &expr {
+                Expr::Column(column) => {
+                    let index = input.schema().index_of_column(column)?;
+                    Ok(Transformed::yes(self.outputs[index].clone().unalias()))
+                }
+                _ => Ok(Transformed::no(expr)),
+            })
+            .data()
+            .ok()
+    }
+
+    fn having(&self) -> Option<Expr> {
+        conjunction(self.filters.iter().cloned())
+    }
+
+    /// `expr` for the outer query, or `None` if it cannot be moved there.
+    fn in_outer_query(
+        &self,
+        expr: Expr,
+        outer_schema: &DFSchema,
+        subquery: &Subquery,
+    ) -> Result<Option<Expr>> {
+        let mut movable = true;
+        let moved = expr.transform_up(|expr| match expr {
+            Expr::Column(column) => {
+                let value = LogicalPlanBuilder::from(self.aggregate.clone())
+                    .project(vec![Expr::Column(column)])?
+                    .build()?;
+                Ok(Transformed::yes(scalar_subquery(value, subquery)))
+            }
+            Expr::OuterReferenceColumn(field, column) => {
+                if outer_schema.has_column(&column) {
+                    Ok(Transformed::yes(Expr::Column(column)))
+                } else {
+                    movable = false;
+                    Ok(Transformed::no(Expr::OuterReferenceColumn(field, column)))
+                }
+            }
+            Expr::ScalarSubquery(ref subquery) => {
+                movable &= subquery.outer_ref_columns.is_empty();
+                Ok(Transformed::no(expr))
+            }
+            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => {
+                movable = false;
+                Ok(Transformed::no(expr))
+            }
+            // The simplifier turns a one-item list that holds a scalar subquery
+            // into `IN (subquery)`, which has no plan inside a `CASE`.
+            Expr::InList(InList {
+                expr,
+                mut list,
+                negated,
+            }) if list.len() == 1 => {
+                let op = if negated {
+                    Operator::NotEq
+                } else {
+                    Operator::Eq
+                };
+                Ok(Transformed::yes(binary_expr(*expr, op, list.remove(0))))
+            }
+            expr => Ok(Transformed::no(expr)),
+        })?;
+        Ok(movable.then_some(moved.data))
+    }
+}
+
 /// Whether `expr`, over `plan`'s output, is computed from the aggregate below
 /// it: it references a column, and every column it references resolves to the
 /// aggregate's output rather than to a constant.
@@ -335,28 +509,106 @@ fn reads_input(plan: &LogicalPlan, index: usize) -> bool {
     }
 }
 
-/// Whether the SELECT list or the HAVING above the aggregate holds an
-/// expression that can fail: a division, a modulo, a cast or a function call.
-fn may_fail_above_aggregate(plan: &LogicalPlan) -> bool {
-    let may_fail = |expr: &Expr| {
-        expr.exists(|e| {
-            Ok(match e {
-                Expr::Cast(_) | Expr::ScalarFunction(_) => true,
-                Expr::BinaryExpr(binary) => {
-                    matches!(binary.op, Operator::Divide | Operator::Modulo)
+/// Whether evaluating `expr` for a row can be an error. Only what is known not to
+/// fail is not. A function counts as what it simplifies to, as `coalesce` to `CASE`.
+fn may_fail(expr: &Expr, schema: &DFSchemaRef) -> bool {
+    let info = SimplifyContext::builder()
+        .with_schema(Arc::clone(schema))
+        .build();
+    let expanded = expr.clone().transform_up(|expr| match expr {
+        Expr::ScalarFunction(ScalarFunction { func, args }) => {
+            Ok(match func.simplify(args, &info)? {
+                ExprSimplifyResult::Simplified(expr) => Transformed::yes(expr),
+                ExprSimplifyResult::Original(args) => {
+                    Transformed::no(Expr::ScalarFunction(ScalarFunction { func, args }))
                 }
-                _ => false,
             })
-        })
-        .unwrap_or(true)
+        }
+        expr => Ok(Transformed::no(expr)),
+    });
+    let Ok(expr) = expanded.data() else {
+        return true;
     };
+    let cannot_fail = |expr: &Expr| match expr {
+        Expr::Column(_)
+        | Expr::OuterReferenceColumn(..)
+        | Expr::Literal(..)
+        | Expr::Alias(_)
+        | Expr::Not(_)
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::Between(_)
+        | Expr::InList(_)
+        | Expr::Case(_)
+        | Expr::TryCast(_) => true,
+        // A bad pattern of its own fails for every row.
+        Expr::Like(like) => {
+            !like.pattern.any_column_refs() && !like.pattern.contains_outer()
+        }
+        // The engine runs an uncorrelated subquery before the query that holds it,
+        // so its error does not depend on where it is used.
+        Expr::ScalarSubquery(subquery) => subquery.outer_ref_columns.is_empty(),
+        Expr::BinaryExpr(binary) => match binary.op {
+            // Overflow wraps for integers and is an error for decimals.
+            Operator::Plus | Operator::Minus | Operator::Multiply => {
+                [&binary.left, &binary.right].into_iter().all(|side| {
+                    side.get_type(schema)
+                        .is_ok_and(|t| t.is_integer() || t.is_floating())
+                })
+            }
+            Operator::And
+            | Operator::Or
+            | Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+            | Operator::StringConcat => true,
+            _ => false,
+        },
+        Expr::Cast(Cast { expr, field }) => expr
+            .get_type(schema)
+            .is_ok_and(|from| cast_cannot_fail(&from, field.data_type())),
+        _ => false,
+    };
+    expr.exists(|expr| Ok(!cannot_fail(expr))).unwrap_or(true)
+}
+
+fn cast_cannot_fail(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    from == to
+        || is_injective_cast(from, to)
+        || match to {
+            Float32 => from.is_integer(),
+            Float64 => from.is_integer() || *from == Float32,
+            Utf8 | LargeUtf8 | Utf8View => from.is_integer() || *from == Boolean,
+            _ => false,
+        }
+}
+
+/// Whether the SELECT list or the HAVING above the aggregate holds an
+/// expression that can fail.
+fn may_fail_above_aggregate(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Projection(projection) => {
-            projection.expr.iter().any(may_fail)
+            projection
+                .expr
+                .iter()
+                .any(|expr| may_fail(expr, projection.input.schema()))
                 || may_fail_above_aggregate(&projection.input)
         }
         LogicalPlan::Filter(filter) => {
-            may_fail(&filter.predicate) || may_fail_above_aggregate(&filter.input)
+            may_fail(&filter.predicate, filter.input.schema())
+                || may_fail_above_aggregate(&filter.input)
         }
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => {
             may_fail_above_aggregate(input)

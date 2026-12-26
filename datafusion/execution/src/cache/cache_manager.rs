@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::cache::default_cache::DefaultCache;
 pub use crate::cache::{Cache, CacheValue, SchemaFingerprint, TableScopedPath};
@@ -38,11 +25,8 @@ pub const DEFAULT_FILE_STATISTICS_MEMORY_LIMIT: usize = 20 * 1024 * 1024; // 20M
 pub const DEFAULT_METADATA_CACHE_LIMIT: usize = 50 * 1024 * 1024; // 50M
 
 /// Helper function to normalize an optional string (treats empty strings as `None`).
-fn normalize_optional_string(opt: &Option<String>) -> Option<&str> {
-    match opt {
-        Some(s) if !s.is_empty() => Some(s.as_str()),
-        _ => None,
-    }
+fn normalize_optional_string(opt: Option<&String>) -> Option<&str> {
+    opt.map(String::as_str).filter(|s| !s.is_empty())
 }
 
 /// Check if two [`ObjectMeta`] represent the same file version.
@@ -71,10 +55,10 @@ fn normalize_optional_string(opt: &Option<String>) -> Option<&str> {
 ///
 /// Empty strings are normalized to "absent" (see [`normalize_optional_string`]).
 pub(crate) fn is_same_file_version(cached: &ObjectMeta, current: &ObjectMeta) -> bool {
-    let cached_version = normalize_optional_string(&cached.version);
-    let current_version = normalize_optional_string(&current.version);
-    let cached_etag = normalize_optional_string(&cached.e_tag);
-    let current_etag = normalize_optional_string(&current.e_tag);
+    let cached_version = normalize_optional_string(cached.version.as_ref());
+    let current_version = normalize_optional_string(current.version.as_ref());
+    let cached_etag = normalize_optional_string(cached.e_tag.as_ref());
+    let current_etag = normalize_optional_string(current.e_tag.as_ref());
 
     // `version`, when present on BOTH sides, is authoritative and decides on its
     // own. e_tag presence/value differences must not force invalidation here.
@@ -239,7 +223,7 @@ impl CachedFileList {
     }
 
     /// Filter the files by prefix.
-    fn filter_by_prefix(&self, prefix: &Option<Path>) -> Vec<ObjectMeta> {
+    fn filter_by_prefix(&self, prefix: Option<&Path>) -> Vec<ObjectMeta> {
         match prefix {
             Some(prefix) => self
                 .files
@@ -258,7 +242,7 @@ impl CachedFileList {
     pub fn files_matching_prefix(&self, prefix: &Option<Path>) -> Arc<Vec<ObjectMeta>> {
         match prefix {
             None => Arc::clone(&self.files),
-            Some(p) => Arc::new(self.filter_by_prefix(&Some(p.clone()))),
+            Some(p) => Arc::new(self.filter_by_prefix(Some(p))),
         }
     }
 }
@@ -731,7 +715,7 @@ mod tests {
         // Put cache in config WITH a different TTL set
         let config = CacheManagerConfig::default()
             .with_list_files_cache(Some(Arc::new(list_file_cache)))
-            .with_list_files_cache_ttl(Some(Duration::from_secs(60)));
+            .with_list_files_cache_ttl(Some(Duration::from_mins(1)));
 
         // Create CacheManager from config
         let cache_manager = CacheManager::try_new(&config).unwrap();
@@ -741,7 +725,7 @@ mod tests {
 
         assert_eq!(
             cache_ttl,
-            Some(Duration::from_secs(60)),
+            Some(Duration::from_mins(1)),
             "TTL should be overridden to 60 seconds when set in config"
         );
     }

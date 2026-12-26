@@ -1,23 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_expr::expr::{
-    AggregateFunctionParams, HigherOrderFunction, WindowFunctionParams,
+    AggregateFunctionParams, HigherOrderFunction, NullTreatment, WindowFunctionParams,
 };
 use datafusion_expr::expr::{Lambda, Unnest};
 use sqlparser::ast::Value::SingleQuotedString;
@@ -31,7 +18,11 @@ use std::sync::Arc;
 use std::vec;
 
 use super::Unparser;
+use super::array_origin;
 use super::dialect::{DistinctFromStyle, FloatLiteralStyle, IntervalStyle};
+use super::precedence::{
+    binary, is_redundant_nesting, negate, operand_of, postfix_operand, predicate_operand,
+};
 use arrow::array::{
     ArrayRef, Date32Array, Date64Array, PrimitiveArray,
     types::{
@@ -92,9 +83,15 @@ pub fn expr_to_sql(expr: &Expr) -> Result<ast::Expr> {
 }
 
 const LOWEST: &BinaryOperator = &BinaryOperator::Or;
-// Closest precedence we have to IS operator is BitwiseAnd (any other) in PG docs
-// (https://www.postgresql.org/docs/7.2/sql-precedence.html)
-const IS: &BinaryOperator = &BinaryOperator::BitwiseAnd;
+/// `IS` beside an operand asks for the same parentheses as a comparison.
+const IS: &BinaryOperator = &BinaryOperator::Eq;
+
+fn null_treatment_to_sql(null_treatment: NullTreatment) -> ast::NullTreatment {
+    match null_treatment {
+        NullTreatment::IgnoreNulls => ast::NullTreatment::IgnoreNulls,
+        NullTreatment::RespectNulls => ast::NullTreatment::RespectNulls,
+    }
+}
 
 impl Unparser<'_> {
     pub fn expr_to_sql(&self, expr: &Expr) -> Result<ast::Expr> {
@@ -110,13 +107,22 @@ impl Unparser<'_> {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == 0
             {
-                return self.with_own_render_state().render_expr_to_sql(expr);
+                array_origin::check_expr(self, expr)?;
+                return self
+                    .with_own_render_state()
+                    .render_expr_to_sql(expr)
+                    .map_err(|e| {
+                        if self.is_part {
+                            return e;
+                        }
+                        array_origin::refusal_beside_expr(self, expr, e)
+                    });
             }
             self.render_expr_to_sql(expr)
         })
     }
 
-    fn render_expr_to_sql(&self, expr: &Expr) -> Result<ast::Expr> {
+    pub(super) fn render_expr_to_sql(&self, expr: &Expr) -> Result<ast::Expr> {
         let root_expr = self.expr_to_sql_with_nesting(expr)?;
         // A subquery below this expression may have met a recursive CTE and
         // queued it for a statement root to attach. Rendering an expression on
@@ -155,7 +161,7 @@ impl Unparser<'_> {
         crate::stack::maybe_grow(|| {
             let mut root_expr = self.expr_to_sql_inner(expr)?;
             if self.pretty {
-                root_expr = self.remove_unnecessary_nesting(root_expr, LOWEST, LOWEST);
+                root_expr = Self::remove_unnecessary_nesting(root_expr, LOWEST, LOWEST);
             }
             Ok(root_expr)
         })
@@ -194,28 +200,9 @@ impl Unparser<'_> {
         }
     }
 
-    /// Keep nested IS and NOT operands explicit: their relative precedence
-    /// differs across dialects, and some reject chained IS predicates.
+    /// `expr` as an operand of a predicate such as `IN`, `BETWEEN`, `LIKE` or `IS`.
     fn predicate_operand_to_sql(&self, expr: &Expr) -> Result<ast::Expr> {
-        let operand = self.expr_to_sql_inner(expr)?;
-        if matches!(
-            operand,
-            ast::Expr::UnaryOp {
-                op: UnaryOperator::Not,
-                ..
-            } | ast::Expr::IsNull(_)
-                | ast::Expr::IsNotNull(_)
-                | ast::Expr::IsTrue(_)
-                | ast::Expr::IsNotTrue(_)
-                | ast::Expr::IsFalse(_)
-                | ast::Expr::IsNotFalse(_)
-                | ast::Expr::IsUnknown(_)
-                | ast::Expr::IsNotUnknown(_)
-        ) {
-            Ok(ast::Expr::Nested(Box::new(operand)))
-        } else {
-            Ok(operand)
-        }
+        Ok(predicate_operand(self.expr_to_sql_inner(expr)?))
     }
 
     fn expr_to_sql_inner(&self, expr: &Expr) -> Result<ast::Expr> {
@@ -230,7 +217,7 @@ impl Unparser<'_> {
                     .map(|e| self.expr_to_sql_inner(e))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(ast::Expr::InList {
-                    expr: Box::new(self.expr_to_sql_inner(expr)?),
+                    expr: Box::new(self.predicate_operand_to_sql(expr)?),
                     list: list_expr,
                     negated: *negated,
                 })
@@ -245,7 +232,20 @@ impl Unparser<'_> {
                     return Ok(expr);
                 }
 
-                self.scalar_function_to_sql(func_name, args)
+                match args.as_slice() {
+                    [array, element] if func_name == "array_eq_any" => {
+                        // `= ANY((SELECT ..))` compares with the rows and not with an
+                        // array, and only DataFusion has a function for it.
+                        if !matches!(array, Expr::ScalarSubquery(_)) {
+                            self.eq_any_to_sql(array, element)
+                        } else if self.dialect.is_datafusion() {
+                            self.scalar_function_to_sql(func_name, args)
+                        } else {
+                            Err(array_origin::array_refusal(" that is a scalar subquery"))
+                        }
+                    }
+                    _ => self.scalar_function_to_sql(func_name, args),
+                }
             }
             Expr::Between(Between {
                 expr,
@@ -256,9 +256,10 @@ impl Unparser<'_> {
                 // `BETWEEN` compares the same way `<=` does, so a dialect that
                 // will not mix the operand types refuses it for the same reason.
                 let agreed = self.agreed_operand_type(&[expr, low, high]);
-                let sql_parser_expr = self.converged(expr, agreed.as_ref())?;
-                let sql_low = self.converged(low, agreed.as_ref())?;
-                let sql_high = self.converged(high, agreed.as_ref())?;
+                let sql_parser_expr =
+                    predicate_operand(self.converged(expr, agreed.as_ref())?);
+                let sql_low = predicate_operand(self.converged(low, agreed.as_ref())?);
+                let sql_high = predicate_operand(self.converged(high, agreed.as_ref())?);
                 Ok(ast::Expr::Nested(Box::new(self.between_op_to_sql(
                     sql_parser_expr,
                     *negated,
@@ -272,8 +273,8 @@ impl Unparser<'_> {
                 op: Operator::IsDistinctFrom,
                 right,
             }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
+                let l = self.predicate_operand_to_sql(left.as_ref())?;
+                let r = self.predicate_operand_to_sql(right.as_ref())?;
                 self.distinct_from_to_sql(l, r, true)
             }
             Expr::BinaryExpr(BinaryExpr {
@@ -281,13 +282,14 @@ impl Unparser<'_> {
                 op: Operator::IsNotDistinctFrom,
                 right,
             }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
+                let l = self.predicate_operand_to_sql(left.as_ref())?;
+                let r = self.predicate_operand_to_sql(right.as_ref())?;
                 self.distinct_from_to_sql(l, r, false)
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
+                let sql_op = self.op_to_sql(op)?;
+                let l = operand_of(self.expr_to_sql_inner(left.as_ref())?, &sql_op);
+                let r = operand_of(self.expr_to_sql_inner(right.as_ref())?, &sql_op);
 
                 if matches!(op, Operator::Divide)
                     && self
@@ -317,15 +319,19 @@ impl Unparser<'_> {
                     return Ok(concatenated);
                 }
 
+                if let Some(build) = self.dialect.binary_operator_to_sql(*op) {
+                    return Ok(build(l, r));
+                }
+
                 // A comparison whose two sides the dialect will not coerce itself
                 // has to be made to agree.
                 if let Some(agreed) = self.agree_on_comparison(left, op, right)? {
                     return Ok(agreed);
                 }
 
-                let op = self.op_to_sql(op)?;
-
-                Ok(ast::Expr::Nested(Box::new(self.binary_op_to_sql(l, r, op))))
+                Ok(ast::Expr::Nested(Box::new(
+                    self.binary_op_to_sql(l, r, sql_op),
+                )))
             }
             Expr::Case(Case {
                 expr,
@@ -373,7 +379,7 @@ impl Unparser<'_> {
                             window_frame,
                             filter,
                             distinct,
-                            ..
+                            null_treatment,
                         },
                 } = window_fun.as_ref();
                 let func_name = fun.name();
@@ -471,7 +477,7 @@ impl Unparser<'_> {
                         .as_ref()
                         .map(|f| self.expr_to_sql_inner(f).map(Box::new))
                         .transpose()?,
-                    null_treatment: None,
+                    null_treatment: null_treatment.map(null_treatment_to_sql),
                     over,
                     within_group: vec![],
                     parameters: ast::FunctionArguments::None,
@@ -486,8 +492,8 @@ impl Unparser<'_> {
                 case_insensitive: _,
             }) => Ok(ast::Expr::Like {
                 negated: *negated,
-                expr: Box::new(self.expr_to_sql_inner(expr)?),
-                pattern: Box::new(self.expr_to_sql_inner(pattern)?),
+                expr: Box::new(self.predicate_operand_to_sql(expr)?),
+                pattern: Box::new(self.predicate_operand_to_sql(pattern)?),
                 escape_char: escape_char.map(|c| self.escape_char_to_sql(c)),
                 any: false,
             }),
@@ -498,20 +504,25 @@ impl Unparser<'_> {
                 escape_char,
                 case_insensitive,
             }) => {
+                let negated = *negated;
+                let expr = Box::new(self.predicate_operand_to_sql(expr)?);
+                let pattern = Box::new(self.predicate_operand_to_sql(pattern)?);
+                let escape_char = escape_char.map(|c| self.escape_char_to_sql(c));
+
                 if *case_insensitive {
                     Ok(ast::Expr::ILike {
-                        negated: *negated,
-                        expr: Box::new(self.expr_to_sql_inner(expr)?),
-                        pattern: Box::new(self.expr_to_sql_inner(pattern)?),
-                        escape_char: escape_char.map(|c| self.escape_char_to_sql(c)),
+                        negated,
+                        expr,
+                        pattern,
+                        escape_char,
                         any: false,
                     })
                 } else {
                     Ok(ast::Expr::Like {
-                        negated: *negated,
-                        expr: Box::new(self.expr_to_sql_inner(expr)?),
-                        pattern: Box::new(self.expr_to_sql_inner(pattern)?),
-                        escape_char: escape_char.map(|c| self.escape_char_to_sql(c)),
+                        negated,
+                        expr,
+                        pattern,
+                        escape_char,
                         any: false,
                     })
                 }
@@ -524,7 +535,7 @@ impl Unparser<'_> {
                     args,
                     filter,
                     order_by,
-                    ..
+                    null_treatment,
                 } = &agg.params;
 
                 if let Some(overridden) =
@@ -540,18 +551,29 @@ impl Unparser<'_> {
                     return Ok(overridden);
                 }
 
-                // if this is a WITHIN GROUP aggregate, skip the prepended arg
-                let (args_to_use, within_group) =
-                    if agg.func.supports_within_group_clause() && !order_by.is_empty() {
-                        let args_to_use = self.function_args_to_sql(&args[1..])?;
-                        let within_group = order_by
-                            .iter()
-                            .map(|sort_expr| self.sort_to_sql(sort_expr))
-                            .collect::<Result<Vec<ast::OrderByExpr>>>()?;
-                        (args_to_use, within_group)
+                // An aggregate's `order_by` is spelled one of two ways in SQL:
+                // `WITHIN GROUP (ORDER BY ..)` for ordered-set aggregates, and an
+                // `ORDER BY` clause inside the argument list for every other
+                // aggregate. Both map onto `params.order_by`.
+                let (args_to_use, within_group, clauses) = if order_by.is_empty() {
+                    (self.function_args_to_sql(args)?, vec![], vec![])
+                } else {
+                    let order_by_sql = order_by
+                        .iter()
+                        .map(|sort_expr| self.sort_to_sql(sort_expr))
+                        .collect::<Result<Vec<ast::OrderByExpr>>>()?;
+                    if agg.func.supports_within_group_clause() {
+                        // Ordered-set aggregates carry the ordered value as their
+                        // first argument, so skip it.
+                        (self.function_args_to_sql(&args[1..])?, order_by_sql, vec![])
                     } else {
-                        (self.function_args_to_sql(args)?, Vec::new())
-                    };
+                        (
+                            self.function_args_to_sql(args)?,
+                            vec![],
+                            vec![ast::FunctionArgumentClause::OrderBy(order_by_sql)],
+                        )
+                    }
+                };
 
                 let filter = match filter {
                     Some(filter) => Some(Box::new(self.expr_to_sql_inner(filter)?)),
@@ -567,10 +589,10 @@ impl Unparser<'_> {
                         duplicate_treatment: distinct
                             .then_some(DuplicateTreatment::Distinct),
                         args: args_to_use,
-                        clauses: vec![],
+                        clauses,
                     }),
                     filter,
-                    null_treatment: None,
+                    null_treatment: null_treatment.map(null_treatment_to_sql),
                     over: None,
                     within_group,
                     parameters: ast::FunctionArguments::None,
@@ -579,10 +601,7 @@ impl Unparser<'_> {
             }
             Expr::ScalarSubquery(subq) => {
                 let sub_statement = self.plan_to_sql_nested(subq.subquery.as_ref())?;
-                let sub_query = if let ast::Statement::Query(inner_query) = sub_statement
-                {
-                    inner_query
-                } else {
+                let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
                     );
@@ -590,13 +609,10 @@ impl Unparser<'_> {
                 Ok(ast::Expr::Subquery(sub_query))
             }
             Expr::InSubquery(insubq) => {
-                let inexpr = Box::new(self.expr_to_sql_inner(insubq.expr.as_ref())?);
+                let inexpr = Box::new(self.predicate_operand_to_sql(&insubq.expr)?);
                 let sub_statement =
                     self.plan_to_sql_nested(insubq.subquery.subquery.as_ref())?;
-                let sub_query = if let ast::Statement::Query(inner_query) = sub_statement
-                {
-                    inner_query
-                } else {
+                let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
                     );
@@ -608,13 +624,10 @@ impl Unparser<'_> {
                 })
             }
             Expr::SetComparison(set_cmp) => {
-                let left = Box::new(self.expr_to_sql_inner(set_cmp.expr.as_ref())?);
+                let left = Box::new(self.predicate_operand_to_sql(&set_cmp.expr)?);
                 let sub_statement =
                     self.plan_to_sql_nested(set_cmp.subquery.subquery.as_ref())?;
-                let sub_query = if let ast::Statement::Query(inner_query) = sub_statement
-                {
-                    inner_query
-                } else {
+                let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
                     );
@@ -637,10 +650,7 @@ impl Unparser<'_> {
             Expr::Exists(Exists { subquery, negated }) => {
                 let sub_statement =
                     self.exists_subquery_to_sql(subquery.subquery.as_ref())?;
-                let sub_query = if let ast::Statement::Query(inner_query) = sub_statement
-                {
-                    inner_query
-                } else {
+                let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
                     );
@@ -687,13 +697,7 @@ impl Unparser<'_> {
                     expr: Box::new(sql_parser_expr),
                 })
             }
-            Expr::Negative(expr) => {
-                let sql_parser_expr = self.expr_to_sql_inner(expr)?;
-                Ok(AstExpr::UnaryOp {
-                    op: UnaryOperator::Minus,
-                    expr: Box::new(sql_parser_expr),
-                })
-            }
+            Expr::Negative(expr) => Ok(negate(self.expr_to_sql_inner(expr)?)),
             Expr::ScalarVariable(_, ids) => {
                 assert_or_internal_err!(!ids.is_empty(), "Not a valid ScalarVariable");
 
@@ -725,7 +729,6 @@ impl Unparser<'_> {
                     kind: ast::CastKind::TryCast,
                     expr: Box::new(inner_expr),
                     data_type: self.arrow_dtype_to_ast_dtype(field)?,
-                    array: false,
                     format: None,
                 })
             }
@@ -866,23 +869,59 @@ impl Unparser<'_> {
             .iter()
             .map(|e| self.expr_to_sql_with_nesting(e))
             .collect::<Result<Vec<_>>>()?;
+        self.array_to_sql(args)
+    }
+
+    pub(super) fn array_to_sql(&self, elem: Vec<ast::Expr>) -> Result<ast::Expr> {
+        // A dialect that does not have the comparison says nothing about arrays.
+        let knows = |name| self.dialect.array_function_is_equivalent(name, &[]);
+        if elem.is_empty() && knows("array_eq_any") && !knows("make_array") {
+            return Err(array_origin::array_refusal(
+                ", or an empty array, which needs a type in this dialect",
+            ));
+        }
         Ok(ast::Expr::Array(Array {
-            elem: args,
+            elem,
             named: self.dialect.use_array_keyword_for_array_literals(),
         }))
     }
 
+    /// Writes `element = ANY(array)`.
+    pub(super) fn eq_any_to_sql(
+        &self,
+        array: &Expr,
+        element: &Expr,
+    ) -> Result<ast::Expr> {
+        // Recurse through the annotated entry point so the stack-growth
+        // protection engages on nested arguments; see issue #23056.
+        Ok(ast::Expr::AnyOp {
+            left: Box::new(predicate_operand(self.expr_to_sql_with_nesting(element)?)),
+            compare_op: BinaryOperator::Eq,
+            right: Box::new(self.expr_to_sql_with_nesting(array)?),
+            is_some: false,
+        })
+    }
+
+    /// Writes the array of an `UNNEST`. A NULL array has no rows, as `[]`, and `UNNEST`
+    /// does not accept a NULL without a type.
+    pub(super) fn unnest_array_to_sql(&self, array: &Expr) -> Result<ast::Expr> {
+        match array {
+            Expr::Literal(value, _) if value.is_null() && value.data_type().is_list() => {
+                self.array_to_sql(vec![])
+            }
+            Expr::Alias(alias) => self.unnest_array_to_sql(&alias.expr),
+            _ => self.expr_to_sql(array),
+        }
+    }
+
     fn scalar_value_list_to_sql(&self, array: &ArrayRef) -> Result<ast::Expr> {
-        let mut elem = Vec::new();
+        let mut elem = Vec::with_capacity(array.len());
         for i in 0..array.len() {
             let value = ScalarValue::try_from_array(&array, i)?;
             elem.push(self.scalar_to_sql(&value)?);
         }
 
-        Ok(ast::Expr::Array(Array {
-            elem,
-            named: self.dialect.use_array_keyword_for_array_literals(),
-        }))
+        self.array_to_sql(elem)
     }
 
     fn array_element_to_sql(&self, args: &[Expr]) -> Result<ast::Expr> {
@@ -894,7 +933,7 @@ impl Unparser<'_> {
         let array = self.expr_to_sql_with_nesting(&args[0])?;
         let index = self.expr_to_sql_with_nesting(&args[1])?;
         Ok(ast::Expr::CompoundFieldAccess {
-            root: Box::new(array),
+            root: Box::new(postfix_operand(array)),
             access_chain: vec![ast::AccessExpr::Subscript(Subscript::Index { index })],
         })
     }
@@ -909,15 +948,15 @@ impl Unparser<'_> {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|chunk| {
-                let key = match &chunk[0] {
+            .map(|[name, value]| {
+                let key = match name {
                     Expr::Literal(ScalarValue::Utf8(Some(s)), _) => self.new_ident_quoted_if_needs(s.to_string()),
-                    _ => return internal_err!("named_struct expects even arguments to be strings, but received: {:?}", &chunk[0])
+                    _ => return internal_err!("named_struct expects even arguments to be strings, but received: {name:?}")
                 };
 
                 Ok(ast::DictionaryField {
                     key,
-                    value: Box::new(self.expr_to_sql_with_nesting(&chunk[1])?),
+                    value: Box::new(self.expr_to_sql_with_nesting(value)?),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1047,9 +1086,15 @@ impl Unparser<'_> {
         }
 
         let nullness = ast::OrderByExpr {
-            expr: ast::Expr::IsNull(Box::new(self.expr_to_sql(&sort.expr)?)),
+            expr: ast::Expr::IsNull(Box::new(predicate_operand(
+                self.expr_to_sql(&sort.expr)?,
+            ))),
             options: OrderByOptions {
-                asc: Some(!sort.nulls_first),
+                sort: Some(if sort.nulls_first {
+                    ast::OrderBySort::Desc
+                } else {
+                    ast::OrderBySort::Asc
+                }),
                 nulls_first: None,
             },
             with_fill: None,
@@ -1057,7 +1102,7 @@ impl Unparser<'_> {
         let key = ast::OrderByExpr {
             expr: item.expr,
             options: OrderByOptions {
-                asc: item.options.asc,
+                sort: item.options.sort,
                 nulls_first: None,
             },
             with_fill: item.with_fill,
@@ -1082,7 +1127,11 @@ impl Unparser<'_> {
         Ok(ast::OrderByExpr {
             expr: sql_parser_expr,
             options: OrderByOptions {
-                asc: Some(*asc),
+                sort: Some(if *asc {
+                    ast::OrderBySort::Asc
+                } else {
+                    ast::OrderBySort::Desc
+                }),
                 nulls_first,
             },
             with_fill: None,
@@ -1359,11 +1408,7 @@ impl Unparser<'_> {
         rhs: ast::Expr,
         op: BinaryOperator,
     ) -> ast::Expr {
-        ast::Expr::BinaryOp {
-            left: Box::new(lhs),
-            op,
-            right: Box::new(rhs),
-        }
+        binary(lhs, op, rhs)
     }
 
     /// Given an expression of the form `((a + b) * (c * d))`,
@@ -1374,78 +1419,51 @@ impl Unparser<'_> {
     /// Also note that when fetching the precedence of a nested expression, we ignore other nested
     /// expressions, so precedence of expr `(a * (b + c))` equals `*` and not `+`.
     fn remove_unnecessary_nesting(
-        &self,
         expr: ast::Expr,
         left_op: &BinaryOperator,
         right_op: &BinaryOperator,
     ) -> ast::Expr {
         crate::stack::maybe_grow(|| match expr {
             ast::Expr::Nested(nested) => {
-                let surrounding_precedence = self
-                    .sql_op_precedence(left_op)
-                    .max(self.sql_op_precedence(right_op));
-
-                let inner_precedence = self.inner_precedence(&nested);
-
-                let not_associative =
-                    matches!(left_op, BinaryOperator::Minus | BinaryOperator::Divide);
-
-                if inner_precedence == surrounding_precedence && not_associative {
-                    ast::Expr::Nested(Box::new(
-                        self.remove_unnecessary_nesting(*nested, LOWEST, LOWEST),
-                    ))
-                } else if inner_precedence >= surrounding_precedence {
-                    self.remove_unnecessary_nesting(*nested, left_op, right_op)
+                if is_redundant_nesting(&nested, left_op, right_op) {
+                    Self::remove_unnecessary_nesting(*nested, left_op, right_op)
                 } else {
-                    ast::Expr::Nested(Box::new(
-                        self.remove_unnecessary_nesting(*nested, LOWEST, LOWEST),
-                    ))
+                    ast::Expr::Nested(Box::new(Self::remove_unnecessary_nesting(
+                        *nested, LOWEST, LOWEST,
+                    )))
                 }
             }
             ast::Expr::BinaryOp { left, op, right } => ast::Expr::BinaryOp {
-                left: Box::new(self.remove_unnecessary_nesting(*left, left_op, &op)),
-                right: Box::new(self.remove_unnecessary_nesting(*right, &op, right_op)),
+                left: Box::new(Self::remove_unnecessary_nesting(*left, left_op, &op)),
+                right: Box::new(Self::remove_unnecessary_nesting(*right, &op, right_op)),
                 op,
             },
             ast::Expr::IsTrue(expr) => ast::Expr::IsTrue(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             ast::Expr::IsNotTrue(expr) => ast::Expr::IsNotTrue(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             ast::Expr::IsFalse(expr) => ast::Expr::IsFalse(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             ast::Expr::IsNotFalse(expr) => ast::Expr::IsNotFalse(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             ast::Expr::IsNull(expr) => ast::Expr::IsNull(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             ast::Expr::IsNotNull(expr) => ast::Expr::IsNotNull(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             ast::Expr::IsUnknown(expr) => ast::Expr::IsUnknown(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             ast::Expr::IsNotUnknown(expr) => ast::Expr::IsNotUnknown(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
+                Self::remove_unnecessary_nesting(*expr, left_op, IS),
             )),
             _ => expr,
         })
-    }
-
-    fn inner_precedence(&self, expr: &ast::Expr) -> u8 {
-        match expr {
-            ast::Expr::Nested(_) | ast::Expr::Identifier(_) | ast::Expr::Value(_) => 100,
-            ast::Expr::BinaryOp { op, .. } => self.sql_op_precedence(op),
-            // Closest precedence we currently have to Between is PGLikeMatch
-            // (https://www.postgresql.org/docs/7.2/sql-precedence.html)
-            ast::Expr::Between { .. } => {
-                self.sql_op_precedence(&BinaryOperator::PGLikeMatch)
-            }
-            _ => 0,
-        }
     }
 
     pub(super) fn between_op_to_sql(
@@ -1460,61 +1478,6 @@ impl Unparser<'_> {
             negated,
             low: Box::new(low),
             high: Box::new(high),
-        }
-    }
-
-    fn sql_op_precedence(&self, op: &BinaryOperator) -> u8 {
-        match self.sql_to_op(op) {
-            Ok(op) => op.precedence(),
-            Err(_) => 0,
-        }
-    }
-
-    fn sql_to_op(&self, op: &BinaryOperator) -> Result<Operator> {
-        match op {
-            BinaryOperator::Eq => Ok(Operator::Eq),
-            BinaryOperator::NotEq => Ok(Operator::NotEq),
-            BinaryOperator::Lt => Ok(Operator::Lt),
-            BinaryOperator::LtEq => Ok(Operator::LtEq),
-            BinaryOperator::Gt => Ok(Operator::Gt),
-            BinaryOperator::GtEq => Ok(Operator::GtEq),
-            BinaryOperator::Plus => Ok(Operator::Plus),
-            BinaryOperator::Minus => Ok(Operator::Minus),
-            BinaryOperator::Multiply => Ok(Operator::Multiply),
-            BinaryOperator::Divide => Ok(Operator::Divide),
-            BinaryOperator::Modulo => Ok(Operator::Modulo),
-            BinaryOperator::And => Ok(Operator::And),
-            BinaryOperator::Or => Ok(Operator::Or),
-            BinaryOperator::PGRegexMatch => Ok(Operator::RegexMatch),
-            BinaryOperator::PGRegexIMatch => Ok(Operator::RegexIMatch),
-            BinaryOperator::PGRegexNotMatch => Ok(Operator::RegexNotMatch),
-            BinaryOperator::PGRegexNotIMatch => Ok(Operator::RegexNotIMatch),
-            BinaryOperator::PGILikeMatch => Ok(Operator::ILikeMatch),
-            BinaryOperator::PGNotLikeMatch => Ok(Operator::NotLikeMatch),
-            BinaryOperator::PGLikeMatch => Ok(Operator::LikeMatch),
-            BinaryOperator::PGNotILikeMatch => Ok(Operator::NotILikeMatch),
-            BinaryOperator::BitwiseAnd => Ok(Operator::BitwiseAnd),
-            BinaryOperator::BitwiseOr => Ok(Operator::BitwiseOr),
-            BinaryOperator::BitwiseXor => Ok(Operator::BitwiseXor),
-            BinaryOperator::PGBitwiseShiftRight => Ok(Operator::BitwiseShiftRight),
-            BinaryOperator::PGBitwiseShiftLeft => Ok(Operator::BitwiseShiftLeft),
-            BinaryOperator::StringConcat => Ok(Operator::StringConcat),
-            BinaryOperator::AtArrow => Ok(Operator::AtArrow),
-            BinaryOperator::ArrowAt => Ok(Operator::ArrowAt),
-            BinaryOperator::Arrow => Ok(Operator::Arrow),
-            BinaryOperator::LongArrow => Ok(Operator::LongArrow),
-            BinaryOperator::HashArrow => Ok(Operator::HashArrow),
-            BinaryOperator::HashLongArrow => Ok(Operator::HashLongArrow),
-            BinaryOperator::AtAt => Ok(Operator::AtAt),
-            BinaryOperator::DuckIntegerDivide | BinaryOperator::MyIntegerDivide => {
-                Ok(Operator::IntegerDivide)
-            }
-            BinaryOperator::HashMinus => Ok(Operator::HashMinus),
-            BinaryOperator::AtQuestion => Ok(Operator::AtQuestion),
-            BinaryOperator::Question => Ok(Operator::Question),
-            BinaryOperator::QuestionAnd => Ok(Operator::QuestionAnd),
-            BinaryOperator::QuestionPipe => Ok(Operator::QuestionPipe),
-            _ => not_impl_err!("unsupported operation: {op:?}"),
         }
     }
 
@@ -1663,19 +1626,16 @@ impl Unparser<'_> {
     fn handle_timestamp<T: ArrowTemporalType>(
         &self,
         v: &ScalarValue,
-        tz: &Option<Arc<str>>,
+        tz: Option<&Arc<str>>,
     ) -> Result<ast::Expr>
     where
         i64: From<T::Native>,
     {
-        let time_unit = match T::DATA_TYPE {
-            DataType::Timestamp(unit, _) => unit,
-            _ => {
-                return Err(internal_datafusion_err!(
-                    "Expected Timestamp, got {:?}",
-                    T::DATA_TYPE
-                ));
-            }
+        let DataType::Timestamp(time_unit, _) = T::DATA_TYPE else {
+            return Err(internal_datafusion_err!(
+                "Expected Timestamp, got {:?}",
+                T::DATA_TYPE
+            ));
         };
 
         let ts = if let Some(tz) = tz {
@@ -1713,8 +1673,9 @@ impl Unparser<'_> {
         Ok(ast::Expr::Cast {
             kind: ast::CastKind::Cast,
             expr: Box::new(ast::Expr::value(SingleQuotedString(ts))),
-            data_type: self.dialect.timestamp_literal_cast_dtype(&time_unit, tz),
-            array: false,
+            data_type: self
+                .dialect
+                .timestamp_literal_cast_dtype(&time_unit, &tz.cloned()),
             format: None,
         })
     }
@@ -1737,7 +1698,6 @@ impl Unparser<'_> {
             kind: ast::CastKind::Cast,
             expr: Box::new(ast::Expr::value(SingleQuotedString(time))),
             data_type: ast::DataType::Time(None, TimezoneInfo::None),
-            array: false,
             format: None,
         })
     }
@@ -1838,7 +1798,6 @@ impl Unparser<'_> {
                     kind: ast::CastKind::Cast,
                     expr: Box::new(inner_expr),
                     data_type: self.arrow_dtype_to_ast_dtype(field)?,
-                    array: false,
                     format: None,
                 }),
             },
@@ -1846,7 +1805,6 @@ impl Unparser<'_> {
                 kind: ast::CastKind::Cast,
                 expr: Box::new(inner_expr),
                 data_type: self.arrow_dtype_to_ast_dtype(field)?,
-                array: false,
                 format: None,
             }),
         }
@@ -1855,12 +1813,13 @@ impl Unparser<'_> {
     /// The `ESCAPE` character of a `LIKE`, written the way the dialect writes a
     /// string literal, so that `ESCAPE '\'` stays one literal in an engine that
     /// reads `\` as an escape.
-    fn escape_char_to_sql(&self, c: char) -> ValueWithSpan {
+    fn escape_char_to_sql(&self, c: char) -> Box<ast::Expr> {
         let c = c.to_string();
-        match self.dialect.string_literal_to_sql(&c) {
-            Some(ast::Expr::Value(value)) => value,
-            _ => SingleQuotedString(c).into(),
-        }
+        Box::new(
+            self.dialect
+                .string_literal_to_sql(&c)
+                .unwrap_or_else(|| ast::Expr::value(SingleQuotedString(c))),
+        )
     }
 
     /// DataFusion ScalarValues sometimes require a ast::Expr to construct.
@@ -1992,6 +1951,19 @@ impl Unparser<'_> {
             | ScalarValue::BinaryView(None)
             | ScalarValue::FixedSizeBinary(_, None)
             | ScalarValue::LargeBinary(None) => Ok(ast::Expr::value(ast::Value::Null)),
+            // The values of a NULL list are empty, so it would be written as `[]`. That is
+            // right only in an `UNNEST`, see `unnest_array_to_sql`.
+            ScalarValue::FixedSizeList(_)
+            | ScalarValue::List(_)
+            | ScalarValue::LargeList(_)
+            | ScalarValue::ListView(_)
+            | ScalarValue::LargeListView(_)
+            | ScalarValue::Struct(_)
+            | ScalarValue::Map(_)
+                if v.is_null() =>
+            {
+                Ok(ast::Expr::value(ast::Value::Null))
+            }
             ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::List(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(a.values()),
@@ -2023,7 +1995,6 @@ impl Unparser<'_> {
                         date.to_string(),
                     ))),
                     data_type: self.dialect.date32_cast_dtype(),
-                    array: false,
                     format: None,
                 })
             }
@@ -2047,7 +2018,6 @@ impl Unparser<'_> {
                         datetime.to_string(),
                     ))),
                     data_type: self.ast_type_for_date64_in_cast(),
-                    array: false,
                     format: None,
                 })
             }
@@ -2073,25 +2043,25 @@ impl Unparser<'_> {
             }
             ScalarValue::Time64Nanosecond(None) => Ok(ast::Expr::value(ast::Value::Null)),
             ScalarValue::TimestampSecond(Some(_ts), tz) => {
-                self.handle_timestamp::<TimestampSecondType>(v, tz)
+                self.handle_timestamp::<TimestampSecondType>(v, tz.as_ref())
             }
             ScalarValue::TimestampSecond(None, _) => {
                 Ok(ast::Expr::value(ast::Value::Null))
             }
             ScalarValue::TimestampMillisecond(Some(_ts), tz) => {
-                self.handle_timestamp::<TimestampMillisecondType>(v, tz)
+                self.handle_timestamp::<TimestampMillisecondType>(v, tz.as_ref())
             }
             ScalarValue::TimestampMillisecond(None, _) => {
                 Ok(ast::Expr::value(ast::Value::Null))
             }
             ScalarValue::TimestampMicrosecond(Some(_ts), tz) => {
-                self.handle_timestamp::<TimestampMicrosecondType>(v, tz)
+                self.handle_timestamp::<TimestampMicrosecondType>(v, tz.as_ref())
             }
             ScalarValue::TimestampMicrosecond(None, _) => {
                 Ok(ast::Expr::value(ast::Value::Null))
             }
             ScalarValue::TimestampNanosecond(Some(_ts), tz) => {
-                self.handle_timestamp::<TimestampNanosecondType>(v, tz)
+                self.handle_timestamp::<TimestampNanosecondType>(v, tz.as_ref())
             }
             ScalarValue::TimestampNanosecond(None, _) => {
                 Ok(ast::Expr::value(ast::Value::Null))
@@ -2388,7 +2358,8 @@ impl Unparser<'_> {
     /// Converts an UNNEST operation to an AST expression by wrapping it as a function call,
     /// since there is no direct representation for UNNEST in the AST.
     fn unnest_to_sql(&self, unnest: &Unnest) -> Result<ast::Expr> {
-        let args = self.function_args_to_sql(std::slice::from_ref(&unnest.expr))?;
+        let array = self.unnest_array_to_sql(&unnest.expr)?;
+        let args = vec![ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(array))];
 
         Ok(ast::Expr::Function(Function {
             name: ObjectName::from(vec![Ident {
@@ -2634,7 +2605,7 @@ mod tests {
     use std::ops::{Add, Sub};
     use std::{sync::Arc, vec};
 
-    use crate::unparser::dialect::{MySqlDialect, SqliteDialect};
+    use crate::unparser::dialect::{MySqlDialect, SnowflakeDialect, SqliteDialect};
     use arrow::array::{LargeListArray, LargeListViewArray, ListArray, ListViewArray};
     use arrow::datatypes::{DataType::Int8, Field, Int32Type, Schema, TimeUnit};
     use ast::ObjectName;
@@ -2654,7 +2625,9 @@ mod tests {
     use datafusion_functions::expr_fn::{get_field, named_struct};
     use datafusion_functions_aggregate::count::count_udaf;
     use datafusion_functions_aggregate::expr_fn::sum;
-    use datafusion_functions_nested::expr_fn::{array_element, array_has, make_array};
+    use datafusion_functions_nested::expr_fn::{
+        array_element, array_eq_any, array_has, make_array,
+    };
     use datafusion_functions_nested::map::map;
     use datafusion_functions_window::rank::rank_udwf;
     use datafusion_functions_window::row_number::row_number_udwf;
@@ -2663,7 +2636,7 @@ mod tests {
     use crate::unparser::dialect::{
         BigQueryDialect, CharacterLengthStyle, CustomDialect, CustomDialectBuilder,
         DateFieldExtractStyle, DefaultDialect, Dialect, DuckDBDialect, PostgreSqlDialect,
-        ScalarFnToSqlHandler, SnowflakeDialect, TimezoneCastStyle,
+        ScalarFnToSqlHandler, TimezoneCastStyle,
     };
 
     use super::*;
@@ -3193,6 +3166,16 @@ mod tests {
                     None,
                 ),
                 "[1, 2, 3]",
+            ),
+            (
+                Expr::Literal(
+                    ScalarValue::List(Arc::new(ListArray::new_null(
+                        Arc::new(Field::new_list_field(DataType::Int32, true)),
+                        1,
+                    ))),
+                    None,
+                ),
+                "NULL",
             ),
             (
                 Expr::Literal(
@@ -3953,10 +3936,16 @@ mod tests {
                 "EXTRACT(MONTH FROM x)",
             ),
             (
+                DateFieldExtractStyle::Extract,
+                "MONS",
+                "EXTRACT(MONTH FROM x)",
+            ),
+            (
                 DateFieldExtractStyle::Strftime,
                 "MONTH",
                 "strftime('%m', x)",
             ),
+            (DateFieldExtractStyle::Strftime, "YRS", "strftime('%Y', x)"),
             (
                 DateFieldExtractStyle::DatePart,
                 "DAY",
@@ -4082,22 +4071,87 @@ mod tests {
             )
             .build();
 
-        for (dialect, identifier) in [
-            (&default_dialect, "TIMESTAMP"),
-            (&mysql_dialect, "DATETIME"),
+        let timestamp = ScalarValue::TimestampMillisecond(Some(1738285549123), None);
+        let timestamp_with_tz =
+            ScalarValue::TimestampMillisecond(Some(1738285549123), Some("+08:00".into()));
+
+        for (dialect, scalar, expected) in [
+            (
+                &default_dialect,
+                &timestamp,
+                "CAST('2025-01-31 01:05:49.123' AS TIMESTAMP)",
+            ),
+            (
+                &default_dialect,
+                &timestamp_with_tz,
+                "CAST('2025-01-31T09:05:49.123+08:00' AS TIMESTAMP)",
+            ),
+            (
+                &mysql_dialect,
+                &timestamp,
+                "CAST('2025-01-31 01:05:49.123' AS DATETIME)",
+            ),
+            (
+                &mysql_dialect,
+                &timestamp_with_tz,
+                "CAST('2025-01-31T09:05:49.123+08:00' AS DATETIME)",
+            ),
         ] {
             let unparser = Unparser::new(dialect);
-            let expr = Expr::Literal(
-                ScalarValue::TimestampMillisecond(Some(1738285549123), None),
-                None,
-            );
+            let expr = Expr::Literal(scalar.clone(), None);
             let ast = unparser.expr_to_sql(&expr)?;
 
             let actual = format!("{ast}");
-            let expected = format!(r#"CAST('2025-01-31 01:05:49.123' AS {identifier})"#);
 
             assert_eq!(actual, expected);
         }
+        Ok(())
+    }
+
+    // MySQL `DATETIME` without precision is `DATETIME(0)` and rounds the
+    // literal to whole seconds, which breaks equality and keyset seeks on
+    // sub-second timestamps. The MySQL dialect must carry the unit's precision.
+    #[test]
+    fn mysql_timestamp_cast_keeps_fractional_precision() -> Result<()> {
+        let unparser = Unparser::new(&MySqlDialect {});
+
+        for (scalar, expected) in [
+            (
+                ScalarValue::TimestampSecond(Some(1789980940), None),
+                "CAST('2026-09-21 08:55:40' AS DATETIME)",
+            ),
+            (
+                ScalarValue::TimestampMillisecond(Some(1789980940006), None),
+                "CAST('2026-09-21 08:55:40.006' AS DATETIME(3))",
+            ),
+            (
+                ScalarValue::TimestampMicrosecond(Some(1789980940006000), None),
+                "CAST('2026-09-21 08:55:40.006' AS DATETIME(6))",
+            ),
+            (
+                ScalarValue::TimestampNanosecond(Some(1789980940006000000), None),
+                "CAST('2026-09-21 08:55:40.006' AS DATETIME(6))",
+            ),
+        ] {
+            let ast = unparser.expr_to_sql(&Expr::Literal(scalar, None))?;
+            assert_eq!(format!("{ast}"), expected);
+        }
+
+        let expr = Expr::Cast(Cast::new(
+            Box::new(col("a")),
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+        ));
+        let ast = unparser.expr_to_sql(&expr)?;
+        assert_eq!(format!("{ast}"), "CAST(`a` AS DATETIME(6))");
+        Ok(())
+    }
+
+    #[test]
+    fn mysql_int8_cast_uses_signed() -> Result<()> {
+        let unparser = Unparser::new(&MySqlDialect {});
+        let expr = Expr::Cast(Cast::new(Box::new(col("a")), Int8));
+        let ast = unparser.expr_to_sql(&expr)?;
+        assert_eq!(format!("{ast}"), "CAST(`a` AS SIGNED)");
         Ok(())
     }
 
@@ -4492,20 +4546,145 @@ mod tests {
     }
 
     #[test]
-    fn test_postgres_array_has_to_any() -> Result<()> {
+    fn test_postgres_array_has() -> Result<()> {
         let default_dialect: Arc<dyn Dialect> = Arc::new(DefaultDialect {});
         let postgres_dialect: Arc<dyn Dialect> = Arc::new(PostgreSqlDialect {});
-        let expr = array_has(col("items"), lit(1));
+        let has = array_has(col("items"), lit(1));
+        let any = array_eq_any(col("items"), lit(1));
 
-        for (dialect, expected) in [
-            (default_dialect, "array_has(\"items\", 1)"),
-            (postgres_dialect, "1 = ANY(\"items\")"),
+        for (dialect, expr, expected) in [
+            (&default_dialect, has.clone(), r#"array_has("items", 1)"#),
+            (
+                &postgres_dialect,
+                has,
+                r#"(cardinality(array_positions("items", 1)) > 0)"#,
+            ),
+            (
+                &postgres_dialect,
+                array_has(col("items"), col("a")),
+                r#"CASE WHEN "a" IS NOT NULL THEN cardinality(array_positions("items", "a")) > 0 END"#,
+            ),
+            // The first use of a parameter gives it its type.
+            (
+                &postgres_dialect,
+                array_has(col("items"), placeholder("$1")),
+                r#"CASE WHEN array_positions("items", $1) IS NOT NULL AND $1 IS NOT NULL THEN cardinality(array_positions("items", $1)) > 0 END"#,
+            ),
+            (&default_dialect, any.clone(), r#"1 = ANY("items")"#),
+            (&postgres_dialect, any, r#"1 = ANY("items")"#),
         ] {
             let unparser = Unparser::new(dialect.as_ref());
             let actual = format!("{}", unparser.expr_to_sql(&expr)?);
             assert_eq!(actual, expected);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn operands_keep_the_parentheses_that_some_engine_needs() -> Result<()> {
+        let default: Arc<dyn Dialect> = Arc::new(DefaultDialect {});
+        let postgres: Arc<dyn Dialect> = Arc::new(PostgreSqlDialect {});
+        let mysql: Arc<dyn Dialect> = Arc::new(MySqlDialect {});
+        let duckdb: Arc<dyn Dialect> = Arc::new(DuckDBDialect::new());
+        let binary_op = |l: Expr, op: Operator, r: Expr| {
+            Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))
+        };
+        let schema = Arc::new(datafusion_common::DFSchema::try_from(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]))?);
+        for (dialect, expr, plain, pretty) in [
+            (
+                &postgres,
+                array_eq_any(col("items"), !col("a")),
+                r#"(NOT ("a")) = ANY("items")"#,
+                r#"(NOT ("a")) = ANY("items")"#,
+            ),
+            (
+                &postgres,
+                array_eq_any(col("items"), col("a").eq(col("b"))),
+                r#"("a" = "b") = ANY("items")"#,
+                r#"("a" = "b") = ANY("items")"#,
+            ),
+            (
+                &default,
+                Expr::Negative(Box::new(lit(-5))),
+                "-(-5)",
+                "-(-5)",
+            ),
+            (
+                &default,
+                Expr::Negative(Box::new(Expr::Negative(Box::new(col("a"))))),
+                "-(-a)",
+                "-(-a)",
+            ),
+            // SQLite reads `a || b + c` as `(a || b) + c`.
+            (
+                &default,
+                binary_op(col("a"), Operator::StringConcat, col("b") + col("c")),
+                "(a || (b + c))",
+                "(a || (b + c))",
+            ),
+            // DuckDB reads `a -> b = c` as `a -> (b = c)`.
+            (
+                &duckdb,
+                binary_op(col("a"), Operator::Arrow, col("b")).eq(col("c")),
+                r#"(("a" -> "b") = "c")"#,
+                r#"("a" -> "b") = "c""#,
+            ),
+            (
+                &duckdb,
+                binary_op(col("a") + col("b"), Operator::IntegerDivide, lit(2)),
+                r#"(("a" + "b") // 2)"#,
+                r#"("a" + "b") // 2"#,
+            ),
+            // DuckDB reads `a OR b -> c` as `(a OR b) -> c`.
+            (
+                &duckdb,
+                col("a").or(binary_op(col("b"), Operator::Arrow, col("c"))),
+                r#"("a" OR ("b" -> "c"))"#,
+                r#""a" OR ("b" -> "c")"#,
+            ),
+            (
+                &duckdb,
+                binary_op(col("b"), Operator::LongArrow, col("c")).and(col("a")),
+                r#"(("b" ->> "c") AND "a")"#,
+                r#"("b" ->> "c") AND "a""#,
+            ),
+            // Three-valued AND and OR are associative, arithmetic is not.
+            (
+                &default,
+                col("a").and(col("b").and(col("c"))),
+                "(a AND (b AND c))",
+                "a AND b AND c",
+            ),
+            (
+                &default,
+                (col("a") + (col("b") + col("c"))) * (col("d") * col("e")),
+                "((a + (b + c)) * (d * e))",
+                "(a + (b + c)) * (d * e)",
+            ),
+            (
+                &mysql,
+                binary_op(col("a") + col("b"), Operator::Divide, lit(2_i64)),
+                "((`a` + `b`) DIV 2)",
+                "(`a` + `b`) DIV 2",
+            ),
+            (
+                &default,
+                (!col("a")).like(col("b").eq(col("c"))),
+                "(NOT (a)) LIKE (b = c)",
+                "(NOT (a)) LIKE (b = c)",
+            ),
+        ] {
+            for (is_pretty, expected) in [(false, plain), (true, pretty)] {
+                let unparser = Unparser::new(dialect.as_ref())
+                    .with_pretty(is_pretty)
+                    .with_schema(Arc::clone(&schema));
+                assert_eq!(unparser.expr_to_sql(&expr)?.to_string(), expected);
+            }
+        }
         Ok(())
     }
 
@@ -4536,7 +4715,7 @@ mod tests {
             .spawn(|| {
                 // 1. Linear chain through a dialect scalar-function override:
                 //    array_has(array_has(... array_has(col, 'x') ...), 'x').
-                //    PostgreSqlDialect unparses array_has via array_has_to_sql_any,
+                //    PostgreSqlDialect unparses array_has via array_has_to_sql,
                 //    which recurses back into the unparser for each argument.
                 let mut nested_fn: Expr = col("c");
                 for _ in 0..DEPTH {
@@ -4567,6 +4746,29 @@ mod tests {
                     .expect(
                         "deeply nested binary expression should unparse in pretty mode",
                     );
+
+                // 4. An operator the dialect writes as a function: in a chain on
+                //    either side, and once over a chain it does not rewrite.
+                let duckdb = DuckDBDialect::new();
+                let binary = datafusion_expr::binary_expr;
+                for op in [Operator::BitwiseXor, Operator::RegexNotIMatch] {
+                    let mut on_the_left = col("c");
+                    let mut on_the_right = col("c");
+                    let mut below = col("c");
+                    for _ in 0..DEPTH {
+                        on_the_left = binary(on_the_left, op, lit(1));
+                        on_the_right = binary(lit(1), op, on_the_right);
+                        below = below + lit(1);
+                    }
+                    for expr in [on_the_left, on_the_right, binary(below, op, lit(1))] {
+                        for pretty in [false, true] {
+                            Unparser::new(&duckdb)
+                                .with_pretty(pretty)
+                                .expr_to_sql(&expr)
+                                .expect("deeply nested operator should unparse");
+                        }
+                    }
+                }
             })
             .unwrap();
 
@@ -4614,6 +4816,28 @@ mod tests {
     }
 
     #[test]
+    fn case_propagates_operand_and_else_errors() {
+        let unsupported = Expr::Literal(ScalarValue::DurationSecond(Some(1)), None);
+        let expressions = [
+            Expr::Case(Case::new(
+                Some(Box::new(unsupported.clone())),
+                vec![(Box::new(lit(1)), Box::new(lit(2)))],
+                None,
+            )),
+            Expr::Case(Case::new(
+                None,
+                vec![(Box::new(lit(true)), Box::new(lit(1)))],
+                Some(Box::new(unsupported)),
+            )),
+        ];
+
+        for expr in expressions {
+            let error = expr_to_sql(&expr).expect_err("unsupported CASE child");
+            assert!(error.to_string().contains("Unsupported scalar"));
+        }
+    }
+
+    #[test]
     fn test_window_func_support_window_frame() -> Result<()> {
         let default_dialect: Arc<dyn Dialect> =
             Arc::new(CustomDialectBuilder::new().build());
@@ -4657,7 +4881,7 @@ mod tests {
         ] {
             let unparser = Unparser::new(dialect.as_ref());
             let expr = Expr::ScalarFunction(ScalarFunction {
-                func: Arc::new(ScalarUDF::from(FromUnixtimeFunc::new())),
+                func: Arc::new(ScalarUDF::from(FromUnixtimeFunc::default())),
                 args: vec![col("date_col")],
             });
 
@@ -4920,6 +5144,7 @@ mod tests {
 
         let duckdb_dialect: Arc<dyn Dialect> = Arc::new(DuckDBDialect::new());
         let bigquery_dialect: Arc<dyn Dialect> = Arc::new(BigQueryDialect::new());
+        let snowflake_dialect: Arc<dyn Dialect> = Arc::new(SnowflakeDialect::new());
 
         for (dialect, scalar, expected) in [
             (
@@ -4954,7 +5179,7 @@ mod tests {
             (
                 Arc::clone(&duckdb_dialect),
                 ScalarValue::TimestampSecond(Some(1757934000), Some("+00:00".into())),
-                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (
                 Arc::clone(&duckdb_dialect),
@@ -4962,7 +5187,7 @@ mod tests {
                     Some(1757934000123),
                     Some("+01:00".into()),
                 ),
-                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
+                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (
                 Arc::clone(&duckdb_dialect),
@@ -4970,7 +5195,7 @@ mod tests {
                     Some(1757934000123456),
                     Some("-01:00".into()),
                 ),
-                "CAST('2025-09-15T10:00:00.123456-01:00' AS TIMESTAMP)",
+                "CAST('2025-09-15T10:00:00.123456-01:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (
                 Arc::clone(&duckdb_dialect),
@@ -4978,7 +5203,7 @@ mod tests {
                     Some(1757934000123456789),
                     Some("+00:00".into()),
                 ),
-                "CAST('2025-09-15T11:00:00.123456789+00:00' AS TIMESTAMP)",
+                "CAST('2025-09-15T11:00:00.123456789+00:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (
                 Arc::clone(&bigquery_dialect),
@@ -5011,11 +5236,77 @@ mod tests {
                 ),
                 "CAST('2025-09-15T11:00:00.123456+00:00' AS TIMESTAMP)",
             ),
+            (
+                Arc::clone(&snowflake_dialect),
+                ScalarValue::TimestampMillisecond(
+                    Some(1757934000123),
+                    Some("+01:00".into()),
+                ),
+                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP WITH TIME ZONE)",
+            ),
         ] {
             let unparser = Unparser::new(dialect.as_ref());
 
             let expr = Expr::Literal(scalar, None);
 
+            let actual = format!("{}", unparser.expr_to_sql(&expr)?);
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_timestamp_literal_passes_tz_to_dialect() -> Result<()> {
+        // Puts the time zone it receives into the cast type, so the generated
+        // SQL shows which zone the unparser passed to the dialect.
+        struct TzEchoDialect;
+
+        impl Dialect for TzEchoDialect {
+            fn identifier_quote_style(&self, _identifier: &str) -> Option<char> {
+                None
+            }
+
+            fn timestamp_cast_dtype(
+                &self,
+                _time_unit: &TimeUnit,
+                tz: &Option<Arc<str>>,
+            ) -> ast::DataType {
+                match tz {
+                    Some(tz) => ast::DataType::Custom(
+                        ObjectName::from(vec![Ident::new("TIMESTAMPTZ")]),
+                        vec![tz.to_string()],
+                    ),
+                    None => ast::DataType::Timestamp(None, TimezoneInfo::None),
+                }
+            }
+
+            fn timestamp_literal_cast_dtype(
+                &self,
+                time_unit: &TimeUnit,
+                tz: &Option<Arc<str>>,
+            ) -> ast::DataType {
+                self.timestamp_cast_dtype(time_unit, tz)
+            }
+        }
+
+        let unparser = Unparser::new(&TzEchoDialect);
+
+        let literal = Expr::Literal(
+            ScalarValue::TimestampSecond(Some(1704078000), Some("Asia/Tokyo".into())),
+            None,
+        );
+        let cast_expr = cast(
+            col("a"),
+            DataType::Timestamp(TimeUnit::Second, Some("Asia/Tokyo".into())),
+        );
+
+        for (expr, expected) in [
+            (
+                literal,
+                "CAST('2024-01-01T12:00:00+09:00' AS TIMESTAMPTZ(Asia/Tokyo))",
+            ),
+            (cast_expr, "a AT TIME ZONE 'Asia/Tokyo'"),
+        ] {
             let actual = format!("{}", unparser.expr_to_sql(&expr)?);
             assert_eq!(actual, expected);
         }
@@ -5096,6 +5387,63 @@ mod tests {
         assert_eq!(sql, "(c1 IS NOT DISTINCT FROM true)");
         let sql = mysql_unparser.expr_to_sql(&expr).unwrap().to_string();
         assert_eq!(sql, "(`c1` <=> true)");
+    }
+
+    /// In DuckDB `2 ^ 3` is 8.0 and `'abc' ~ 'ab'` is false. DataFusion gives 1 and
+    /// true, which are DuckDB's `xor(2, 3)` and `regexp_matches('abc', 'ab')`.
+    #[test]
+    fn test_duckdb_xor_and_regex_operators() -> Result<()> {
+        let binary = |op| datafusion_expr::binary_expr(col("a"), op, col("b"));
+        let duckdb = DuckDBDialect::new();
+        for (op, in_duckdb, by_default) in [
+            (Operator::BitwiseXor, r#"xor("a", "b")"#, "(a ^ b)"),
+            (
+                Operator::RegexMatch,
+                r#"regexp_matches("a", "b")"#,
+                "(a ~ b)",
+            ),
+            (
+                Operator::RegexIMatch,
+                r#"regexp_matches("a", "b", 'i')"#,
+                "(a ~* b)",
+            ),
+            (
+                Operator::RegexNotMatch,
+                r#"(NOT regexp_matches("a", "b"))"#,
+                "(a !~ b)",
+            ),
+            (
+                Operator::RegexNotIMatch,
+                r#"(NOT regexp_matches("a", "b", 'i'))"#,
+                "(a !~* b)",
+            ),
+        ] {
+            let sql = Unparser::new(&duckdb).expr_to_sql(&binary(op))?;
+            assert_eq!(sql.to_string(), in_duckdb);
+            assert_eq!(expr_to_sql(&binary(op))?.to_string(), by_default);
+        }
+
+        // Pretty SQL keeps the grouping of the operands and of the negation.
+        let unparser = Unparser::new(&duckdb).with_pretty(true);
+        let nested = datafusion_expr::binary_expr(
+            datafusion_expr::binary_expr(
+                col("a"),
+                Operator::BitwiseXor,
+                col("b") + col("c"),
+            ),
+            Operator::Multiply,
+            col("d"),
+        );
+        assert_eq!(
+            unparser.expr_to_sql(&nested)?.to_string(),
+            r#"xor("a", ("b" + "c")) * "d""#
+        );
+        let negated = binary(Operator::RegexNotMatch).eq(col("c"));
+        assert_eq!(
+            unparser.expr_to_sql(&negated)?.to_string(),
+            r#"(NOT regexp_matches("a", "b")) = "c""#
+        );
+        Ok(())
     }
 
     /// MySQL reads `||` as logical `OR` under its default `sql_mode`, so `||`
@@ -5445,6 +5793,140 @@ mod tests {
             let sql = format!("{}", unparser.expr_to_sql(&expr)?);
             assert_eq!(sql, format!("\"a\" AT TIME ZONE '{tz}'"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_random_function() -> Result<()> {
+        let duckdb_dialect = DuckDBDialect::new();
+        let dialects = vec![
+            (Unparser::new(&DefaultDialect {}), "random()"),
+            (Unparser::new(&PostgreSqlDialect {}), "random()"),
+            (Unparser::new(&duckdb_dialect), "random()"),
+            (Unparser::new(&MySqlDialect {}), "rand()"),
+            (Unparser::new(&SqliteDialect {}), "random()"),
+            (Unparser::new(&BigQueryDialect {}), "rand()"),
+            (Unparser::new(&SnowflakeDialect {}), "random()"),
+        ];
+
+        let expr = Expr::ScalarFunction(ScalarFunction {
+            func: Arc::new(ScalarUDF::from(
+                datafusion_functions::math::random::RandomFunc::new(),
+            )),
+            args: vec![],
+        });
+
+        for (unparser, result) in dialects {
+            assert_eq!(unparser.expr_to_sql(&expr)?.to_string(), result);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_unparse_null_treatment_window_and_aggregate() -> Result<()> {
+        use datafusion_expr::expr::NullTreatment;
+        use datafusion_functions_aggregate::first_last::first_value_udaf;
+        use datafusion_functions_window::nth_value::first_value_udwf;
+
+        // Window function with IgnoreNulls
+        let window_ignore = Expr::from(WindowFunction {
+            fun: WindowFunctionDefinition::WindowUDF(first_value_udwf()),
+            params: WindowFunctionParams {
+                args: vec![col("a")],
+                partition_by: vec![],
+                order_by: vec![Sort::new(col("b"), true, true)],
+                window_frame: WindowFrame::new(None),
+                null_treatment: Some(NullTreatment::IgnoreNulls),
+                distinct: false,
+                filter: None,
+            },
+        });
+
+        // Window function with RespectNulls
+        let window_respect = Expr::from(WindowFunction {
+            fun: WindowFunctionDefinition::WindowUDF(first_value_udwf()),
+            params: WindowFunctionParams {
+                args: vec![col("a")],
+                partition_by: vec![],
+                order_by: vec![Sort::new(col("b"), true, true)],
+                window_frame: WindowFrame::new(None),
+                null_treatment: Some(NullTreatment::RespectNulls),
+                distinct: false,
+                filter: None,
+            },
+        });
+
+        // Window function with None (Control)
+        let window_none = Expr::from(WindowFunction {
+            fun: WindowFunctionDefinition::WindowUDF(first_value_udwf()),
+            params: WindowFunctionParams {
+                args: vec![col("a")],
+                partition_by: vec![],
+                order_by: vec![Sort::new(col("b"), true, true)],
+                window_frame: WindowFrame::new(None),
+                null_treatment: None,
+                distinct: false,
+                filter: None,
+            },
+        });
+
+        // Aggregate function with IgnoreNulls
+        let agg_ignore =
+            Expr::AggregateFunction(datafusion_expr::expr::AggregateFunction::new_udf(
+                first_value_udaf(),
+                vec![col("a")],
+                false,
+                None,
+                vec![],
+                Some(NullTreatment::IgnoreNulls),
+            ));
+
+        // Aggregate function with RespectNulls
+        let agg_respect =
+            Expr::AggregateFunction(datafusion_expr::expr::AggregateFunction::new_udf(
+                first_value_udaf(),
+                vec![col("a")],
+                false,
+                None,
+                vec![],
+                Some(NullTreatment::RespectNulls),
+            ));
+
+        // Aggregate function with None (Control)
+        let agg_none =
+            Expr::AggregateFunction(datafusion_expr::expr::AggregateFunction::new_udf(
+                first_value_udaf(),
+                vec![col("a")],
+                false,
+                None,
+                vec![],
+                None,
+            ));
+
+        let actual_window_ignore = expr_to_sql(&window_ignore)?.to_string();
+        let actual_window_respect = expr_to_sql(&window_respect)?.to_string();
+        let actual_window_none = expr_to_sql(&window_none)?.to_string();
+        let actual_agg_ignore = expr_to_sql(&agg_ignore)?.to_string();
+        let actual_agg_respect = expr_to_sql(&agg_respect)?.to_string();
+        let actual_agg_none = expr_to_sql(&agg_none)?.to_string();
+
+        assert_eq!(
+            actual_window_ignore,
+            "first_value(a) IGNORE NULLS OVER (ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+        );
+        assert_eq!(
+            actual_window_respect,
+            "first_value(a) RESPECT NULLS OVER (ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+        );
+        assert_eq!(
+            actual_window_none,
+            "first_value(a) OVER (ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+        );
+        assert_eq!(actual_agg_ignore, "first_value(a) IGNORE NULLS");
+        assert_eq!(actual_agg_respect, "first_value(a) RESPECT NULLS");
+        assert_eq!(actual_agg_none, "first_value(a)");
+
         Ok(())
     }
 }

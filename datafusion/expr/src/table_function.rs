@@ -39,6 +39,8 @@ pub struct BoundTableFunction {
     pub source: Arc<dyn TableFunctionSource>,
     /// Runtime arguments in the order requested by the function.
     pub arguments: Vec<Expr>,
+    /// Whether the function itself is volatile, whatever its arguments are.
+    pub is_volatile: bool,
 }
 
 /// Applies one bound function to the rows of its child.
@@ -169,6 +171,7 @@ impl UserDefinedLogicalNodeCore for TableFunctionApply {
             input: Arc::new(input),
             function: BoundTableFunction {
                 source: Arc::clone(&self.function.source),
+                is_volatile: self.function.is_volatile,
                 arguments: exprs,
             },
             predicate,

@@ -1116,6 +1116,24 @@ impl Accumulator for GeometricMean {
 }
 ```
 
+### Declaring how an Aggregate UDF treats `DISTINCT`
+
+By default DataFusion assumes an aggregate is sensitive to the `DISTINCT` modifier, which means the accumulator is expected to
+read `AccumulatorArgs::is_distinct` and deduplicate its input. Override
+[`AggregateUDFImpl::distinct_handling`] when that is not what your function does:
+
+- Return `DistinctHandling::Insensitive` when duplicates cannot change the result, that is, when merging a value the
+  accumulator has already seen is a no-op. `min`, `max`, `bool_and` and `bit_or` are all in this group. The optimizer
+  then plans `f(DISTINCT x)` as `f(x)`, which skips both the per-group hash set and the extra grouping stage that
+  `SingleDistinctToGroupBy` would otherwise introduce.
+- Return `DistinctHandling::Unsupported` when the accumulator does not implement `DISTINCT`: it does not read
+  `is_distinct`, or it rejects `DISTINCT` with an error. The planner must then deduplicate the input first or reject
+  the query. Today this is a declaration only; rejecting such queries at planning time is a follow-up change.
+- Leave the default `DistinctHandling::Sensitive` when the accumulator reads `AccumulatorArgs::is_distinct` and
+  deduplicates its input itself.
+
+Getting this wrong changes query results, so only claim `Insensitive` if your merge is genuinely idempotent.
+
 ### Registering an Aggregate UDF
 
 To register a Aggregate UDF, you need to wrap the function implementation in a [`AggregateUDF`] struct and then register
@@ -1370,6 +1388,7 @@ async fn main() -> Result<()> {
 
 [`aggregateudf`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/struct.AggregateUDF.html
 [`create_udaf`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/fn.create_udaf.html
+[`aggregateudfimpl::distinct_handling`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/trait.AggregateUDFImpl.html#method.distinct_handling
 [`advanced_udaf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udaf.rs
 
 ## Adding a Table UDF
@@ -1413,6 +1432,9 @@ Passed struct includes function arguments as a slice of `Expr`s.
 In the `call_with_args` method, you parse the input `Expr`s and return a `TableProvider`. You might also want to do some
 validation of the input `Expr`s, e.g. checking that the number of arguments is correct.
 
+The `volatility` method says whether two calls in one query with the same arguments return the same rows. The default is
+`Volatility::Volatile`, and `ANY`, `ALL` and `IN` refuse a subquery that calls such a function.
+
 ```rust
 use std::sync::Arc;
 use datafusion::common::{plan_err, ScalarValue, Result};
@@ -1421,13 +1443,18 @@ use datafusion::arrow::array::{ArrayRef, Int64Array};
 use datafusion::datasource::memory::MemTable;
 use arrow::record_batch::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, Volatility};
 
 /// A table function that returns a table provider with the value as a single column
 #[derive(Debug)]
 pub struct EchoFunction {}
 
 impl TableFunctionImpl for EchoFunction {
+    // The same argument always gives the same rows
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let exprs = args.exprs();
         let Some(Expr::Literal(ScalarValue::Int64(Some(value)), _)) = exprs.get(0) else {
@@ -1463,13 +1490,17 @@ With the UDTF implemented, you can register it with the `SessionContext`:
 # use datafusion::datasource::memory::MemTable;
 # use arrow::record_batch::RecordBatch;
 # use arrow::datatypes::{DataType, Field, Schema};
-# use datafusion_expr::Expr;
+# use datafusion_expr::{Expr, Volatility};
 #
 # /// A table function that returns a table provider with the value as a single column
 # #[derive(Debug, Default)]
 # pub struct EchoFunction {}
 #
 # impl TableFunctionImpl for EchoFunction {
+#     fn volatility(&self) -> Volatility {
+#         Volatility::Immutable
+#     }
+#
 #    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
 #        let exprs = args.exprs();
 #         let Some(Expr::Literal(ScalarValue::Int64(Some(value)), _)) = exprs.get(0) else {

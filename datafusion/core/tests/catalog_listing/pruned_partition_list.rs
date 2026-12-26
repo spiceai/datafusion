@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
@@ -22,6 +9,7 @@ use futures::{FutureExt, StreamExt as _, TryStreamExt as _};
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 
 use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionConfig;
 use datafusion_catalog_listing::helpers::{
     describe_partition, list_partitions, pruned_partition_list,
     pruned_partition_list_with_metadata,
@@ -371,36 +359,69 @@ async fn test_pruned_partition_list_prunes_null_partition() {
 }
 
 #[tokio::test]
-async fn test_pruned_partition_list_hive_null_partition_name() {
-    let (store, state) = make_test_store_and_state(&[
+async fn test_pruned_partition_list_null_partition_name_is_configurable() {
+    let files: &[(&str, u64)] = &[
         ("tablepath/mypartition=MY_NULL/file.parquet", 100),
         (
             "tablepath/mypartition=__HIVE_DEFAULT_PARTITION__/file.parquet",
             100,
         ),
-    ]);
-    let pruned = pruned_partition_list(
-        state.as_ref(),
-        store.as_ref(),
-        &ListingTableUrl::parse("file:///tablepath/").unwrap(),
-        &[],
-        ".parquet",
-        &[(String::from("mypartition"), DataType::Utf8)],
-    )
-    .await
-    .expect("partition pruning failed")
-    .try_collect::<Vec<_>>()
-    .await
-    .unwrap();
+    ];
 
-    // Only the fixed Hive marker is read as NULL; other names remain literal values.
-    assert_eq!(pruned.len(), 2);
+    let pruned_with_name = |name: &str| {
+        let config = SessionConfig::new().set_str(
+            "datafusion.execution.listing_table_hive_default_partition_name",
+            name,
+        );
+        let (store, state) = make_test_store_and_state_with_config(files, config);
+        async move {
+            pruned_partition_list(
+                state.as_ref(),
+                store.as_ref(),
+                &ListingTableUrl::parse("file:///tablepath/").unwrap(),
+                &[],
+                ".parquet",
+                &[(String::from("mypartition"), DataType::Utf8)],
+            )
+            .await
+            .expect("partition pruning failed")
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+        }
+    };
+
+    // A writer configured with a different placeholder, e.g. Hive's
+    // `hive.exec.default.partition.name`: only that name is read as NULL.
+    let pruned = pruned_with_name("MY_NULL").await;
+    assert_eq!(
+        &pruned[0].partition_values,
+        &[ScalarValue::Utf8(None)],
+        "MY_NULL should be read as NULL"
+    );
+    assert_eq!(
+        &pruned[1].partition_values,
+        &[ScalarValue::from("__HIVE_DEFAULT_PARTITION__")]
+    );
+
+    // The empty name turns the mapping off, leaving the directory name as the value.
+    let pruned = pruned_with_name("").await;
     assert_eq!(&pruned[0].partition_values, &[ScalarValue::from("MY_NULL")]);
-    assert_eq!(&pruned[1].partition_values, &[ScalarValue::Utf8(None)]);
+    assert_eq!(
+        &pruned[1].partition_values,
+        &[ScalarValue::from("__HIVE_DEFAULT_PARTITION__")]
+    );
 }
 
 pub fn make_test_store_and_state(
     files: &[(&str, u64)],
+) -> (Arc<InMemory>, Arc<dyn Session>) {
+    make_test_store_and_state_with_config(files, SessionConfig::new())
+}
+
+pub fn make_test_store_and_state_with_config(
+    files: &[(&str, u64)],
+    config: SessionConfig,
 ) -> (Arc<InMemory>, Arc<dyn Session>) {
     let memory = InMemory::new();
 
@@ -412,6 +433,6 @@ pub fn make_test_store_and_state(
             .unwrap();
     }
 
-    let state = SessionStateBuilder::new().build();
+    let state = SessionStateBuilder::new().with_config(config).build();
     (Arc::new(memory), Arc::new(state))
 }

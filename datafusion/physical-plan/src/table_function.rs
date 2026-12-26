@@ -27,7 +27,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_execution::{TaskContext, async_try_stream};
 use datafusion_expr::{
-    Expr,
+    Expr, Volatility,
     table_function::{BoundTableFunction, TableFunctionSource},
 };
 use datafusion_physical_expr::EquivalenceProperties;
@@ -86,10 +86,11 @@ impl TableFunctionSource for BoundEvaluator {
 
 impl TableFunctionBinding {
     /// Erase physical types for logical planning.
-    pub fn into_logical(self) -> BoundTableFunction {
+    pub fn into_logical(self, volatility: Volatility) -> BoundTableFunction {
         BoundTableFunction {
             arguments: self.arguments,
             source: Arc::new(BoundEvaluator(self.evaluator)),
+            is_volatile: volatility == Volatility::Volatile,
         }
     }
 }

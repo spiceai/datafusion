@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, human_readable_size,
@@ -21,7 +8,7 @@ use crate::memory_pool::{
 use datafusion_common::HashMap;
 use datafusion_common::{DataFusionError, Result, resources_datafusion_err};
 use log::debug;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::fmt::{Display, Formatter};
 use std::{
     num::NonZeroUsize,
@@ -105,7 +92,7 @@ impl MemoryPool for GreedyMemoryPool {
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 let new_used = used + additional;
                 (new_used <= self.pool_size).then_some(new_used)
             })
@@ -118,6 +105,15 @@ impl MemoryPool for GreedyMemoryPool {
                 )
             })?;
         Ok(())
+    }
+
+    fn transfer(
+        &self,
+        _from: &MemoryReservation,
+        _to: &MemoryReservation,
+        _bytes: usize,
+    ) {
+        // Only the total is tracked, and a transfer keeps it
     }
 
     fn reserved(&self) -> usize {
@@ -233,6 +229,22 @@ impl MemoryPool for FairSpillPool {
         }
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        let from_spills = from.registration.consumer.can_spill;
+        // Bytes that stay spillable, or unspillable, change neither total
+        if from_spills == to.registration.consumer.can_spill {
+            return;
+        }
+        let mut state = self.state.lock();
+        if from_spills {
+            state.spillable -= bytes;
+            state.unspillable += bytes;
+        } else {
+            state.unspillable -= bytes;
+            state.spillable += bytes;
+        }
+    }
+
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         let mut state = self.state.lock();
 
@@ -324,6 +336,18 @@ struct TrackedConsumer {
     can_spill: bool,
     reserved: AtomicUsize,
     peak: AtomicUsize,
+    #[cfg(test)]
+    grow_pause: Mutex<Option<GrowPause>>,
+}
+
+#[cfg(test)]
+const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+#[derive(Debug)]
+struct GrowPause {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
 }
 
 impl TrackedConsumer {
@@ -340,8 +364,14 @@ impl TrackedConsumer {
     /// Grows the tracked consumer's reserved size,
     /// should be called after the pool has successfully performed the grow().
     fn grow(&self, additional: usize) {
-        self.reserved.fetch_add(additional, Ordering::Relaxed);
-        self.peak.fetch_max(self.reserved(), Ordering::Relaxed);
+        let reserved =
+            self.reserved.fetch_add(additional, Ordering::Relaxed) + additional;
+        #[cfg(test)]
+        if let Some(pause) = self.grow_pause.lock().take() {
+            pause.entered.send(()).unwrap();
+            pause.resume.recv_timeout(TEST_TIMEOUT).unwrap();
+        }
+        self.peak.fetch_max(reserved, Ordering::Relaxed);
     }
 
     /// Reduce the tracked consumer's reserved size,
@@ -407,8 +437,12 @@ pub struct TrackConsumersPool<I> {
     inner: I,
     /// The amount of consumers to report(ordered top to bottom by reservation size)
     top: NonZeroUsize,
-    /// Maps consumer_id --> TrackedConsumer
-    tracked_consumers: Mutex<HashMap<usize, TrackedConsumer>>,
+    /// Maps consumer_id --> TrackedConsumer.
+    ///
+    /// Reservation updates only read the map and update the atomics in
+    /// `TrackedConsumer`. Structural changes and snapshots take the exclusive
+    /// write lock so reports cannot observe a partially updated consumer.
+    tracked_consumers: RwLock<HashMap<usize, TrackedConsumer>>,
 }
 
 impl<I: MemoryPool> Display for TrackConsumersPool<I> {
@@ -476,7 +510,7 @@ impl<I: MemoryPool> TrackConsumersPool<I> {
     /// Returns a snapshot of all currently tracked consumers.
     pub fn metrics(&self) -> Vec<MemoryConsumerMetrics> {
         self.tracked_consumers
-            .lock()
+            .write()
             .values()
             .map(Into::into)
             .collect()
@@ -486,7 +520,7 @@ impl<I: MemoryPool> TrackConsumersPool<I> {
     pub fn report_top(&self, top: usize) -> String {
         let mut consumers = self
             .tracked_consumers
-            .lock()
+            .write()
             .iter()
             .map(|(consumer_id, tracked_consumer)| {
                 (
@@ -525,7 +559,7 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
     fn register(&self, consumer: &MemoryConsumer) {
         self.inner.register(consumer);
 
-        let mut guard = self.tracked_consumers.lock();
+        let mut guard = self.tracked_consumers.write();
         let existing = guard.insert(
             consumer.id(),
             TrackedConsumer {
@@ -533,6 +567,8 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
                 can_spill: consumer.can_spill(),
                 reserved: Default::default(),
                 peak: Default::default(),
+                #[cfg(test)]
+                grow_pause: Default::default(),
             },
         );
 
@@ -544,27 +580,29 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
 
     fn unregister(&self, consumer: &MemoryConsumer) {
         self.inner.unregister(consumer);
-        self.tracked_consumers.lock().remove(&consumer.id());
+        self.tracked_consumers.write().remove(&consumer.id());
     }
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
         self.inner.grow(reservation, additional);
-        self.tracked_consumers
-            .lock()
-            .entry(reservation.consumer().id())
-            .and_modify(|tracked_consumer| {
-                tracked_consumer.grow(additional);
-            });
+        if let Some(tracked_consumer) = self
+            .tracked_consumers
+            .read()
+            .get(&reservation.consumer().id())
+        {
+            tracked_consumer.grow(additional);
+        }
     }
 
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.inner.shrink(reservation, shrink);
-        self.tracked_consumers
-            .lock()
-            .entry(reservation.consumer().id())
-            .and_modify(|tracked_consumer| {
-                tracked_consumer.shrink(shrink);
-            });
+        if let Some(tracked_consumer) = self
+            .tracked_consumers
+            .read()
+            .get(&reservation.consumer().id())
+        {
+            tracked_consumer.shrink(shrink);
+        }
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
@@ -584,13 +622,25 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
                 _ => e,
             })?;
 
-        self.tracked_consumers
-            .lock()
-            .entry(reservation.consumer().id())
-            .and_modify(|tracked_consumer| {
-                tracked_consumer.grow(additional);
-            });
+        if let Some(tracked_consumer) = self
+            .tracked_consumers
+            .read()
+            .get(&reservation.consumer().id())
+        {
+            tracked_consumer.grow(additional);
+        }
         Ok(())
+    }
+
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.inner.transfer(from, to, bytes);
+        let tracked = self.tracked_consumers.read();
+        if let Some(to) = tracked.get(&to.consumer().id()) {
+            to.grow(bytes);
+        }
+        if let Some(from) = tracked.get(&from.consumer().id()) {
+            from.shrink(bytes);
+        }
     }
 
     fn reserved(&self) -> usize {
@@ -617,6 +667,7 @@ mod tests {
     use super::*;
     use insta::{Settings, allow_duplicates, assert_snapshot, with_settings};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn make_settings() -> Settings {
         let mut settings = Settings::clone_current();
@@ -692,6 +743,89 @@ mod tests {
         let r4 = MemoryConsumer::new("s4").register(&pool);
         let err = r4.try_grow(30).unwrap_err().strip_backtrace();
         assert_snapshot!(err, @"Resources exhausted: Failed to allocate additional 30.0 B for s4 with 0.0 B already allocated for this reservation - 20.0 B remain available for the total memory pool: fair(pool_size: 100.0 B)");
+    }
+
+    /// Two reservations pass all bytes of a pool to and fro. A pool that frees
+    /// them in between reports less than that as reserved, and would grant them
+    /// to another consumer.
+    #[test]
+    fn test_transfer_to_never_frees_the_bytes() {
+        let pools: [Arc<dyn MemoryPool>; 3] = [
+            Arc::new(GreedyMemoryPool::new(100)),
+            Arc::new(FairSpillPool::new(100)),
+            Arc::new(TrackConsumersPool::new(
+                GreedyMemoryPool::new(100),
+                NonZeroUsize::new(3).unwrap(),
+            )),
+        ];
+        for pool in pools {
+            let from = MemoryConsumer::new("from")
+                .with_can_spill(true)
+                .register(&pool);
+            let to = MemoryConsumer::new("to").register(&pool);
+            from.try_grow(100).unwrap();
+            let (is_watched, is_done) = (AtomicBool::new(false), AtomicBool::new(false));
+            let least_reserved = std::thread::scope(|s| {
+                let watcher = s.spawn(|| {
+                    let mut least = pool.reserved();
+                    is_watched.store(true, Ordering::Relaxed);
+                    while !is_done.load(Ordering::Relaxed) {
+                        least = least.min(pool.reserved());
+                    }
+                    least
+                });
+                while !is_watched.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..200_000 {
+                    from.transfer_to(&to, 100).unwrap();
+                    to.transfer_to(&from, 100).unwrap();
+                }
+                is_done.store(true, Ordering::Relaxed);
+                watcher.join().unwrap()
+            });
+            assert_eq!(least_reserved, 100, "{} freed the bytes", pool.name());
+        }
+    }
+
+    #[test]
+    fn test_transfer_to_tracked_fair_pool() {
+        // A fair pool keeps separate totals for consumers that can spill, and
+        // the tracking pool keeps one for each consumer
+        let tracked = Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(100),
+            NonZeroUsize::new(3).unwrap(),
+        ));
+        let pool = Arc::clone(&tracked) as Arc<dyn MemoryPool>;
+        let unspillable = MemoryConsumer::new("unspillable").register(&pool);
+        let a = MemoryConsumer::new("a")
+            .with_can_spill(true)
+            .register(&pool);
+        let b = MemoryConsumer::new("b")
+            .with_can_spill(true)
+            .register(&pool);
+        // Bytes that become spillable leave 100 - 20 to share between a and b
+        unspillable.try_grow(40).unwrap();
+        unspillable.transfer_to(&a, 20).unwrap();
+        a.try_grow(20).unwrap();
+        assert!(a.try_grow(1).is_err());
+        // Bytes that stay spillable leave the shares as they are
+        a.transfer_to(&b, 30).unwrap();
+        b.try_grow(10).unwrap();
+        assert!(b.try_grow(1).is_err());
+        // Bytes that become unspillable leave 100 - 50 to share
+        b.transfer_to(&unspillable, 30).unwrap();
+        a.try_grow(15).unwrap();
+        assert!(a.try_grow(1).is_err());
+
+        assert_eq!(pool.reserved(), 85);
+        let setting = make_settings();
+        let _bound = setting.bind_to_scope();
+        assert_snapshot!(tracked.report_top(3), @r"
+        unspillable#[ID](can spill: false) consumed 50.0 B, peak 50.0 B,
+        a#[ID](can spill: true) consumed 25.0 B, peak 40.0 B,
+        b#[ID](can spill: true) consumed 10.0 B, peak 40.0 B.
+        ");
     }
 
     #[test]
@@ -937,6 +1071,48 @@ mod tests {
         let metrics = track_consumers_pool.metrics();
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].name, "spilling");
+    }
+
+    #[test]
+    fn test_track_consumers_pool_concurrent_peak() {
+        let track_consumers_pool = Arc::new(TrackConsumersPool::new(
+            GreedyMemoryPool::new(100),
+            NonZeroUsize::new(1).unwrap(),
+        ));
+        let memory_pool: Arc<dyn MemoryPool> = Arc::clone(&track_consumers_pool) as _;
+        let reservation_a = MemoryConsumer::new("shared").register(&memory_pool);
+        let reservation_b = reservation_a.new_empty();
+
+        reservation_b.grow(10);
+
+        // Pause A after the shared counter grows, then release B before A records the peak.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        track_consumers_pool
+            .tracked_consumers
+            .write()
+            .get_mut(&reservation_a.consumer().id())
+            .unwrap()
+            .grow_pause
+            .get_mut()
+            .replace(GrowPause {
+                entered: entered_tx,
+                resume: resume_rx,
+            });
+
+        std::thread::scope(|scope| {
+            let grow = scope.spawn(|| reservation_a.grow(10));
+            entered_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+            reservation_b.shrink(10);
+            resume_tx.send(()).unwrap();
+            grow.join().unwrap();
+        });
+        reservation_a.shrink(10);
+
+        let metrics = track_consumers_pool.metrics();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].reserved, 0);
+        assert_eq!(metrics[0].peak, 20);
     }
 
     #[test]

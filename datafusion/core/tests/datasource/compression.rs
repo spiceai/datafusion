@@ -90,12 +90,18 @@ async fn concatenated_members_read_in_full() -> Result<()> {
             Format::Csv => (
                 format!(
                     "a\n{}",
-                    (0..ROWS).map(|i| format!("{i}\n")).collect::<String>()
+                    (0..ROWS)
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 ),
                 "csv",
             ),
             Format::NdJson => (
-                (0..ROWS).map(|i| format!("{{\"a\":{i}}}\n")).collect(),
+                (0..ROWS)
+                    .map(|i| format!("{{\"a\":{i}}}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 "json",
             ),
             Format::JsonArray => (

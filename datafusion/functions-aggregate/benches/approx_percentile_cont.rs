@@ -21,11 +21,13 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Float64Array};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, Schema};
 use criterion::{Criterion, criterion_group, criterion_main};
-use datafusion_expr::{Accumulator, GroupsAccumulator};
-use datafusion_functions_aggregate::approx_percentile_cont::ApproxPercentileAccumulator;
+use datafusion_expr::function::AccumulatorArgs;
+use datafusion_expr::{Accumulator, AggregateUDFImpl, GroupsAccumulator};
+use datafusion_functions_aggregate::approx_percentile_cont::ApproxPercentileCont;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
+use datafusion_physical_expr::expressions::{col, lit};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -47,12 +49,30 @@ fn batches() -> Vec<(&'static str, ArrayRef)> {
     ]
 }
 
+fn accumulator() -> Box<dyn Accumulator> {
+    let field = Arc::new(Field::new("f", DataType::Float64, true));
+    let schema = Schema::new(vec![Arc::clone(&field)]);
+    let percentile = Arc::new(Field::new("p", DataType::Float64, false));
+    ApproxPercentileCont::new()
+        .accumulator(AccumulatorArgs {
+            return_field: Arc::clone(&field),
+            schema: &schema,
+            expr_fields: &[field, percentile],
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "approx_percentile_cont(f, 0.99)",
+            is_distinct: false,
+            exprs: &[col("f", &schema).unwrap(), lit(0.99)],
+        })
+        .unwrap()
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     for (name, batch) in batches() {
         let values = std::slice::from_ref(&batch);
         c.bench_function(&format!("approx_percentile_cont {name}"), |b| {
-            let mut accumulator =
-                ApproxPercentileAccumulator::new(0.99, DataType::Float64);
+            let mut accumulator = accumulator();
             b.iter(|| accumulator.update_batch(values).unwrap())
         });
         for groups in [8, 64] {
@@ -63,12 +83,8 @@ fn criterion_benchmark(c: &mut Criterion) {
             c.bench_function(
                 &format!("approx_percentile_cont {name} in {groups} groups"),
                 |b| {
-                    let mut accumulator = GroupsAccumulatorAdapter::new(|| {
-                        Ok(Box::new(ApproxPercentileAccumulator::new(
-                            0.99,
-                            DataType::Float64,
-                        )))
-                    });
+                    let mut accumulator =
+                        GroupsAccumulatorAdapter::new(|| Ok(accumulator()));
                     b.iter(|| {
                         accumulator
                             .update_batch(values, &group_indices, None, groups)

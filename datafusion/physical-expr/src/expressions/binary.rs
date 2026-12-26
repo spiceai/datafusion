@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod kernels;
 
@@ -21,14 +8,16 @@ use crate::PhysicalExpr;
 use crate::expressions::SqlSimilarToPattern;
 use crate::expressions::translate_literal;
 use crate::intervals::cp_solver::{propagate_arithmetic, propagate_comparison};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use arrow::array::*;
+use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::boolean::{and_kleene, or_kleene};
 use arrow::compute::kernels::concat_elements::concat_elements_dyn;
-use arrow::compute::{SlicesIterator, cast, filter_record_batch};
+use arrow::compute::{SlicesIterator, cast, filter, filter_record_batch};
 use arrow::datatypes::*;
 use arrow::error::ArrowError;
 use datafusion_common::cast::as_boolean_array;
@@ -46,7 +35,6 @@ use datafusion_expr::statistics::{
 };
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr_common::datum::{apply, apply_cmp};
-
 use kernels::{
     bitwise_and_dyn, bitwise_and_dyn_scalar, bitwise_or_dyn, bitwise_or_dyn_scalar,
     bitwise_shift_left_dyn, bitwise_shift_left_dyn_scalar, bitwise_shift_right_dyn,
@@ -55,13 +43,36 @@ use kernels::{
 };
 
 /// Binary expression
-#[derive(Debug, Clone, Eq)]
+#[derive(Clone, Eq)]
 pub struct BinaryExpr {
     left: Arc<dyn PhysicalExpr>,
     op: Operator,
     right: Arc<dyn PhysicalExpr>,
     /// Specifies whether an error is returned on overflow or not
     fail_on_overflow: bool,
+    /// Whether each child is volatile, computed once in [`BinaryExpr::new`]
+    /// for `AND` / `OR` so it is not walked for every batch. `None` for other
+    /// operators.
+    children_volatility: Option<ChildrenVolatility>,
+}
+
+/// Whether each child of a [`BinaryExpr`] (or anything under it) is volatile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChildrenVolatility {
+    left: bool,
+    right: bool,
+}
+
+// `children_volatility` is derived from the children, so it is left out
+impl std::fmt::Debug for BinaryExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinaryExpr")
+            .field("left", &self.left)
+            .field("op", &self.op)
+            .field("right", &self.right)
+            .field("fail_on_overflow", &self.fail_on_overflow)
+            .finish()
+    }
 }
 
 // Manually derive PartialEq and Hash to work around https://github.com/rust-lang/rust/issues/78808
@@ -89,11 +100,17 @@ impl BinaryExpr {
         op: Operator,
         right: Arc<dyn PhysicalExpr>,
     ) -> Self {
+        let children_volatility =
+            matches!(op, Operator::And | Operator::Or).then(|| ChildrenVolatility {
+                left: subtree_is_volatile(&left),
+                right: subtree_is_volatile(&right),
+            });
         Self {
             left,
             op,
             right,
             fail_on_overflow: false,
+            children_volatility,
         }
     }
 
@@ -104,6 +121,24 @@ impl BinaryExpr {
             op: self.op,
             right: self.right,
             fail_on_overflow,
+            // Same children, so the volatility is unchanged
+            children_volatility: self.children_volatility,
+        }
+    }
+
+    /// Whether the left child (or anything under it) is volatile
+    fn left_is_volatile(&self) -> bool {
+        match self.children_volatility {
+            Some(v) => v.left,
+            None => subtree_is_volatile(&self.left),
+        }
+    }
+
+    /// Whether the right child (or anything under it) is volatile
+    fn right_is_volatile(&self) -> bool {
+        match self.children_volatility {
+            Some(v) => v.right,
+            None => subtree_is_volatile(&self.right),
         }
     }
 
@@ -547,84 +582,50 @@ impl PhysicalExpr for BinaryExpr {
     }
 
     fn nullable(&self, input_schema: &Schema) -> Result<bool> {
-        Ok(self.left.nullable(input_schema)? || self.right.nullable(input_schema)?)
+        match self.op {
+            Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => Ok(false),
+            _ => {
+                Ok(self.left.nullable(input_schema)?
+                    || self.right.nullable(input_schema)?)
+            }
+        }
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         use arrow::compute::kernels::numeric::*;
 
-        // For AND/OR operators with deeply nested chains, use iterative evaluation
-        // to avoid stack overflow. We only check depth for AND/OR since other
+        if self.op == Operator::And {
+            return self.evaluate_conjunction(batch);
+        }
+
+        // Evaluate a deep OR chain iteratively to avoid stack overflow. Other
         // operators don't typically form deep chains.
-        if matches!(self.op, Operator::And | Operator::Or) {
-            let depth = self.estimate_and_or_chain_depth();
-            if depth > ITERATIVE_AND_OR_CHAIN_DEPTH_THRESHOLD {
-                return self.evaluate_and_or_chain(batch);
-            }
+        if self.op == Operator::Or
+            && self.estimate_and_or_chain_depth() > ITERATIVE_AND_OR_CHAIN_DEPTH_THRESHOLD
+        {
+            return self.evaluate_or_chain(batch);
         }
 
         // Evaluate left-hand side expression.
         let lhs = self.left.evaluate(batch)?;
 
         // Check if we can apply short-circuit evaluation.
-        match check_short_circuit(&lhs, &self.op) {
-            ShortCircuitStrategy::None => {}
-            ShortCircuitStrategy::ReturnLeft => return Ok(lhs),
-            ShortCircuitStrategy::ReturnRight => {
-                let rhs = self.right.evaluate(batch)?;
-                return Ok(rhs);
-            }
-            ShortCircuitStrategy::PreSelection { mask, fill_value } => {
-                // `mask` selects the rows whose result depends on the RHS; the
-                // unselected rows are all `fill_value` (see `ShortCircuitStrategy`).
-                //
-                // Use `filter_record_batch` directly because `evaluate_selection`
-                // scatters the RHS back to the original batch length.
-                let selection_batch = filter_record_batch(batch, &mask)?;
-                let right_ret = self.right.evaluate(&selection_batch)?;
-
-                match &right_ret {
-                    ColumnarValue::Array(array) => {
-                        let boolean_array = array.as_boolean();
-                        // If the RHS is uniform on the selected rows, the whole
-                        // expression collapses and no scatter is needed.
-                        if boolean_array.null_count() == 0 {
-                            let rhs_value = if !boolean_array.has_false() {
-                                Some(true)
-                            } else if !boolean_array.has_true() {
-                                Some(false)
-                            } else {
-                                None
-                            };
-                            if let Some(rhs_value) = rhs_value {
-                                return Ok(uniform_pre_selection_result(
-                                    rhs_value, fill_value, lhs,
-                                ));
-                            }
-                        }
-
-                        return pre_selection_scatter(
-                            &mask,
-                            Some(boolean_array),
-                            fill_value,
-                        );
-                    }
-                    ColumnarValue::Scalar(scalar) => {
-                        if let ScalarValue::Boolean(v) = scalar {
-                            // A scalar RHS applies uniformly to all selected rows.
-                            if let Some(v) = v {
-                                return Ok(uniform_pre_selection_result(
-                                    *v, fill_value, lhs,
-                                ));
-                            } else {
-                                return pre_selection_scatter(&mask, None, fill_value);
-                            }
-                        } else {
-                            return internal_err!(
-                                "Expected boolean scalar value, found: {right_ret:?}"
-                            );
-                        }
-                    }
+        if self.op == Operator::Or {
+            match check_short_circuit_for_or(&lhs, self.right_is_volatile()) {
+                ShortCircuitStrategy::None => {}
+                ShortCircuitStrategy::ReturnLeft => return Ok(lhs),
+                ShortCircuitStrategy::ReturnRight => {
+                    let rhs = self.right.evaluate(batch)?;
+                    return Ok(rhs);
+                }
+                ShortCircuitStrategy::PreSelection { mask, fill_value } => {
+                    return Self::evaluate_pre_selection(
+                        batch,
+                        lhs,
+                        &self.right,
+                        &mask,
+                        fill_value,
+                    );
                 }
             }
         }
@@ -662,7 +663,28 @@ impl PhysicalExpr for BinaryExpr {
                     }
                 }
             }
-            _ => self.right.evaluate(batch)?,
+            _ => match self.right.evaluate(batch) {
+                Ok(rhs) => rhs,
+                // A deterministic RHS may fail on rows the LHS already decided
+                // (e.g. `x = 0 OR 1 / x > 1`), so retry on the undecided rows only.
+                Err(e) if self.op == Operator::Or => {
+                    // Treating the RHS as volatile gives `PreSelection` exactly
+                    // when some rows are decided and some are not.
+                    return match check_short_circuit_for_or(&lhs, true) {
+                        ShortCircuitStrategy::PreSelection { mask, fill_value } => {
+                            Self::evaluate_pre_selection(
+                                batch,
+                                lhs,
+                                &self.right,
+                                &mask,
+                                fill_value,
+                            )
+                        }
+                        _ => Err(e),
+                    };
+                }
+                Err(e) => return Err(e),
+            },
         };
         let left_data_type = lhs.data_type();
         let right_data_type = rhs.data_type();
@@ -974,13 +996,13 @@ impl PhysicalExpr for BinaryExpr {
                 strictly_order_preserving: false,
             }),
             Operator::And => Ok(ExprProperties {
-                sort_properties: r_order.and_or(&l_order),
+                sort_properties: l_order.and(&r_order),
                 range: l_range.and(r_range)?,
                 preserves_lex_ordering: false,
                 strictly_order_preserving: false,
             }),
             Operator::Or => Ok(ExprProperties {
-                sort_properties: r_order.and_or(&l_order),
+                sort_properties: l_order.or(&r_order),
                 range: l_range.or(r_range)?,
                 preserves_lex_ordering: false,
                 strictly_order_preserving: false,
@@ -1022,19 +1044,29 @@ impl PhysicalExpr for BinaryExpr {
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalExprNode>> {
         use datafusion_proto_models::protobuf;
 
-        // Linearize a nested binary expression tree of the same operator
-        // into a flat vector of operands to avoid deep recursion in proto.
-        let op = self.op;
-        let mut operand_refs: Vec<&Arc<dyn PhysicalExpr>> = vec![&self.right];
-        let mut current_expr: &BinaryExpr = self;
+        let Self {
+            left,
+            op,
+            right,
+            fail_on_overflow,
+            // Derived from the children, not serialized
+            children_volatility: _,
+        } = self;
+
+        // Linearize a nested binary expression tree with the same operator and
+        // overflow policy into flat operands to avoid deep recursion in proto.
+        let mut operand_refs: Vec<&Arc<dyn PhysicalExpr>> = vec![right];
+        let mut current_left = left;
         loop {
-            match current_expr.left.downcast_ref::<BinaryExpr>() {
-                Some(bin) if bin.op == op => {
+            match current_left.downcast_ref::<BinaryExpr>() {
+                Some(bin)
+                    if bin.op == *op && bin.fail_on_overflow == *fail_on_overflow =>
+                {
                     operand_refs.push(&bin.right);
-                    current_expr = bin;
+                    current_left = &bin.left;
                 }
                 _ => {
-                    operand_refs.push(&current_expr.left);
+                    operand_refs.push(current_left);
                     break;
                 }
             }
@@ -1052,6 +1084,7 @@ impl PhysicalExpr for BinaryExpr {
                     r: None,
                     op: format!("{op:?}"),
                     operands,
+                    fail_on_overflow: *fail_on_overflow,
                 }),
             )),
         }))
@@ -1083,17 +1116,23 @@ impl BinaryExpr {
             protobuf::physical_expr_node::ExprType::BinaryExpr,
             "BinaryExpr",
         );
-        let op = Operator::from_proto_name(&node.op).ok_or_else(|| {
+        let protobuf::PhysicalBinaryExprNode {
+            l,
+            r,
+            op,
+            operands,
+            fail_on_overflow,
+        } = node.as_ref();
+        let op = Operator::from_proto_name(op).ok_or_else(|| {
             datafusion_common::DataFusionError::Internal(format!(
-                "Unsupported binary operator '{}'",
-                node.op
+                "Unsupported binary operator '{op}'"
             ))
         })?;
 
-        if !node.operands.is_empty() {
+        if !operands.is_empty() {
             // New linearized format: reduce the flat operands list back into
             // a nested binary expression tree.
-            let operands = ctx.decode_children_expressions(&node.operands)?;
+            let operands = ctx.decode_children_expressions(operands)?;
 
             if operands.len() < 2 {
                 return internal_err!(
@@ -1104,16 +1143,21 @@ impl BinaryExpr {
             Ok(operands
                 .into_iter()
                 .reduce(|left, right| {
-                    Arc::new(BinaryExpr::new(left, op, right)) as Arc<dyn PhysicalExpr>
+                    Arc::new(
+                        BinaryExpr::new(left, op, right)
+                            .with_fail_on_overflow(*fail_on_overflow),
+                    ) as Arc<dyn PhysicalExpr>
                 })
                 .expect("Binary expression could not be reduced to a single expression."))
         } else {
             // Legacy format with l/r fields.
             let left =
-                ctx.decode_required_expression(node.l.as_deref(), "BinaryExpr", "left")?;
+                ctx.decode_required_expression(l.as_deref(), "BinaryExpr", "left")?;
             let right =
-                ctx.decode_required_expression(node.r.as_deref(), "BinaryExpr", "right")?;
-            Ok(Arc::new(BinaryExpr::new(left, op, right)))
+                ctx.decode_required_expression(r.as_deref(), "BinaryExpr", "right")?;
+            Ok(Arc::new(
+                BinaryExpr::new(left, op, right).with_fail_on_overflow(*fail_on_overflow),
+            ))
         }
     }
 }
@@ -1185,19 +1229,7 @@ impl BinaryExpr {
         match &self.op {
             IsDistinctFrom | IsNotDistinctFrom | Lt | LtEq | Gt | GtEq | Eq | NotEq
             | Plus | Minus | Multiply | Divide | Modulo | LikeMatch | ILikeMatch
-            | NotLikeMatch | NotILikeMatch => unreachable!(),
-            And => {
-                if left_data_type == &DataType::Boolean {
-                    Ok(boolean_op(&left, &right, and_kleene)?)
-                } else {
-                    internal_err!(
-                        "Cannot evaluate binary expression {:?} with types {:?} and {:?}",
-                        self.op,
-                        left.data_type(),
-                        right.data_type()
-                    )
-                }
-            }
+            | NotLikeMatch | NotILikeMatch | And => unreachable!(),
             Or => {
                 if left_data_type == &DataType::Boolean {
                     Ok(boolean_op(&left, &right, or_kleene)?)
@@ -1288,71 +1320,173 @@ impl BinaryExpr {
         operands
     }
 
-    /// Evaluates an AND/OR chain iteratively with short-circuit semantics.
+    /// Evaluates an `OR` chain in a loop, which avoids deep recursion for a chain
+    /// like `a OR b OR c OR ... OR z`.
     ///
-    /// This avoids deep recursion for chains like `a AND b AND c AND ... AND z`.
-    fn evaluate_and_or_chain(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        debug_assert!(matches!(self.op, Operator::And | Operator::Or));
+    /// The rows that earlier operands already decided are filtered out before an
+    /// operand that is volatile, or after one failed on the whole batch, as for a
+    /// single `OR`. Other operands run on the whole batch: filtering it again for
+    /// each operand of a long chain costs more than it saves.
+    fn evaluate_or_chain(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        debug_assert_eq!(self.op, Operator::Or);
 
-        let is_and = self.op == Operator::And;
-        let operands = self.collect_boolean_chain_operands();
         let num_rows = batch.num_rows();
-
-        // Start with identity value for the operation
-        // AND: start with all true, OR: start with all false
-        let mut result: Option<ColumnarValue> = None;
-
-        for operand in operands {
-            // Evaluate this operand
-            let value = operand.evaluate(batch)?;
-
-            // Check for short-circuit opportunity
-            match check_short_circuit(&value, &self.op) {
-                ShortCircuitStrategy::ReturnLeft => {
-                    // For AND: all false means result is false
-                    // For OR: all true means result is true
-                    return Ok(value);
-                }
+        let mut result = ColumnarValue::Scalar(ScalarValue::Boolean(Some(false)));
+        for operand in self.collect_boolean_chain_operands() {
+            let is_volatile = subtree_is_volatile(&operand);
+            match check_short_circuit_for_or(&result, is_volatile) {
+                ShortCircuitStrategy::ReturnLeft => return Ok(result),
                 ShortCircuitStrategy::ReturnRight => {
-                    // For AND: all true means continue (identity)
-                    // For OR: all false means continue (identity)
-                    // Skip this operand as it doesn't affect result
+                    result = operand.evaluate(batch)?;
+                    continue;
+                }
+                ShortCircuitStrategy::PreSelection { mask, fill_value }
+                    if is_volatile =>
+                {
+                    result = Self::evaluate_pre_selection(
+                        batch, result, &operand, &mask, fill_value,
+                    )?;
                     continue;
                 }
                 ShortCircuitStrategy::PreSelection { .. }
-                | ShortCircuitStrategy::None => {
-                    // Can't short-circuit, need to combine with accumulated result
-                }
+                | ShortCircuitStrategy::None => {}
             }
+            result = match operand.evaluate(batch) {
+                Ok(value) => ColumnarValue::Array(boolean_op(
+                    &result.into_array(num_rows)?,
+                    &value.into_array(num_rows)?,
+                    or_kleene,
+                )?),
+                Err(e) => match check_short_circuit_for_or(&result, true) {
+                    ShortCircuitStrategy::PreSelection { mask, fill_value } => {
+                        Self::evaluate_pre_selection(
+                            batch, result, &operand, &mask, fill_value,
+                        )?
+                    }
+                    _ => return Err(e),
+                },
+            };
+        }
+        Ok(result)
+    }
 
-            // Combine with accumulated result
-            result = Some(match result {
-                None => value,
-                Some(acc) => {
-                    // Combine acc and value using the appropriate boolean kernel
-                    let acc_array = acc.into_array(num_rows)?;
-                    let value_array = value.into_array(num_rows)?;
-                    let combined = if is_and {
-                        boolean_op(&acc_array, &value_array, and_kleene)?
+    /// Evaluates the RHS of `OR` only on the rows selected by `mask` (the rows
+    /// whose result depends on the RHS); the other rows are `fill_value`.
+    fn evaluate_pre_selection(
+        batch: &RecordBatch,
+        lhs: ColumnarValue,
+        rhs: &Arc<dyn PhysicalExpr>,
+        mask: &BooleanArray,
+        fill_value: bool,
+    ) -> Result<ColumnarValue> {
+        // Use `filter_record_batch` directly because `evaluate_selection`
+        // scatters the RHS back to the original batch length.
+        let selection_batch = filter_record_batch(batch, mask)?;
+        let right_ret = rhs.evaluate(&selection_batch)?;
+
+        match &right_ret {
+            ColumnarValue::Array(array) => {
+                let boolean_array = array.as_boolean();
+                // If the RHS is uniform on the selected rows, the whole
+                // expression collapses and no scatter is needed.
+                if boolean_array.null_count() == 0 {
+                    let rhs_value = if !boolean_array.has_false() {
+                        Some(true)
+                    } else if !boolean_array.has_true() {
+                        Some(false)
                     } else {
-                        boolean_op(&acc_array, &value_array, or_kleene)?
+                        None
                     };
-                    ColumnarValue::Array(combined)
+                    if let Some(rhs_value) = rhs_value {
+                        return Ok(uniform_pre_selection_result(
+                            rhs_value, fill_value, lhs,
+                        ));
+                    }
                 }
-            });
 
-            // After combining, check if we can short-circuit based on result
-            if let Some(ref res) = result
-                && let ShortCircuitStrategy::ReturnLeft =
-                    check_short_circuit(res, &self.op)
-            {
-                return Ok(result.unwrap());
+                let scattered =
+                    pre_selection_scatter(mask, Some(boolean_array), fill_value)?;
+                // Selected rows may have a NULL LHS (`NULL OR x`), so combine
+                // with the LHS; unselected rows are `fill_value` on both sides.
+                if let ColumnarValue::Array(lhs) = &lhs
+                    && lhs.null_count() > 0
+                {
+                    let scattered = scattered.into_array(batch.num_rows())?;
+                    return Ok(ColumnarValue::Array(Arc::new(or_kleene(
+                        lhs.as_boolean(),
+                        scattered.as_boolean(),
+                    )?)));
+                }
+                Ok(scattered)
+            }
+            ColumnarValue::Scalar(scalar) => {
+                if let ScalarValue::Boolean(v) = scalar {
+                    // A scalar RHS applies uniformly to all selected rows.
+                    if let Some(v) = v {
+                        Ok(uniform_pre_selection_result(*v, fill_value, lhs))
+                    } else {
+                        pre_selection_scatter(mask, None, fill_value)
+                    }
+                } else {
+                    internal_err!("Expected boolean scalar value, found: {right_ret:?}")
+                }
             }
         }
+    }
 
-        // Return result or identity value if all operands were skipped
-        Ok(result
-            .unwrap_or_else(|| ColumnarValue::Scalar(ScalarValue::Boolean(Some(is_and)))))
+    /// Evaluates nested `AND`s together to avoid repeated filtering (#25035).
+    ///
+    /// Filters out the rows earlier conjuncts already decided before a
+    /// conjunct when it is volatile, or when at most [`PRE_SELECTION_THRESHOLD`]
+    /// of original rows remain and it may be costly or fail. Otherwise the
+    /// conjunct runs without filtering, and if that fails it is retried on the
+    /// undecided rows only. `NULL` rows stay for a later `false`.
+    fn evaluate_conjunction(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        // Keep each filter mask for the final scatter.
+        let mut selections = vec![];
+        let mut input = Cow::Borrowed(batch);
+        let mut result = ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)));
+
+        // Returns whether to go on to the next conjunct.
+        let mut evaluate = |conjunct: &Arc<dyn PhysicalExpr>,
+                            is_volatile: bool|
+         -> Result<bool> {
+            if let Some(undecided) = rows_to_filter_before(
+                conjunct,
+                is_volatile,
+                &result,
+                batch.schema_ref(),
+                batch.num_rows(),
+            ) {
+                select_rows(undecided, &mut result, &mut input, &mut selections)?;
+            }
+
+            let value = match conjunct.evaluate(&input) {
+                Ok(value) => value,
+                // A deterministic conjunct may fail on rows an earlier conjunct
+                // already decided (e.g. `x != 0 AND 1 / x > 1`), so retry on the
+                // undecided rows only.
+                Err(e) => match undecided_rows(&result) {
+                    Some(undecided) => {
+                        select_rows(undecided, &mut result, &mut input, &mut selections)?;
+                        conjunct.evaluate(&input)?
+                    }
+                    None => return Err(e),
+                },
+            };
+            let so_far =
+                std::mem::replace(&mut result, ColumnarValue::Scalar(ScalarValue::Null));
+            result = and_kleene_columnar(so_far, value, input.num_rows())?;
+            Ok(!is_all_false(&result))
+        };
+        if for_each_conjunct(&self.left, self.left_is_volatile(), &mut evaluate)? {
+            for_each_conjunct(&self.right, self.right_is_volatile(), &mut evaluate)?;
+        }
+
+        selections
+            .into_iter()
+            .rev()
+            .try_fold(result, |result, selection| unfilter(selection, result))
     }
 }
 
@@ -1365,137 +1499,103 @@ enum ShortCircuitStrategy {
     None,
     ReturnLeft,
     ReturnRight,
-    /// Evaluate the right-hand side only on the rows selected by `mask`, then
-    /// scatter the results back, filling the unselected rows with `fill_value`.
-    ///
-    /// - For `AND`, `mask` selects the rows where the LHS is `true` and
-    ///   `fill_value` is `false` (rows where the LHS is `false` are `false`).
-    /// - For `OR`, `mask` selects the rows where the LHS is `false` and
-    ///   `fill_value` is `true` (rows where the LHS is `true` are `true`).
+    /// Evaluate the RHS where the LHS is not `true`; fill other rows with `true`.
     PreSelection {
         mask: BooleanArray,
         fill_value: bool,
     },
 }
 
-/// Based on the results calculated from the left side of the short-circuit operation,
-/// pre-selection filters the `RecordBatch` before evaluating the right-hand side when
-/// the side that cannot short-circuit the operator is rare:
-/// - for `AND`, when the proportion of `true` is less than or equal to 0.2
-/// - for `OR`, when the proportion of `false` is less than or equal to 0.2
+/// Maximum share of rows still needing evaluation before filtering.
 const PRE_SELECTION_THRESHOLD: f32 = 0.2;
 
-/// Checks if a logical operator (`AND`/`OR`) can short-circuit evaluation based on the left-hand side (lhs) result.
-///
-/// Short-circuiting occurs under these circumstances:
-/// - For `AND`:
-///    - if LHS is all false => short-circuit → return LHS
-///    - if LHS is all true  => short-circuit → return RHS
-///    - if LHS is mixed and true_count / len <= [`PRE_SELECTION_THRESHOLD`] -> pre-selection
-/// - For `OR`:
-///    - if LHS is all true  => short-circuit → return LHS
-///    - if LHS is all false => short-circuit → return RHS
-///    - if LHS is mixed and false_count / len <= [`PRE_SELECTION_THRESHOLD`] -> pre-selection
-/// # Arguments
-/// * `lhs` - The left-hand side (lhs) columnar value (array or scalar)
-/// * `op` - The logical operator (`AND` or `OR`)
-///
-/// # Implementation Notes
-/// 1. Only works with Boolean-typed arguments (other types automatically return `false`)
-/// 2. Handles both scalar values and array values
-/// 3. For arrays, uses optimized bit counting techniques for boolean arrays
-fn check_short_circuit(lhs: &ColumnarValue, op: &Operator) -> ShortCircuitStrategy {
-    // Only logical operators can use this path.
-    let is_and = match op {
-        Operator::And => true,
-        Operator::Or => false,
-        _ => return ShortCircuitStrategy::None,
-    };
+/// Whether `expr` or anything under it is volatile, like
+/// [`is_volatile`](datafusion_physical_expr_common::physical_expr::is_volatile),
+/// but reuses the volatility already computed for `AND` / `OR` nodes (at any
+/// depth) instead of walking their children again, so building a long
+/// `AND` / `OR` chain stays linear.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn subtree_is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    match expr.downcast_ref::<BinaryExpr>() {
+        // `BinaryExpr` itself is never volatile, only its children can be
+        Some(BinaryExpr {
+            children_volatility: Some(v),
+            ..
+        }) => v.left || v.right,
+        _ => {
+            expr.is_volatile_node()
+                || expr.children().into_iter().any(subtree_is_volatile)
+        }
+    }
+}
 
-    // Non-boolean types can't be short-circuited
+/// Returns the short-circuit strategy for `OR` with a Boolean LHS.
+/// All true returns the LHS; all false returns the RHS. Otherwise the RHS is
+/// evaluated only on the rows that are not `true` when at most
+/// [`PRE_SELECTION_THRESHOLD`] of the rows need it, or when the RHS is volatile
+/// (it must never be evaluated on rows that don't need it).
+/// `AND` uses [`BinaryExpr::evaluate_conjunction`].
+fn check_short_circuit_for_or(
+    lhs: &ColumnarValue,
+    rhs_is_volatile: bool,
+) -> ShortCircuitStrategy {
+    // Only Boolean values can short-circuit.
     if lhs.data_type() != DataType::Boolean {
         return ShortCircuitStrategy::None;
     }
 
     match lhs {
         ColumnarValue::Array(array) => {
-            // Fast path for arrays - try to downcast to boolean array
+            // Check Boolean arrays directly.
             if let Ok(bool_array) = as_boolean_array(array) {
-                // Arrays with nulls can't be short-circuited
-                if bool_array.null_count() > 0 {
-                    return ShortCircuitStrategy::None;
-                }
-
                 let len = bool_array.len();
                 if len == 0 {
                     return ShortCircuitStrategy::None;
                 }
 
-                let true_count = bool_array.values().count_set_bits();
-                if is_and {
-                    if true_count == 0 {
-                        return ShortCircuitStrategy::ReturnLeft;
-                    }
+                // `false` and `NULL` rows need the RHS.
+                let undecided = len - bool_array.true_count();
+                if undecided == 0 {
+                    return ShortCircuitStrategy::ReturnLeft;
+                }
 
-                    if true_count == len {
-                        return ShortCircuitStrategy::ReturnRight;
-                    }
+                if undecided == len {
+                    // With NULLs the LHS still matters (`NULL OR false` is NULL).
+                    return if bool_array.null_count() == 0 {
+                        ShortCircuitStrategy::ReturnRight
+                    } else {
+                        ShortCircuitStrategy::None
+                    };
+                }
 
-                    if true_count as f32 / len as f32 <= PRE_SELECTION_THRESHOLD {
-                        // Select rows where the LHS is true; rows where the LHS
-                        // is false are false regardless of the RHS.
-                        return ShortCircuitStrategy::PreSelection {
-                            mask: bool_array.clone(),
-                            fill_value: false,
-                        };
-                    }
-                } else {
-                    if true_count == len {
-                        return ShortCircuitStrategy::ReturnLeft;
-                    }
-
-                    if true_count == 0 {
-                        return ShortCircuitStrategy::ReturnRight;
-                    }
-
-                    let false_count = len - true_count;
-                    if false_count as f32 / len as f32 <= PRE_SELECTION_THRESHOLD {
-                        // Select rows where the LHS is false; rows where the LHS
-                        // is true are true regardless of the RHS. The LHS has no
-                        // nulls here, so negating its bits is infallible.
-                        let mask = BooleanArray::new(!bool_array.values(), None);
-                        return ShortCircuitStrategy::PreSelection {
-                            mask,
-                            fill_value: true,
-                        };
-                    }
+                if rhs_is_volatile
+                    || undecided as f32 / len as f32 <= PRE_SELECTION_THRESHOLD
+                {
+                    return ShortCircuitStrategy::PreSelection {
+                        mask: not_true(bool_array),
+                        fill_value: true,
+                    };
                 }
             }
         }
         ColumnarValue::Scalar(scalar) => {
-            // Fast path for scalar values
+            // Scalars need no mask.
             if let ScalarValue::Boolean(Some(is_true)) = scalar {
-                // Return Left for:
-                // - AND with false value
-                // - OR with true value
-                if (is_and && !is_true) || (!is_and && *is_true) {
-                    return ShortCircuitStrategy::ReturnLeft;
+                return if *is_true {
+                    ShortCircuitStrategy::ReturnLeft
                 } else {
-                    return ShortCircuitStrategy::ReturnRight;
-                }
+                    ShortCircuitStrategy::ReturnRight
+                };
             }
         }
     }
 
-    // If we can't short-circuit, indicate that normal evaluation should continue
+    // Evaluate both sides normally.
     ShortCircuitStrategy::None
 }
 
-/// Collapses a pre-selected expression whose RHS is uniformly `rhs_value` across
-/// every selected row, avoiding a scatter:
-/// - when it equals `fill_value`, every row is `fill_value` (a scalar);
-/// - otherwise the selected rows already equal the RHS, which matches the LHS
-///   there, and the unselected rows are the LHS value too, so the result is `lhs`.
+/// Avoids scattering when the selected RHS rows are uniform.
+/// Returns a scalar if they match `fill_value`; otherwise returns the LHS.
 fn uniform_pre_selection_result(
     rhs_value: bool,
     fill_value: bool,
@@ -1508,21 +1608,8 @@ fn uniform_pre_selection_result(
     }
 }
 
-/// Creates a boolean array by scattering compact RHS results into the positions
-/// selected by `mask`.
-///
-/// This function is used for short-circuit evaluation optimization of logical AND/OR operations:
-/// - Only selected rows are evaluated on the RHS
-/// - Values are copied from `right_result` where `mask` is true
-/// - All other positions are filled with `fill_value` (`false` for AND, `true` for OR)
-///
-/// # Parameters
-/// - `mask` Boolean array with the rows whose result depends on the RHS
-/// - `right_result` Result of evaluating right side of expression (only for selected positions)
-/// - `fill_value` The value for the unselected positions (`false` for AND, `true` for OR)
-///
-/// # Returns
-/// A combined `ColumnarValue` with the same length as `mask`.
+/// Scatters compact RHS values where `mask` is true and fills other rows with
+/// `fill_value`. If `right_result` is `None`, selected rows become NULL.
 fn pre_selection_scatter(
     mask: &BooleanArray,
     right_result: Option<&BooleanArray>,
@@ -1536,21 +1623,56 @@ fn pre_selection_scatter(
     let mut last_end = 0;
     match right_result {
         Some(right_result) => {
+            // Borrow the RHS buffers once. `BooleanArray::slice` clones and
+            // drops an `Arc` for every run, which dominates this loop when the
+            // mask selects many short runs.
+            let right_values = right_result.values();
+            let right_offset = right_values.offset();
+            let right_bytes = right_values.values();
+            let right_nulls = right_result.nulls();
+
+            let mut values = BooleanBufferBuilder::new(result_len);
+            // Only build a validity bitmap when the RHS has nulls. Otherwise
+            // every run pays a second pass to write an all-ones mask that is
+            // then discarded.
+            let mut validity = right_nulls.map(|_| BooleanBufferBuilder::new(result_len));
+
             SlicesIterator::new(mask).for_each(|(start, end)| {
                 if start > last_end {
-                    result_array_builder.append_n(start - last_end, fill_value);
+                    let gap = start - last_end;
+                    values.append_n(gap, fill_value);
+                    if let Some(v) = validity.as_mut() {
+                        v.append_n(gap, true);
+                    }
                 }
 
-                // copy values from right array for this slice
+                // Both sides are bit-packed, so copy the run a word at a
+                // time. Iterating the RHS would yield one `Option<bool>` and
+                // set one bit per row.
                 let len = end - start;
-                right_result
-                    .slice(right_array_pos, len)
-                    .iter()
-                    .for_each(|v| result_array_builder.append_option(v));
+                let from = right_offset + right_array_pos;
+                values.append_packed_range(from..from + len, right_bytes);
+                if let (Some(v), Some(nulls)) = (validity.as_mut(), right_nulls) {
+                    let nb = nulls.inner();
+                    let nfrom = nb.offset() + right_array_pos;
+                    v.append_packed_range(nfrom..nfrom + len, nb.values());
+                }
 
                 right_array_pos += len;
                 last_end = end;
             });
+
+            if last_end < result_len {
+                let gap = result_len - last_end;
+                values.append_n(gap, fill_value);
+                if let Some(v) = validity.as_mut() {
+                    v.append_n(gap, true);
+                }
+            }
+
+            let nulls = validity.map(|mut v| NullBuffer::new(v.finish()));
+            let boolean_result = BooleanArray::new(values.finish(), nulls);
+            return Ok(ColumnarValue::Array(Arc::new(boolean_result)));
         }
         None => SlicesIterator::new(mask).for_each(|(start, end)| {
             if start > last_end {
@@ -1564,13 +1686,198 @@ fn pre_selection_scatter(
         }),
     }
 
-    // Fill any remaining positions with `fill_value`
+    // Fill the tail.
     if last_end < result_len {
         result_array_builder.append_n(result_len - last_end, fill_value);
     }
     let boolean_result = result_array_builder.finish();
 
     Ok(ColumnarValue::Array(Arc::new(boolean_result)))
+}
+
+/// Selects undecided rows when some are false and either `conjunct` is
+/// volatile (it must never be evaluated on rows that don't need it), or at
+/// most [`PRE_SELECTION_THRESHOLD`] of the original batch remain and evaluating
+/// `conjunct` on all rows is not cheap and infallible.
+fn rows_to_filter_before(
+    conjunct: &Arc<dyn PhysicalExpr>,
+    is_volatile: bool,
+    result: &ColumnarValue,
+    schema: &Schema,
+    num_rows: usize,
+) -> Option<BooleanArray> {
+    let undecided = undecided_rows(result)?;
+    let undecided_count = undecided.true_count();
+    // Classify last: it walks the whole conjunct.
+    (is_volatile
+        || (undecided_count as f32 / num_rows as f32 <= PRE_SELECTION_THRESHOLD
+            && !is_cheap_and_infallible(conjunct, schema)))
+    .then_some(undecided)
+}
+
+/// The rows of the `AND` result so far that are not `false`, if any are `false`.
+fn undecided_rows(result: &ColumnarValue) -> Option<BooleanArray> {
+    let ColumnarValue::Array(array) = result else {
+        return None;
+    };
+    let array = array.as_boolean();
+    array.has_false().then(|| not_false(array))
+}
+
+/// Keeps only the `undecided` rows of `input` and `result`, and records the
+/// selection for the final scatter.
+fn select_rows(
+    undecided: BooleanArray,
+    result: &mut ColumnarValue,
+    input: &mut Cow<'_, RecordBatch>,
+    selections: &mut Vec<BooleanArray>,
+) -> Result<()> {
+    let array = result.to_array(input.num_rows())?;
+    // Every kept row is true when there are no NULLs.
+    *result = if array.null_count() == 0 {
+        ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+    } else {
+        ColumnarValue::Array(filter(&array, &undecided)?)
+    };
+    *input = Cow::Owned(filter_record_batch(input, &undecided)?);
+    selections.push(undecided);
+    Ok(())
+}
+
+/// Whether evaluating `expr` on all rows is cheap and cannot fail.
+/// Inspired by `reorder_predicates`' cheap forms, with fallible forms excluded.
+fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    use crate::expressions::{
+        CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
+    };
+    use Operator::*;
+
+    let is_number = |expr: &Arc<dyn PhysicalExpr>| {
+        expr.data_type(schema)
+            .is_ok_and(|t| t.is_integer() || t.is_floating())
+    };
+    let is_cheap = if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        match binary.op {
+            Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom
+            | And | Or => true,
+            // Wraps on overflow instead of failing.
+            Plus | Minus | Multiply => {
+                !binary.fail_on_overflow
+                    && is_number(&binary.left)
+                    && is_number(&binary.right)
+            }
+            _ => false,
+        }
+    } else if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        cast.expr()
+            .data_type(schema)
+            .is_ok_and(|from| cast.is_bigger_cast(&from))
+    } else {
+        expr.is::<Column>()
+            || expr.is::<Literal>()
+            || expr.is::<InListExpr>()
+            || expr.is::<NotExpr>()
+            || expr.is::<IsNullExpr>()
+            || expr.is::<IsNotNullExpr>()
+    };
+    is_cheap
+        && expr
+            .children()
+            .into_iter()
+            .all(|child| is_cheap_and_infallible(child, schema))
+}
+
+/// Calls `f` on each conjunct of the `AND` chain under `expr`, left to right,
+/// until it returns `false`. Walks the tree in place, so it doesn't allocate.
+fn for_each_conjunct(
+    expr: &Arc<dyn PhysicalExpr>,
+    is_volatile: bool,
+    f: &mut impl FnMut(&Arc<dyn PhysicalExpr>, bool) -> Result<bool>,
+) -> Result<bool> {
+    match expr.downcast_ref::<BinaryExpr>() {
+        // Each conjunct's volatility is stored on its parent `AND`.
+        Some(binary) if binary.op == Operator::And => {
+            Ok(
+                for_each_conjunct(&binary.left, binary.left_is_volatile(), f)?
+                    && for_each_conjunct(&binary.right, binary.right_is_volatile(), f)?,
+            )
+        }
+        _ => f(expr, is_volatile),
+    }
+}
+
+/// Whether every row is already `false`.
+fn is_all_false(value: &ColumnarValue) -> bool {
+    match value {
+        ColumnarValue::Array(array) => {
+            let array = array.as_boolean();
+            array.null_count() == 0 && !array.has_true()
+        }
+        ColumnarValue::Scalar(scalar) => *scalar == ScalarValue::Boolean(Some(false)),
+    }
+}
+
+/// Scatters `result` back to all rows of `selection`; dropped rows are `false`.
+fn unfilter(selection: BooleanArray, result: ColumnarValue) -> Result<ColumnarValue> {
+    let result = result.into_array(selection.true_count())?;
+    let result = result.as_boolean();
+    if result.null_count() == 0 {
+        if !result.has_false() {
+            return Ok(ColumnarValue::Array(Arc::new(selection)));
+        }
+        if !result.has_true() {
+            return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(false))));
+        }
+    }
+    pre_selection_scatter(&selection, Some(result), false)
+}
+
+/// A null-free mask of the rows of `array` that are `true` or `NULL`.
+fn not_false(array: &BooleanArray) -> BooleanArray {
+    let values = match array.nulls() {
+        Some(nulls) => array.values() | &!nulls.inner(),
+        None => array.values().clone(),
+    };
+    BooleanArray::new(values, None)
+}
+
+/// A null-free mask of the rows of `array` that are `false` or `NULL`.
+fn not_true(array: &BooleanArray) -> BooleanArray {
+    let values = match array.nulls() {
+        Some(nulls) => !&(array.values() & nulls.inner()),
+        None => !array.values(),
+    };
+    BooleanArray::new(values, None)
+}
+
+/// Kleene `AND` of `lhs` and `rhs` over `num_rows` rows.
+fn and_kleene_columnar(
+    lhs: ColumnarValue,
+    rhs: ColumnarValue,
+    num_rows: usize,
+) -> Result<ColumnarValue> {
+    use ColumnarValue::Scalar;
+    use ScalarValue::Boolean;
+
+    if rhs.data_type() != DataType::Boolean {
+        return internal_err!("Cannot evaluate AND with a {} operand", rhs.data_type());
+    }
+    Ok(match (lhs, rhs) {
+        (Scalar(Boolean(Some(true))), other) | (other, Scalar(Boolean(Some(true)))) => {
+            other
+        }
+        (Scalar(Boolean(Some(false))), _) | (_, Scalar(Boolean(Some(false)))) => {
+            Scalar(Boolean(Some(false)))
+        }
+        (lhs, rhs) => {
+            let lhs = lhs.into_array(num_rows)?;
+            let rhs = rhs.into_array(num_rows)?;
+            ColumnarValue::Array(Arc::new(and_kleene(
+                lhs.as_boolean(),
+                rhs.as_boolean(),
+            )?))
+        }
+    })
 }
 
 /// Create a binary expression whose arguments are correctly coerced.
@@ -4425,6 +4732,27 @@ mod tests {
     }
 
     #[test]
+    fn distinct_from_op_nullability() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("nullable", DataType::Boolean, true),
+            Field::new("non_nullable", DataType::Boolean, false),
+        ]);
+        let cases = [
+            (Operator::IsDistinctFrom, "nullable", false),
+            (Operator::IsNotDistinctFrom, "nullable", false),
+            (Operator::Eq, "nullable", true),
+            (Operator::Eq, "non_nullable", false),
+        ];
+
+        for (op, column, expected) in cases {
+            let expr = BinaryExpr::new(col(column, &schema)?, op, lit(true));
+            assert_eq!(expr.nullable(&schema)?, expected, "{op} with {column}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn is_not_distinct_from_op_bool() {
         let (schema, a, b) = bool_test_arrays();
         let expected = [
@@ -5844,7 +6172,7 @@ mod tests {
             .unwrap()
             .into_array(batch.num_rows())
             .unwrap();
-        let expected: BooleanArray = [None].iter().collect();
+        let expected = BooleanArray::from(vec![None]);
         assert_eq!(result.as_ref(), &expected);
     }
 
@@ -6681,6 +7009,7 @@ mod tests {
 
     #[test]
     fn test_check_short_circuit() {
+        // A non-volatile RHS (`false`), so only the LHS decides the strategy
         // Test with non-nullable arrays
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int32, false),
@@ -6694,38 +7023,11 @@ mod tests {
         )
         .unwrap();
 
-        // op: AND left: all false
-        let left_expr = logical2physical(&logical_col("a").eq(expr_lit(2)), &schema);
-        let left_value = left_expr.evaluate(&batch).unwrap();
-        assert!(matches!(
-            check_short_circuit(&left_value, &Operator::And),
-            ShortCircuitStrategy::ReturnLeft
-        ));
-
-        // op: AND left: not all false
-        let left_expr = logical2physical(&logical_col("a").eq(expr_lit(3)), &schema);
-        let left_value = left_expr.evaluate(&batch).unwrap();
-        let ColumnarValue::Array(array) = &left_value else {
-            panic!("Expected ColumnarValue::Array");
-        };
-        let ShortCircuitStrategy::PreSelection { mask, fill_value } =
-            check_short_circuit(&left_value, &Operator::And)
-        else {
-            panic!("Expected ShortCircuitStrategy::PreSelection");
-        };
-        // For AND, the mask selects the rows where the LHS is true and the
-        // unselected rows are filled with `false`.
-        assert!(!fill_value);
-        let expected_boolean_arr: Vec<_> =
-            as_boolean_array(array).unwrap().iter().collect();
-        let boolean_arr: Vec<_> = mask.iter().collect();
-        assert_eq!(expected_boolean_arr, boolean_arr);
-
         // op: OR left: all true
         let left_expr = logical2physical(&logical_col("a").gt(expr_lit(0)), &schema);
         let left_value = left_expr.evaluate(&batch).unwrap();
         assert!(matches!(
-            check_short_circuit(&left_value, &Operator::Or),
+            check_short_circuit_for_or(&left_value, false),
             ShortCircuitStrategy::ReturnLeft
         ));
 
@@ -6737,7 +7039,7 @@ mod tests {
             panic!("Expected ColumnarValue::Array");
         };
         let ShortCircuitStrategy::PreSelection { mask, fill_value } =
-            check_short_circuit(&left_value, &Operator::Or)
+            check_short_circuit_for_or(&left_value, false)
         else {
             panic!("Expected ShortCircuitStrategy::PreSelection");
         };
@@ -6757,7 +7059,7 @@ mod tests {
             logical2physical(&logical_col("a").gt(expr_lit(4)), &schema);
         let left_value = left_expr.evaluate(&batch).unwrap();
         assert!(matches!(
-            check_short_circuit(&left_value, &Operator::Or),
+            check_short_circuit_for_or(&left_value, false),
             ShortCircuitStrategy::None
         ));
 
@@ -6789,17 +7091,11 @@ mod tests {
         )
         .unwrap();
 
-        // Case: Mixed values with nulls - shouldn't short-circuit for AND
+        // Case: Mixed values with nulls, 60% not true: OR falls back to normal evaluation
         let mixed_nulls = logical2physical(&logical_col("c"), &schema_nullable);
         let mixed_nulls_value = mixed_nulls.evaluate(&batch_nullable).unwrap();
         assert!(matches!(
-            check_short_circuit(&mixed_nulls_value, &Operator::And),
-            ShortCircuitStrategy::None
-        ));
-
-        // Case: Mixed values with nulls - shouldn't short-circuit for OR
-        assert!(matches!(
-            check_short_circuit(&mixed_nulls_value, &Operator::Or),
+            check_short_circuit_for_or(&mixed_nulls_value, false),
             ShortCircuitStrategy::None
         ));
 
@@ -6814,13 +7110,9 @@ mod tests {
         let null_expr = logical2physical(&logical_col("e"), &null_batch.schema());
         let null_value = null_expr.evaluate(&null_batch).unwrap();
 
-        // All nulls shouldn't short-circuit for AND or OR
+        // All nulls shouldn't short-circuit for OR
         assert!(matches!(
-            check_short_circuit(&null_value, &Operator::And),
-            ShortCircuitStrategy::None
-        ));
-        assert!(matches!(
-            check_short_circuit(&null_value, &Operator::Or),
+            check_short_circuit_for_or(&null_value, false),
             ShortCircuitStrategy::None
         ));
 
@@ -6828,41 +7120,26 @@ mod tests {
         // Scalar true
         let scalar_true = ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)));
         assert!(matches!(
-            check_short_circuit(&scalar_true, &Operator::Or),
+            check_short_circuit_for_or(&scalar_true, false),
             ShortCircuitStrategy::ReturnLeft
         )); // Should short-circuit OR
-        assert!(matches!(
-            check_short_circuit(&scalar_true, &Operator::And),
-            ShortCircuitStrategy::ReturnRight
-        )); // Should return the RHS for AND
 
         // Scalar false
         let scalar_false = ColumnarValue::Scalar(ScalarValue::Boolean(Some(false)));
         assert!(matches!(
-            check_short_circuit(&scalar_false, &Operator::And),
-            ShortCircuitStrategy::ReturnLeft
-        )); // Should short-circuit AND
-        assert!(matches!(
-            check_short_circuit(&scalar_false, &Operator::Or),
+            check_short_circuit_for_or(&scalar_false, false),
             ShortCircuitStrategy::ReturnRight
         )); // Should return the RHS for OR
 
         // Scalar null
         let scalar_null = ColumnarValue::Scalar(ScalarValue::Boolean(None));
         assert!(matches!(
-            check_short_circuit(&scalar_null, &Operator::And),
-            ShortCircuitStrategy::None
-        ));
-        assert!(matches!(
-            check_short_circuit(&scalar_null, &Operator::Or),
+            check_short_circuit_for_or(&scalar_null, false),
             ShortCircuitStrategy::None
         ));
     }
 
-    /// Test for [pre_selection_scatter].
-    ///
-    /// `check_short_circuit` only calls this helper with a non-empty,
-    /// non-null mask that is neither all true nor all false.
+    /// Tests [`pre_selection_scatter`] with non-empty, null-free, mixed masks.
     #[test]
     fn test_pre_selection_scatter() {
         fn create_bool_array(bools: Vec<bool>) -> BooleanArray {
@@ -7034,10 +7311,25 @@ mod tests {
             Field::new("d", DataType::Boolean, true),
         ]));
 
-        // `c` is mostly true (2/10 false => 20% <= threshold) so OR pre-selects.
-        let c = BooleanArray::from(vec![
-            true, true, false, true, true, true, true, false, true, true,
-        ]);
+        // `c` is mostly true (2/10 not true => 20% <= threshold) so OR pre-selects.
+        let c_cases = vec![
+            BooleanArray::from(vec![
+                true, true, false, true, true, true, true, false, true, true,
+            ]),
+            // NULL LHS with a `false` RHS on row 0: `NULL OR false` is NULL.
+            BooleanArray::from(vec![
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(true),
+            ]),
+        ];
 
         let d_cases = vec![
             // Mixed RHS with nulls exercises scatter and null copy.
@@ -7059,26 +7351,473 @@ mod tests {
             BooleanArray::from(vec![Some(false); 10]),
         ];
 
-        for d in d_cases {
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(c.clone()) as ArrayRef,
-                    Arc::new(d.clone()) as ArrayRef,
-                ],
-            )
-            .unwrap();
+        for c in &c_cases {
+            for d in &d_cases {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(c.clone()) as ArrayRef,
+                        Arc::new(d.clone()) as ArrayRef,
+                    ],
+                )
+                .unwrap();
 
-            let expr = logical2physical(&logical_col("c").or(logical_col("d")), &schema);
-            let result = expr.evaluate(&batch).unwrap().into_array(c.len()).unwrap();
+                let expr =
+                    logical2physical(&logical_col("c").or(logical_col("d")), &schema);
+                let result = expr.evaluate(&batch).unwrap().into_array(c.len()).unwrap();
 
-            let expected = or_kleene(&c, &d).unwrap();
-            assert_eq!(
-                expected,
-                *result.as_boolean(),
-                "OR pre-selection must match Kleene OR for d = {d:?}"
-            );
+                let expected = or_kleene(c, d).unwrap();
+                assert_eq!(
+                    expected,
+                    *result.as_boolean(),
+                    "OR pre-selection must match Kleene OR for c = {c:?}, d = {d:?}"
+                );
+            }
         }
+    }
+
+    fn left_deep_and(conjuncts: &[Arc<dyn PhysicalExpr>]) -> Arc<dyn PhysicalExpr> {
+        conjuncts
+            .iter()
+            .cloned()
+            .reduce(|l, r| Arc::new(BinaryExpr::new(l, Operator::And, r)))
+            .unwrap()
+    }
+
+    fn right_deep_and(conjuncts: &[Arc<dyn PhysicalExpr>]) -> Arc<dyn PhysicalExpr> {
+        conjuncts
+            .iter()
+            .cloned()
+            .rev()
+            .reduce(|r, l| Arc::new(BinaryExpr::new(l, Operator::And, r)))
+            .unwrap()
+    }
+
+    fn balanced_and(conjuncts: &[Arc<dyn PhysicalExpr>]) -> Arc<dyn PhysicalExpr> {
+        if let [conjunct] = conjuncts {
+            return Arc::clone(conjunct);
+        }
+        let (l, r) = conjuncts.split_at(conjuncts.len() / 2);
+        Arc::new(BinaryExpr::new(
+            balanced_and(l),
+            Operator::And,
+            balanced_and(r),
+        ))
+    }
+
+    type RowCountLog = Arc<std::sync::Mutex<Vec<(usize, usize)>>>;
+
+    /// Records rows seen by each conjunct and bypasses the cheap-expression path.
+    #[derive(Debug)]
+    struct RowCountRecorder {
+        id: usize,
+        inner: Arc<dyn PhysicalExpr>,
+        log: RowCountLog,
+    }
+
+    impl RowCountRecorder {
+        fn wrap(
+            id: usize,
+            inner: &Arc<dyn PhysicalExpr>,
+            log: &RowCountLog,
+        ) -> Arc<dyn PhysicalExpr> {
+            Arc::new(Self {
+                id,
+                inner: Arc::clone(inner),
+                log: Arc::clone(log),
+            })
+        }
+    }
+
+    impl PartialEq for RowCountRecorder {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id && self.inner.eq(&other.inner)
+        }
+    }
+
+    impl Eq for RowCountRecorder {}
+
+    impl Hash for RowCountRecorder {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+            self.inner.hash(state);
+        }
+    }
+
+    impl std::fmt::Display for RowCountRecorder {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "{}", self.inner)
+        }
+    }
+
+    impl PhysicalExpr for RowCountRecorder {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            self.inner.data_type(input_schema)
+        }
+
+        fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+            self.inner.nullable(input_schema)
+        }
+
+        fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+            self.log.lock().unwrap().push((self.id, batch.num_rows()));
+            self.inner.evaluate(batch)
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.inner]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Self::wrap(self.id, &children.swap_remove(0), &self.log))
+        }
+
+        fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.inner.fmt_sql(f)
+        }
+    }
+
+    #[test]
+    fn test_conjunction_matches_kleene_and() -> Result<()> {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let log = RowCountLog::default();
+        let mut rng = StdRng::seed_from_u64(25035);
+        for num_rows in [0, 1, 7, 100, 1000] {
+            for _ in 0..50 {
+                let mut fields = vec![];
+                let mut columns: Vec<ArrayRef> = vec![];
+                let mut conjuncts: Vec<Arc<dyn PhysicalExpr>> = vec![];
+                let mut expected: Option<BooleanArray> = None;
+                for id in 0..rng.random_range(2..=6) {
+                    // Mostly nullable columns, sometimes a boolean literal.
+                    let (conjunct, values): (Arc<dyn PhysicalExpr>, BooleanArray) = if rng
+                        .random_bool(0.15)
+                    {
+                        let value =
+                            [Some(true), Some(false), None][rng.random_range(0..3)];
+                        (
+                            lit(ScalarValue::Boolean(value)),
+                            vec![value; num_rows].into(),
+                        )
+                    } else {
+                        let p_true = [0.05, 0.3, 0.7, 0.95, 1.0][rng.random_range(0..5)];
+                        let p_null = [0.0, 0.0, 0.1, 0.5][rng.random_range(0..4)];
+                        let values = (0..num_rows)
+                            .map(|_| {
+                                (!rng.random_bool(p_null))
+                                    .then(|| rng.random_bool(p_true))
+                            })
+                            .collect::<BooleanArray>();
+                        let index = columns.len();
+                        let name = format!("c{index}");
+                        fields.push(Field::new(&name, DataType::Boolean, true));
+                        columns.push(Arc::new(values.clone()));
+                        (Arc::new(Column::new(&name, index)), values)
+                    };
+                    // Opaque half the time, so filtering kicks in.
+                    let conjunct = if rng.random_bool(0.5) {
+                        RowCountRecorder::wrap(id, &conjunct, &log)
+                    } else {
+                        conjunct
+                    };
+                    conjuncts.push(conjunct);
+                    expected = Some(match expected {
+                        None => values,
+                        Some(acc) => and_kleene(&acc, &values)?,
+                    });
+                }
+                let expected = expected.unwrap();
+                let batch = RecordBatch::try_new_with_options(
+                    Arc::new(Schema::new(fields)),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+                )?;
+
+                for expr in [
+                    left_deep_and(&conjuncts),
+                    right_deep_and(&conjuncts),
+                    balanced_and(&conjuncts),
+                ] {
+                    let result = expr.evaluate(&batch)?.into_array(num_rows)?;
+                    assert_eq!(&expected, result.as_boolean(), "{expr}");
+                }
+            }
+        }
+        // Filtering did kick in.
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|(_, rows)| (8..100).contains(rows)));
+        Ok(())
+    }
+
+    /// Compares three tree shapes and records rows seen by each conjunct.
+    fn evaluate_recorded_conjunction(
+        conjuncts: &[Arc<dyn PhysicalExpr>],
+        batch: &RecordBatch,
+    ) -> Result<(ArrayRef, Vec<usize>)> {
+        let log = RowCountLog::default();
+        let recorded: Vec<_> = conjuncts
+            .iter()
+            .enumerate()
+            .map(|(id, conjunct)| RowCountRecorder::wrap(id, conjunct, &log))
+            .collect();
+
+        let mut outcomes = vec![];
+        for expr in [
+            left_deep_and(&recorded),
+            right_deep_and(&recorded),
+            balanced_and(&recorded),
+        ] {
+            let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+            let log = std::mem::take(&mut *log.lock().unwrap());
+            let (ids, rows): (Vec<_>, Vec<_>) = log.into_iter().unzip();
+            assert_eq!(ids, (0..conjuncts.len()).collect::<Vec<_>>(), "{expr}");
+            outcomes.push((result, rows));
+        }
+        // Tree shape must not change results or row counts.
+        assert!(outcomes.windows(2).all(|w| w[0] == w[1]), "{outcomes:?}");
+        Ok(outcomes.swap_remove(0))
+    }
+
+    #[test]
+    fn test_conjunction_filters_to_undecided_rows() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from_iter_values(0..100))],
+        )?;
+        let id_lt =
+            |n: i32| logical2physical(&logical_col("id").lt(expr_lit(n)), &schema);
+
+        let (result, rows) = evaluate_recorded_conjunction(
+            &[
+                id_lt(50),
+                id_lt(30),
+                id_lt(20),
+                // Filter when 20% remain.
+                id_lt(10),
+                // Filter again to the undecided rows.
+                logical2physical(&logical_col("id").gt_eq(expr_lit(0)), &schema),
+                id_lt(5),
+            ],
+            &batch,
+        )?;
+        assert_eq!(rows, vec![100, 100, 100, 20, 10, 10]);
+        let expected: BooleanArray = (0..100).map(|id| Some(id < 5)).collect();
+        assert_eq!(&expected, result.as_boolean());
+        Ok(())
+    }
+
+    #[test]
+    fn test_conjunction_keeps_null_rows_undecided() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Boolean, true),
+        ]));
+        // `c` is NULL for ids 0..10, true for 10..15 and false otherwise.
+        let c: BooleanArray = (0..100).map(|id| (id >= 10).then_some(id < 15)).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from_iter_values(0..100)), Arc::new(c)],
+        )?;
+
+        let (result, rows) = evaluate_recorded_conjunction(
+            &[
+                logical2physical(&logical_col("c"), &schema),
+                logical2physical(&logical_col("id").gt_eq(expr_lit(5)), &schema),
+            ],
+            &batch,
+        )?;
+        // Keep all 10 NULL rows and the 5 true rows.
+        assert_eq!(rows, vec![100, 15]);
+        // A later false resolves the first 5 NULL rows.
+        let expected: BooleanArray = (0..100)
+            .map(|id| match id {
+                0..5 => Some(false),
+                5..10 => None,
+                10..15 => Some(true),
+                _ => Some(false),
+            })
+            .collect();
+        assert_eq!(&expected, result.as_boolean());
+        Ok(())
+    }
+
+    #[test]
+    fn test_conjunction_filters_before_fallible_conjunct() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]));
+        // `a` is only non-zero where `id < 10`.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..100)),
+                Arc::new(Int32Array::from_iter_values(
+                    (0..100).map(|id| if id < 10 { id + 1 } else { 0 }),
+                )),
+            ],
+        )?;
+        let conjuncts = [
+            logical2physical(&logical_col("id").gt_eq(expr_lit(0)), &schema),
+            logical2physical(&logical_col("id").lt(expr_lit(10)), &schema),
+            // Divides by zero on the other 90 rows.
+            logical2physical(
+                &(expr_lit(100) / logical_col("a")).gt(expr_lit(1)),
+                &schema,
+            ),
+        ];
+
+        let expected: BooleanArray = (0..100).map(|id| Some(id < 10)).collect();
+        for expr in [
+            left_deep_and(&conjuncts),
+            right_deep_and(&conjuncts),
+            balanced_and(&conjuncts),
+        ] {
+            let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+            assert_eq!(&expected, result.as_boolean(), "{expr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_cheap_and_infallible() {
+        use datafusion_expr::{binary_expr, cast, not};
+
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+            Field::new("c", DataType::Boolean, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let is_cheap = |expr: &datafusion_expr::Expr| {
+            is_cheap_and_infallible(&logical2physical(expr, &schema), &schema)
+        };
+        let (a, b, c, s) = (
+            logical_col("a"),
+            logical_col("b"),
+            logical_col("c"),
+            logical_col("s"),
+        );
+
+        assert!(is_cheap(&a.clone().lt(expr_lit(5))));
+        assert!(is_cheap(&a.clone().eq(b.clone()).and(not(c.clone()))));
+        assert!(is_cheap(
+            &c.clone().is_null().or(a.clone().gt_eq(expr_lit(1)))
+        ));
+        assert!(is_cheap(&binary_expr(
+            a.clone(),
+            Operator::IsDistinctFrom,
+            b.clone(),
+        )));
+        assert!(is_cheap(&s.clone().not_eq(expr_lit("x"))));
+        assert!(is_cheap(
+            &a.clone().in_list(vec![expr_lit(1), expr_lit(2)], false)
+        ));
+        // Widening and wrapping arithmetic cannot fail.
+        assert!(is_cheap(
+            &cast(a.clone(), DataType::Int64).lt(expr_lit(5i64))
+        ));
+        assert!(is_cheap(
+            &(a.clone() * b.clone() - expr_lit(1)).gt(a.clone())
+        ));
+
+        // Narrowing, parsing, division, and checked arithmetic can fail.
+        let checked_plus = BinaryExpr::new(
+            logical2physical(&a, &schema),
+            Operator::Plus,
+            logical2physical(&b, &schema),
+        )
+        .with_fail_on_overflow(true);
+        assert!(!is_cheap_and_infallible(
+            &(Arc::new(checked_plus) as _),
+            &schema
+        ));
+        assert!(!is_cheap(
+            &cast(a.clone(), DataType::Int8).lt(expr_lit(5i8))
+        ));
+        assert!(!is_cheap(&cast(s.clone(), DataType::Int32).gt(a.clone())));
+        assert!(!is_cheap(&(expr_lit(10) / a.clone()).gt(expr_lit(1))));
+        assert!(!is_cheap(&a.in_list(vec![expr_lit(10) / b.clone()], false)));
+        assert!(!is_cheap(&s.clone().like(expr_lit("x%"))));
+        assert!(!is_cheap(&binary_expr(
+            s,
+            Operator::RegexMatch,
+            expr_lit("x")
+        )));
+    }
+
+    #[test]
+    fn test_rows_to_filter_before() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let cheap = logical2physical(&logical_col("a").lt(expr_lit(5)), &schema);
+        let fallible =
+            logical2physical(&(expr_lit(10) / logical_col("a")).gt(expr_lit(1)), &schema);
+        // 1 true and 1 NULL row out of 10.
+        let few_left = ColumnarValue::Array(Arc::new(BooleanArray::from(
+            (0..10)
+                .map(|i| (i != 1).then_some(i == 0))
+                .collect::<Vec<_>>(),
+        )));
+        let many_left = ColumnarValue::Array(Arc::new(BooleanArray::from(
+            (0..10).map(|i| Some(i < 3)).collect::<Vec<_>>(),
+        )));
+        let all_true = ColumnarValue::Array(Arc::new(BooleanArray::from(vec![true; 10])));
+
+        // Filter before fallible work when few rows remain; keep NULLs.
+        let expected = BooleanArray::from((0..10).map(|i| i < 2).collect::<Vec<_>>());
+        assert_eq!(
+            rows_to_filter_before(&fallible, false, &few_left, &schema, 10),
+            Some(expected)
+        );
+        assert_eq!(
+            rows_to_filter_before(&cheap, false, &few_left, &schema, 10),
+            None
+        );
+        assert_eq!(
+            rows_to_filter_before(&fallible, false, &many_left, &schema, 10),
+            None
+        );
+        assert_eq!(
+            rows_to_filter_before(&fallible, false, &all_true, &schema, 10),
+            None
+        );
+        let scalar = ColumnarValue::Scalar(ScalarValue::Boolean(None));
+        assert_eq!(
+            rows_to_filter_before(&fallible, false, &scalar, &schema, 10),
+            None
+        );
+    }
+
+    #[test]
+    fn test_conjunction_rejects_non_boolean_operand() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Boolean, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(BooleanArray::from(vec![true, false])),
+            ],
+        )?;
+        let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+
+        for expr in [
+            BinaryExpr::new(Arc::clone(&a), Operator::And, Arc::clone(&b)),
+            BinaryExpr::new(b, Operator::And, a),
+        ] {
+            let err = expr.evaluate(&batch).unwrap_err();
+            assert_contains!(err.to_string(), "Cannot evaluate AND with a Int32 operand");
+        }
+        Ok(())
     }
 
     #[test]
@@ -7757,5 +8496,963 @@ mod tests {
         assert!(!bool_array.value(3));
 
         Ok(())
+    }
+
+    /// Tests that the right side of `AND` / `OR` is only evaluated on the rows
+    /// that need it, for every selectivity (not only those that hit the
+    /// [`PRE_SELECTION_THRESHOLD`] heuristics).
+    ///
+    /// The right side is a [`Probe`] that knows which rows it is allowed to see.
+    mod short_circuit {
+        use super::*;
+        use datafusion_common::exec_err;
+        use std::fmt::{Display, Formatter};
+        use std::hash::Hasher;
+        use std::ops::Range;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        const N: usize = 1000;
+
+        /// Fraction of rows that need the right side. Covers the extremes and
+        /// values around the threshold, so changing [`PRE_SELECTION_THRESHOLD`]
+        /// won't make the tests irrelevant.
+        const SELECTIVITIES: &[f32] = &[
+            0.0,
+            0.01,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            0.9,
+            0.99,
+            1.0,
+            PRE_SELECTION_THRESHOLD / 2.0,
+            PRE_SELECTION_THRESHOLD,
+            PRE_SELECTION_THRESHOLD * 2.0,
+            1.0 - PRE_SELECTION_THRESHOLD / 2.0,
+            1.0 - PRE_SELECTION_THRESHOLD,
+            1.0 - PRE_SELECTION_THRESHOLD * 2.0,
+        ];
+
+        // -------------------------------------------------------------------
+        // 1. volatile RHS: evaluated exactly once on each needed row
+        //    (the probe panics if it sees any other row)
+        // -------------------------------------------------------------------
+
+        #[test]
+        fn and_volatile_rhs_only_evaluated_on_needed_rows() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                // `col_1 < s AND probe`: only rows where col_1 < s need the probe
+                let probe = Probe::new(Mode::Volatile, 0.0..s);
+                let expr = and(col_1_lt(s), Arc::clone(&probe) as _);
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL AND NULL is NULL
+                        None => None,
+                        Some(v) if v >= s => Some(false),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+                assert_eq!(
+                    probe.rows.load(Relaxed),
+                    needed_rows(&batch, 0.0..s),
+                    "selectivity={s}"
+                );
+            }
+        }
+
+        #[test]
+        fn nested_and_volatile_rhs_only_evaluated_on_needed_rows() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                // `col_1 < s AND (col_1 >= s/2 AND probe)`:
+                // only rows where s/2 <= col_1 < s need the probe
+                let probe = Probe::new(Mode::Volatile, s / 2.0..s);
+                let expr = and(
+                    col_1_lt(s),
+                    and(col_1_gt_eq(s / 2.0), Arc::clone(&probe) as _),
+                );
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL AND NULL is NULL
+                        None => None,
+                        Some(v) if v >= s || v < s / 2.0 => Some(false),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+                assert_eq!(
+                    probe.rows.load(Relaxed),
+                    needed_rows(&batch, s / 2.0..s),
+                    "selectivity={s}"
+                );
+            }
+        }
+
+        #[test]
+        fn nested_and_volatile_inner_lhs_only_evaluated_on_needed_rows() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                // `col_1 < s AND (probe AND col_1 >= s/2)`:
+                // only rows where col_1 < s need the probe
+                let probe = Probe::new(Mode::Volatile, 0.0..s);
+                let expr = and(
+                    col_1_lt(s),
+                    and(Arc::clone(&probe) as _, col_1_gt_eq(s / 2.0)),
+                );
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL AND NULL is NULL
+                        None => None,
+                        Some(v) if v >= s || v < s / 2.0 => Some(false),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+                assert_eq!(
+                    probe.rows.load(Relaxed),
+                    needed_rows(&batch, 0.0..s),
+                    "selectivity={s}"
+                );
+            }
+        }
+
+        #[test]
+        fn and_volatile_rhs_only_evaluated_on_needed_rows_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    // `col_1 < s AND probe`: only rows where col_1 < s or col_1 is NULL need the probe
+                    let probe =
+                        Probe::with_null_output(Mode::Volatile, 0.0..s, null_output);
+                    let expr = and(col_1_lt(s), Arc::clone(&probe) as _);
+
+                    let result = evaluate(&expr, &batch).unwrap();
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL AND NULL is NULL, NULL AND false is false
+                            None => null_output,
+                            Some(v) if v >= s => Some(false),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                    assert_eq!(
+                        probe.rows.load(Relaxed),
+                        needed_rows(&batch, 0.0..s),
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn nested_and_volatile_rhs_only_evaluated_on_needed_rows_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    // `col_1 < s AND (col_1 >= s/2 AND probe)`:
+                    // only rows where s/2 <= col_1 < s or col_1 is NULL need the probe
+                    let probe =
+                        Probe::with_null_output(Mode::Volatile, s / 2.0..s, null_output);
+                    let expr = and(
+                        col_1_lt(s),
+                        and(col_1_gt_eq(s / 2.0), Arc::clone(&probe) as _),
+                    );
+
+                    let result = evaluate(&expr, &batch).unwrap();
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL AND NULL is NULL, NULL AND false is false
+                            None => null_output,
+                            Some(v) if v >= s || v < s / 2.0 => Some(false),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                    assert_eq!(
+                        probe.rows.load(Relaxed),
+                        needed_rows(&batch, s / 2.0..s),
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn or_volatile_rhs_only_evaluated_on_needed_rows() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                // `col_1 >= s OR probe`: only rows where col_1 < s need the probe
+                let probe = Probe::new(Mode::Volatile, 0.0..s);
+                let expr = or(col_1_gt_eq(s), Arc::clone(&probe) as _);
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL OR NULL is NULL
+                        None => None,
+                        Some(v) if v >= s => Some(true),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+                assert_eq!(
+                    probe.rows.load(Relaxed),
+                    needed_rows(&batch, 0.0..s),
+                    "selectivity={s}"
+                );
+            }
+        }
+
+        #[test]
+        fn nested_or_volatile_rhs_only_evaluated_on_needed_rows() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                // `col_1 >= s OR (col_1 < s/2 OR probe)`:
+                // only rows where s/2 <= col_1 < s need the probe
+                let probe = Probe::new(Mode::Volatile, s / 2.0..s);
+                let expr = or(
+                    col_1_gt_eq(s),
+                    or(col_1_lt(s / 2.0), Arc::clone(&probe) as _),
+                );
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL OR NULL is NULL
+                        None => None,
+                        Some(v) if v >= s || v < s / 2.0 => Some(true),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+                assert_eq!(
+                    probe.rows.load(Relaxed),
+                    needed_rows(&batch, s / 2.0..s),
+                    "selectivity={s}"
+                );
+            }
+        }
+
+        #[test]
+        fn or_over_and_volatile_inner_lhs_only_evaluated_on_needed_rows() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                // `col_1 >= s OR (probe AND col_1 < s/2)`:
+                // only rows where col_1 < s need the probe
+                let probe = Probe::new(Mode::Volatile, 0.0..s);
+                let expr = or(
+                    col_1_gt_eq(s),
+                    and(Arc::clone(&probe) as _, col_1_lt(s / 2.0)),
+                );
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL AND NULL is NULL
+                        None => None,
+                        Some(v) if v >= s => Some(true),
+                        Some(v) if v >= s / 2.0 => Some(false),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+                assert_eq!(
+                    probe.rows.load(Relaxed),
+                    needed_rows(&batch, 0.0..s),
+                    "selectivity={s}"
+                );
+            }
+        }
+
+        #[test]
+        fn or_volatile_rhs_only_evaluated_on_needed_rows_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    // `col_1 >= s OR probe`: rows where col_1 < s or col_1 is NULL
+                    // need the probe (`NULL OR true` is true)
+                    let probe =
+                        Probe::with_null_output(Mode::Volatile, 0.0..s, null_output);
+                    let expr = or(col_1_gt_eq(s), Arc::clone(&probe) as _);
+
+                    let result = evaluate(&expr, &batch).unwrap();
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL OR NULL and NULL OR false are both NULL
+                            None => None,
+                            Some(v) if v >= s => Some(true),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                    assert_eq!(
+                        probe.rows.load(Relaxed),
+                        needed_rows(&batch, 0.0..s),
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn nested_or_volatile_rhs_only_evaluated_on_needed_rows_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    // `col_1 >= s OR (col_1 < s/2 OR probe)`: rows where
+                    // s/2 <= col_1 < s or col_1 is NULL need the probe
+                    let probe =
+                        Probe::with_null_output(Mode::Volatile, s / 2.0..s, null_output);
+                    let expr = or(
+                        col_1_gt_eq(s),
+                        or(col_1_lt(s / 2.0), Arc::clone(&probe) as _),
+                    );
+
+                    let result = evaluate(&expr, &batch).unwrap();
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL OR NULL and NULL OR false are both NULL
+                            None => None,
+                            Some(v) if v >= s || v < s / 2.0 => Some(true),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                    assert_eq!(
+                        probe.rows.load(Relaxed),
+                        needed_rows(&batch, s / 2.0..s),
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn long_or_chain_decides_rows_like_a_single_or() {
+            for batch in [batch(), batch_with_nulls()] {
+                for &s in SELECTIVITIES {
+                    for mode in [Mode::Volatile, Mode::FailOnUnneeded] {
+                        // `col_1 >= s OR ... OR col_1 >= s OR probe`:
+                        // only rows where col_1 < s or col_1 is NULL need the probe
+                        let probe = Probe::new(mode, 0.0..s);
+                        let mut expr = col_1_gt_eq(s);
+                        for _ in 0..ITERATIVE_AND_OR_CHAIN_DEPTH_THRESHOLD {
+                            expr = or(expr, col_1_gt_eq(s));
+                        }
+                        let expr = or(expr, Arc::clone(&probe) as _);
+
+                        let result = evaluate(&expr, &batch).unwrap();
+
+                        let expected: BooleanArray = col_1(&batch)
+                            .iter()
+                            .map(|v| match v {
+                                // NULL OR NULL is NULL
+                                None => None,
+                                Some(v) if v >= s => Some(true),
+                                Some(v) => probe_value(v),
+                            })
+                            .collect();
+                        assert_eq!(result, expected, "selectivity={s} {mode:?}");
+                        assert_eq!(
+                            probe.rows.load(Relaxed),
+                            needed_rows(&batch, 0.0..s),
+                            "selectivity={s} {mode:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // 2. deterministic RHS that returns an error on unneeded rows:
+        //    the result is still correct
+        //    for example having `x == 0` OR `1 / x > 0.1`
+        // -------------------------------------------------------------------
+
+        #[test]
+        fn and_failing_rhs_returns_correct_result() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                let probe = Probe::new(Mode::FailOnUnneeded, 0.0..s);
+                let expr = and(col_1_lt(s), probe);
+
+                let result = evaluate(&expr, &batch)
+                    .unwrap_or_else(|e| panic!("selectivity={s}: {e}"));
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL AND NULL is NULL
+                        None => None,
+                        Some(v) if v >= s => Some(false),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+            }
+        }
+
+        #[test]
+        fn nested_and_failing_rhs_returns_correct_result() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                let probe = Probe::new(Mode::FailOnUnneeded, s / 2.0..s);
+                let expr = and(col_1_lt(s), and(col_1_gt_eq(s / 2.0), probe));
+
+                let result = evaluate(&expr, &batch)
+                    .unwrap_or_else(|e| panic!("selectivity={s}: {e}"));
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL AND NULL is NULL
+                        None => None,
+                        Some(v) if v >= s || v < s / 2.0 => Some(false),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+            }
+        }
+
+        #[test]
+        fn and_failing_rhs_returns_correct_result_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    let probe = Probe::with_null_output(
+                        Mode::FailOnUnneeded,
+                        0.0..s,
+                        null_output,
+                    );
+                    let expr = and(col_1_lt(s), probe);
+
+                    let result = evaluate(&expr, &batch).unwrap_or_else(|e| {
+                        panic!("selectivity={s} null_output={null_output:?}: {e}")
+                    });
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL AND NULL is NULL, NULL AND false is false
+                            None => null_output,
+                            Some(v) if v >= s => Some(false),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn nested_and_failing_rhs_returns_correct_result_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    let probe = Probe::with_null_output(
+                        Mode::FailOnUnneeded,
+                        s / 2.0..s,
+                        null_output,
+                    );
+                    let expr = and(col_1_lt(s), and(col_1_gt_eq(s / 2.0), probe));
+
+                    let result = evaluate(&expr, &batch).unwrap_or_else(|e| {
+                        panic!("selectivity={s} null_output={null_output:?}: {e}")
+                    });
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL AND NULL is NULL, NULL AND false is false
+                            None => null_output,
+                            Some(v) if v >= s || v < s / 2.0 => Some(false),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn or_failing_rhs_returns_correct_result() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                let probe = Probe::new(Mode::FailOnUnneeded, 0.0..s);
+                let expr = or(col_1_gt_eq(s), probe);
+
+                let result = evaluate(&expr, &batch)
+                    .unwrap_or_else(|e| panic!("selectivity={s}: {e}"));
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL OR NULL is NULL
+                        None => None,
+                        Some(v) if v >= s => Some(true),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+            }
+        }
+
+        #[test]
+        fn nested_or_failing_rhs_returns_correct_result() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                let probe = Probe::new(Mode::FailOnUnneeded, s / 2.0..s);
+                let expr = or(col_1_gt_eq(s), or(col_1_lt(s / 2.0), probe));
+
+                let result = evaluate(&expr, &batch)
+                    .unwrap_or_else(|e| panic!("selectivity={s}: {e}"));
+
+                let expected: BooleanArray = col_1(&batch)
+                    .iter()
+                    .map(|v| match v {
+                        // the probe returns NULL for NULL, and NULL OR NULL is NULL
+                        None => None,
+                        Some(v) if v >= s || v < s / 2.0 => Some(true),
+                        Some(v) => probe_value(v),
+                    })
+                    .collect();
+                assert_eq!(result, expected, "selectivity={s}");
+            }
+        }
+
+        #[test]
+        fn or_failing_rhs_returns_correct_result_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    let probe = Probe::with_null_output(
+                        Mode::FailOnUnneeded,
+                        0.0..s,
+                        null_output,
+                    );
+                    let expr = or(col_1_gt_eq(s), probe);
+
+                    let result = evaluate(&expr, &batch).unwrap_or_else(|e| {
+                        panic!("selectivity={s} null_output={null_output:?}: {e}")
+                    });
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL OR NULL and NULL OR false are both NULL
+                            None => None,
+                            Some(v) if v >= s => Some(true),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn nested_or_failing_rhs_returns_correct_result_with_null_lhs() {
+            // NULL rows count as needed: a NULL LHS does not decide the row
+            let batch = batch_with_nulls();
+            for &s in SELECTIVITIES {
+                for null_output in [None, Some(false)] {
+                    let probe = Probe::with_null_output(
+                        Mode::FailOnUnneeded,
+                        s / 2.0..s,
+                        null_output,
+                    );
+                    let expr = or(col_1_gt_eq(s), or(col_1_lt(s / 2.0), probe));
+
+                    let result = evaluate(&expr, &batch).unwrap_or_else(|e| {
+                        panic!("selectivity={s} null_output={null_output:?}: {e}")
+                    });
+
+                    let expected: BooleanArray = col_1(&batch)
+                        .iter()
+                        .map(|v| match v {
+                            // NULL OR NULL and NULL OR false are both NULL
+                            None => None,
+                            Some(v) if v >= s || v < s / 2.0 => Some(true),
+                            Some(v) => probe_value(v),
+                        })
+                        .collect();
+                    assert_eq!(
+                        result, expected,
+                        "selectivity={s} null_output={null_output:?}"
+                    );
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // 3. deterministic RHS that does not fail: evaluated at most once
+        //    test for the optimization - avoid evaluating more than once expression that are not needed
+        // -------------------------------------------------------------------
+
+        #[test]
+        fn or_infallible_rhs_evaluated_at_most_once() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                let probe = Probe::new(Mode::Infallible, 0.0..s);
+                let expr = or(col_1_gt_eq(s), Arc::clone(&probe) as _);
+
+                evaluate(&expr, &batch).unwrap();
+
+                assert!(probe.calls.load(Relaxed) <= 1, "selectivity={s}");
+            }
+        }
+
+        #[test]
+        fn nested_or_infallible_rhs_evaluated_at_most_once() {
+            let batch = batch();
+            for &s in SELECTIVITIES {
+                let probe = Probe::new(Mode::Infallible, s / 2.0..s);
+                let expr = or(
+                    col_1_gt_eq(s),
+                    or(col_1_lt(s / 2.0), Arc::clone(&probe) as _),
+                );
+
+                evaluate(&expr, &batch).unwrap();
+
+                assert!(probe.calls.load(Relaxed) <= 1, "selectivity={s}");
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // 4. the LHS decides every row: the RHS is never called
+        // -------------------------------------------------------------------
+
+        #[test]
+        fn and_rhs_not_evaluated_when_lhs_all_false() {
+            let batch = batch();
+            let probe = Probe::new(Mode::Infallible, 0.0..0.0);
+            // col_1 < 0 is false for every row
+            let expr = and(col_1_lt(0.0), Arc::clone(&probe) as _);
+
+            evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(probe.calls.load(Relaxed), 0);
+        }
+
+        #[test]
+        fn nested_and_rhs_not_evaluated_when_lhs_all_false() {
+            let batch = batch();
+            let probe = Probe::new(Mode::Infallible, 0.0..0.0);
+            // col_1 >= 0 is true for every row, so the inner `AND` runs, and
+            // col_1 < 0 is false for every row
+            let expr = and(
+                col_1_gt_eq(0.0),
+                and(col_1_lt(0.0), Arc::clone(&probe) as _),
+            );
+
+            evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(probe.calls.load(Relaxed), 0);
+        }
+
+        #[test]
+        fn or_rhs_not_evaluated_when_lhs_all_true() {
+            let batch = batch();
+            let probe = Probe::new(Mode::Infallible, 0.0..0.0);
+            // col_1 >= 0 is true for every row
+            let expr = or(col_1_gt_eq(0.0), Arc::clone(&probe) as _);
+
+            evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(probe.calls.load(Relaxed), 0);
+        }
+
+        #[test]
+        fn nested_or_rhs_not_evaluated_when_lhs_all_true() {
+            let batch = batch();
+            let probe = Probe::new(Mode::Infallible, 0.0..0.0);
+            // col_1 >= 0 is true for every row
+            let expr = or(col_1_gt_eq(0.0), or(col_1_lt(0.0), Arc::clone(&probe) as _));
+
+            evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(probe.calls.load(Relaxed), 0);
+        }
+
+        // -------------------------------------------------------------------
+        // Helpers
+        // -------------------------------------------------------------------
+
+        fn schema() -> Schema {
+            Schema::new(vec![Field::new("col_1", DataType::Float32, true)])
+        }
+
+        /// `col_1`: `0/N .. (N-1)/N`, interleaved so the needed rows are not
+        /// contiguous.
+        fn batch() -> RecordBatch {
+            make_batch((0..N).map(|i| Some(col_1_value(i))))
+        }
+
+        /// Same as [`batch`], but every 7th row of `col_1` is NULL.
+        fn batch_with_nulls() -> RecordBatch {
+            make_batch((0..N).map(|i| (i % 7 != 0).then(|| col_1_value(i))))
+        }
+
+        fn col_1_value(i: usize) -> f32 {
+            ((i * 7919) % N) as f32 / N as f32
+        }
+
+        fn make_batch(values: impl Iterator<Item = Option<f32>>) -> RecordBatch {
+            RecordBatch::try_new(
+                Arc::new(schema()),
+                vec![Arc::new(Float32Array::from_iter(values))],
+            )
+            .unwrap()
+        }
+
+        fn evaluate(
+            expr: &Arc<dyn PhysicalExpr>,
+            batch: &RecordBatch,
+        ) -> Result<BooleanArray> {
+            let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+            Ok(result.as_boolean().clone())
+        }
+
+        /// Rows a probe with `needed` must see: NULL or within `needed`
+        fn needed_rows(batch: &RecordBatch, needed: Range<f32>) -> usize {
+            col_1(batch)
+                .iter()
+                .filter(|v| v.is_none_or(|v| needed.contains(&v)))
+                .count()
+        }
+
+        fn col_1(batch: &RecordBatch) -> &Float32Array {
+            batch.column(0).as_primitive::<Float32Type>()
+        }
+
+        // Physical expressions under test
+
+        fn and(
+            l: Arc<dyn PhysicalExpr>,
+            r: Arc<dyn PhysicalExpr>,
+        ) -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(l, Operator::And, r))
+        }
+
+        fn or(
+            l: Arc<dyn PhysicalExpr>,
+            r: Arc<dyn PhysicalExpr>,
+        ) -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(l, Operator::Or, r))
+        }
+
+        fn col_1_lt(v: f32) -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                col("col_1", &schema()).unwrap(),
+                Operator::Lt,
+                lit(v),
+            ))
+        }
+
+        fn col_1_gt_eq(v: f32) -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                col("col_1", &schema()).unwrap(),
+                Operator::GtEq,
+                lit(v),
+            ))
+        }
+
+        /// Deterministic probe output for a non-NULL value
+        fn probe_value(v: f32) -> Option<bool> {
+            match (v * N as f32).round() as usize % 3 {
+                0 => Some(true),
+                1 => None,
+                _ => Some(false),
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Probe
+        // -------------------------------------------------------------------
+
+        /// What the probe does when evaluated on a row it does not need
+        #[derive(Debug, Clone, Copy)]
+        enum Mode {
+            /// Panic: a volatile expression must never see unneeded rows
+            Volatile,
+            /// Return `Err`: the caller must retry on the needed rows only
+            FailOnUnneeded,
+            /// Compute normally
+            Infallible,
+        }
+
+        /// Test RHS that reads `col_1` and counts what it was evaluated on.
+        /// A row is unneeded if `col_1` is not NULL and outside `needed`.
+        #[derive(Debug)]
+        struct Probe {
+            input: Arc<dyn PhysicalExpr>,
+            mode: Mode,
+            needed: Range<f32>,
+            /// output for a NULL input
+            null_output: Option<bool>,
+            /// number of successful `evaluate` calls
+            calls: AtomicUsize,
+            /// total rows across successful `evaluate` calls
+            rows: AtomicUsize,
+        }
+
+        impl Probe {
+            fn new(mode: Mode, needed: Range<f32>) -> Arc<Self> {
+                Self::with_null_output(mode, needed, None)
+            }
+
+            fn with_null_output(
+                mode: Mode,
+                needed: Range<f32>,
+                null_output: Option<bool>,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    input: col("col_1", &schema()).unwrap(),
+                    mode,
+                    needed,
+                    null_output,
+                    calls: AtomicUsize::new(0),
+                    rows: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        impl PhysicalExpr for Probe {
+            fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+
+            fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+                Ok(true)
+            }
+
+            fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+                let input = self.input.evaluate(batch)?.into_array(batch.num_rows())?;
+                let input = input.as_primitive::<Float32Type>();
+                let unneeded = input
+                    .iter()
+                    .flatten()
+                    .filter(|v| !self.needed.contains(v))
+                    .count();
+                if unneeded > 0 {
+                    match self.mode {
+                        Mode::Volatile => {
+                            panic!("volatile probe evaluated on {unneeded} unneeded rows")
+                        }
+                        Mode::FailOnUnneeded => {
+                            return exec_err!(
+                                "probe evaluated on {unneeded} unneeded rows"
+                            );
+                        }
+                        Mode::Infallible => {}
+                    }
+                }
+                self.calls.fetch_add(1, Relaxed);
+                self.rows.fetch_add(batch.num_rows(), Relaxed);
+                let output: BooleanArray = input
+                    .iter()
+                    .map(|v| v.map_or(self.null_output, probe_value))
+                    .collect();
+                Ok(ColumnarValue::Array(Arc::new(output)))
+            }
+
+            fn is_volatile_node(&self) -> bool {
+                matches!(self.mode, Mode::Volatile)
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+                vec![&self.input]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Result<Arc<dyn PhysicalExpr>> {
+                Ok(self)
+            }
+
+            fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{self}")
+            }
+        }
+
+        impl Display for Probe {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "probe({})", self.input)
+            }
+        }
+
+        impl PartialEq for Probe {
+            fn eq(&self, other: &Self) -> bool {
+                std::ptr::eq(self, other)
+            }
+        }
+
+        impl Eq for Probe {}
+
+        impl Hash for Probe {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                std::ptr::hash(self, state)
+            }
+        }
     }
 }

@@ -52,7 +52,10 @@ async fn build_table(
     let store = Arc::new(InMemory::new());
     for (i, rows) in file_row_counts.iter().enumerate() {
         let name = format!("tablepath/{}.json", (b'a' + i as u8) as char);
-        let content: String = (0..*rows).map(|n| format!("{{\"id\": {n}}}\n")).collect();
+        let content = (0..*rows)
+            .map(|n| format!("{{\"id\": {n}}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         store
             .put(&Path::from(name), content.into_bytes().into())
             .await

@@ -1,23 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use core::fmt;
 use std::ops::ControlFlow;
 
+use super::precedence;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::Expr;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -794,11 +782,11 @@ impl SelectBuilder {
         // |     TableScan: customer, full_filters=[customer.c_mktsegment = Utf8("BUILDING")]
         match (&self.selection, value) {
             (Some(existing_selection), Some(new_selection)) => {
-                self.selection = Some(ast::Expr::BinaryOp {
-                    left: Box::new(existing_selection.clone()),
-                    op: ast::BinaryOperator::And,
-                    right: Box::new(new_selection),
-                });
+                self.selection = Some(precedence::binary(
+                    existing_selection.clone(),
+                    ast::BinaryOperator::And,
+                    new_selection,
+                ));
             }
             (None, Some(new_selection)) => {
                 self.selection = Some(new_selection);
@@ -1254,11 +1242,7 @@ fn split_selection_conjuncts(selection: ast::Expr) -> Vec<ast::Expr> {
 fn join_selection_conjuncts(conjuncts: Vec<ast::Expr>) -> Option<ast::Expr> {
     conjuncts
         .into_iter()
-        .reduce(|left, right| ast::Expr::BinaryOp {
-            left: Box::new(left),
-            op: ast::BinaryOperator::And,
-            right: Box::new(right),
-        })
+        .reduce(|left, right| precedence::binary(left, ast::BinaryOperator::And, right))
 }
 
 impl Default for RelationBuilder {

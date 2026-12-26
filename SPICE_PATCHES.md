@@ -1,0 +1,1 @@
+The Spice patches in this fork, and the tests that guard them, are listed in [`docs/dev/fork_patches.md`](https://github.com/spiceai/spiceai/blob/trunk/docs/dev/fork_patches.md) in github.com/spiceai/spiceai.

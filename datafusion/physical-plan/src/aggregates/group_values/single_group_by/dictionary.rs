@@ -36,7 +36,7 @@ use crate::aggregates::group_values::dictionary::{
 use crate::aggregates::group_values::{
     GroupValues, new_group_values as new_inner_group_values,
 };
-use crate::aggregates::order::GroupOrdering;
+use crate::aggregates::order::GroupClustering;
 
 const UNRESOLVED: usize = usize::MAX;
 const PENDING: usize = usize::MAX - 1;
@@ -262,11 +262,11 @@ struct GroupValuesDictionary<K: ArrowDictionaryKeyType + Send + Sync> {
 impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
     fn try_new(
         value_field: Field,
-        group_ordering: &GroupOrdering,
+        group_clustering: &GroupClustering,
         any_group_order: bool,
     ) -> Result<Self> {
         let schema = Arc::new(Schema::new(vec![value_field]));
-        let values = new_inner_group_values(schema, group_ordering)?;
+        let values = new_inner_group_values(schema, group_clustering)?;
         Ok(Self {
             values,
             value_to_group: ValueToGroup::default(),
@@ -495,9 +495,9 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
 
 pub(in crate::aggregates::group_values) fn new_group_values(
     field: &Field,
-    group_ordering: &GroupOrdering,
+    group_clustering: &GroupClustering,
 ) -> Result<Box<dyn GroupValues>> {
-    new_dictionary_group_values(field, group_ordering, false)
+    new_dictionary_group_values(field, group_clustering, false)
 }
 
 /// Group values of the dictionary column `field` used only to give each value
@@ -507,12 +507,12 @@ pub(in crate::aggregates::group_values) fn new_group_values(
 pub(in crate::aggregates::group_values) fn new_value_ids(
     field: &Field,
 ) -> Result<Box<dyn GroupValues>> {
-    new_dictionary_group_values(field, &GroupOrdering::None, true)
+    new_dictionary_group_values(field, &GroupClustering::None, true)
 }
 
 fn new_dictionary_group_values(
     field: &Field,
-    group_ordering: &GroupOrdering,
+    group_clustering: &GroupClustering,
     any_group_order: bool,
 ) -> Result<Box<dyn GroupValues>> {
     let DataType::Dictionary(key_type, value_type) = field.data_type() else {
@@ -524,7 +524,7 @@ fn new_dictionary_group_values(
         ($K:ty) => {
             Ok(Box::new(GroupValuesDictionary::<$K>::try_new(
                 value_field,
-                group_ordering,
+                group_clustering,
                 any_group_order,
             )?) as Box<dyn GroupValues>)
         };
@@ -585,7 +585,7 @@ mod tests {
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
             true,
         );
-        let mut group_values = new_group_values(&field, &GroupOrdering::None).unwrap();
+        let mut group_values = new_group_values(&field, &GroupClustering::None).unwrap();
 
         let mut groups = vec![];
         let batch = i32_dict(
@@ -681,7 +681,7 @@ mod tests {
         );
 
         // The group values of a dictionary column number groups by first rows.
-        let mut group_values = new_group_values(&field, &GroupOrdering::None).unwrap();
+        let mut group_values = new_group_values(&field, &GroupClustering::None).unwrap();
         let batch = i32_dict(
             &[Some(3), Some(0), Some(1), Some(2), None],
             &[Some("b"), Some("a"), Some("b"), None],
@@ -697,7 +697,7 @@ mod tests {
             DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
             true,
         );
-        let mut group_values = new_group_values(&field, &GroupOrdering::None).unwrap();
+        let mut group_values = new_group_values(&field, &GroupClustering::None).unwrap();
         let mut keys = (0..=i8::MAX).map(Some).collect::<Vec<_>>();
         keys.push(None);
         let values = (0..=i8::MAX).map(|value| format!("v{value}")).collect();
@@ -737,7 +737,7 @@ mod tests {
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
             true,
         );
-        let mut group_values = new_group_values(&field, &GroupOrdering::None).unwrap();
+        let mut group_values = new_group_values(&field, &GroupClustering::None).unwrap();
         let input = i32_dict(&[Some(0)], &[Some("value")]);
         let values = Arc::clone(input.as_dictionary::<Int32Type>().values());
         let weak_values = Arc::downgrade(&values);
@@ -753,7 +753,7 @@ mod tests {
         let value_field = Field::new("", DataType::Utf8, true);
         let mut group_values = GroupValuesDictionary::<Int32Type>::try_new(
             value_field,
-            &GroupOrdering::None,
+            &GroupClustering::None,
             false,
         )
         .unwrap();
@@ -785,7 +785,7 @@ mod tests {
         let value_field = Field::new("", DataType::Utf8, true);
         let mut group_values = GroupValuesDictionary::<Int32Type>::try_new(
             value_field,
-            &GroupOrdering::None,
+            &GroupClustering::None,
             false,
         )
         .unwrap();
