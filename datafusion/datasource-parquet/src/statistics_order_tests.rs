@@ -335,6 +335,13 @@ fn byte_array_order_preserves_matching_rows_at_every_pruning_level() {
                 vec![0, 2]
             },
         );
+        // Group zero has no nulls, so ruling out `s = 'az'` by its bounds would
+        // incorrectly mark it as fully matched.
+        let (_, not_az) = file.predicate(&col("s").not_eq(lit("az")));
+        assert!(
+            !file.row_group_plan(&not_az).is_fully_matched(0),
+            "order={order:?}"
+        );
         assert_eq!(file.matching_rows(&physical, row_groups.clone()), 1);
         assert_eq!(
             file.matching_rows(&physical, file.page_plan(&physical, all)),
@@ -356,6 +363,11 @@ fn byte_array_order_preserves_matching_rows_at_every_pruning_level() {
         );
         assert!(!runtime_pruner.should_prune(&[0]), "order={order:?}");
         assert!(runtime_pruner.should_prune(&[1]), "all-null row group");
+        assert_eq!(
+            runtime_pruner.should_prune(&[2]),
+            matches!(order, StatisticsOrder::Modern | StatisticsOrder::Deprecated),
+            "order={order:?}",
+        );
     }
 }
 
