@@ -995,7 +995,7 @@ SELECT n, CASE WHEN n <> 0 THEN CAST(p AS INT) = 1 ELSE false END FROM guarded;
 2 true
 NULL false
 
-# The guard is a filter of its own, so it can be pushed down and prune
+# The condition is a filter of its own, so it can be pushed down and prune
 query TT
 EXPLAIN SELECT n FROM guarded WHERE CASE WHEN n > 0 THEN 10 / n = 5 ELSE false END;
 ----
@@ -1116,8 +1116,8 @@ FROM (VALUES (1), (2), (3)) t(id);
 2 2
 3 3
 
-# An aggregate over a condition that the logical plan calls not nullable and the physical
-# plan nullable
+# An aggregate that needs the condition of a guard more than once. It plans only if the
+# logical and the physical plan agree on whether a IS TRUE is nullable.
 statement ok
 CREATE TABLE guarded_flags(a BOOLEAN, s VARCHAR, n INT) AS VALUES (true, '1', 2), (false, '1', 0), (NULL, '1', 0);
 

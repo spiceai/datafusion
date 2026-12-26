@@ -1561,8 +1561,8 @@ impl TreeNodeRewriter for Simplifier<'_> {
             //
             // AND/OR can evaluate A, Y, B and Q for rows that CASE does not evaluate
             // them for, so one that can fail keeps a CASE around it: A becomes
-            // CASE X WHEN true THEN A ELSE X END. The ELSE is false there, and unlike
-            // NULL it keeps the result not nullable.
+            // CASE X WHEN true THEN A ELSE X END. The ELSE is false there, so the guard
+            // is NULL only where A is.
             Expr::Case(Case {
                 expr: None,
                 when_then_expr,
@@ -2516,9 +2516,9 @@ impl CaseBranchGuard {
             }
         }
         if let Some(then) = conjunction(guarded) {
-            // The rewrite does not match `CASE condition WHEN true`, and the logical and the
-            // physical planner agree on whether it is nullable. The predicate analysis of
-            // `CASE WHEN condition` can differ between the two.
+            // The rewrite does not match `CASE condition WHEN true`, and whether it is
+            // nullable depends only on its results. For `CASE WHEN condition` both planners
+            // also analyze the condition, and the two analyses can differ.
             let condition = Box::new(condition());
             bare.push(Expr::Case(Case {
                 expr: Some(condition.clone()),
