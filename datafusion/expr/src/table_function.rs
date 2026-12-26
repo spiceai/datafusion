@@ -48,6 +48,9 @@ pub struct BoundTableFunction {
 pub struct TableFunctionApply {
     /// Registered name.
     pub function_name: String,
+    /// All arguments of the call as planned. The static ones are otherwise only
+    /// in the bound source, which `Hash` cannot see.
+    pub call_arguments: Vec<Expr>,
     /// Input relation.
     pub input: Arc<LogicalPlan>,
     /// Bound function and runtime expressions.
@@ -88,6 +91,7 @@ impl PartialEq for TableFunctionApply {
             && self.predicate == other.predicate
             && self.preserve_unmatched == other.preserve_unmatched
             && self.function_name == other.function_name
+            && self.call_arguments == other.call_arguments
     }
 }
 impl Eq for TableFunctionApply {}
@@ -99,6 +103,11 @@ impl PartialOrd for TableFunctionApply {
 impl Hash for TableFunctionApply {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.function_name.hash(state);
+        for argument in &self.call_arguments {
+            argument.hash(state);
+            // The hash of a literal does not cover its type, its text does
+            argument.to_string().hash(state);
+        }
         self.input.hash(state);
         self.function.arguments.hash(state);
         self.predicate.hash(state);

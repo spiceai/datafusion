@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
@@ -324,18 +325,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     planner_context,
                     false,
                 )?;
-                let table_name_arg_str = args
-                    .iter()
-                    .map(|e| e.to_string())
-                    .reduce(|a, b| format!("{a}, {b}"))
-                    .unwrap_or_default();
                 Ok(TableFunctionCall {
-                    scan_name: TableReference::Bare {
-                        table: format!("{tbl_func_name}({table_name_arg_str})").into(),
-                    },
                     name: tbl_func_name,
                     args,
                     alias,
+                    is_lateral_syntax: false,
                 })
             }
             TableFactor::Function {
@@ -345,9 +339,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let args = self.plan_table_function_args(args, planner_context, true)?;
                 Ok(TableFunctionCall {
                     name: tbl_func_ref.table().to_string(),
-                    scan_name: TableReference::from(tbl_func_ref.table()),
                     args,
                     alias,
+                    is_lateral_syntax: true,
                 })
             }
             other => internal_err!("Expected a table function call, got {other}"),
@@ -406,17 +400,37 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     }
 
     /// Plans an uncorrelated table-function call as a scan of its provider.
+    ///
+    /// The name of the scan tells calls with different arguments apart. Without
+    /// an alias, the columns of `LATERAL f(...)` are qualified by `f`, and those
+    /// of `f(...)` by the text of the call, which is also in the names of result
+    /// columns.
     fn table_function_call_to_plan(
         &self,
         call: TableFunctionCall,
     ) -> Result<LogicalPlan> {
         let TableFunctionCall {
             name,
-            scan_name,
             args,
-            alias: _,
+            alias,
+            is_lateral_syntax,
         } = call;
-        if let Some(function) =
+        let text = format!(
+            "{name}({})",
+            args.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let scan_name = table_function_scan_name(&text, &args);
+        let qualifier = if is_lateral_syntax {
+            TableReference::from(name.as_str())
+        } else {
+            TableReference::bare(text)
+        };
+        let default_alias =
+            (alias.is_none() && qualifier != scan_name).then_some(qualifier);
+        let plan = if let Some(function) =
             self.context_provider
                 .bind_table_function(&name, &args, &DFSchema::empty())?
         {
@@ -424,8 +438,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 scan_name,
                 &function.source.schema(),
             )?);
-            return Ok(datafusion_expr::table_function::TableFunctionApply {
+            datafusion_expr::table_function::TableFunctionApply {
                 function_name: name,
+                call_arguments: args,
                 input: Arc::new(LogicalPlanBuilder::empty(true).build()?),
                 function,
                 preserve_unmatched: false,
@@ -433,12 +448,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 projection: (0..schema.fields().len()).collect(),
                 schema,
             }
-            .into_plan());
+            .into_plan()
+        } else {
+            let provider = self
+                .context_provider
+                .get_table_function_source(&name, args)?;
+            LogicalPlanBuilder::scan(scan_name, provider, None)?.build()?
+        };
+        match default_alias {
+            Some(alias) => LogicalPlanBuilder::from(plan).alias(alias)?.build(),
+            None => Ok(plan),
         }
-        let provider = self
-            .context_provider
-            .get_table_function_source(&name, args)?;
-        LogicalPlanBuilder::scan(scan_name, provider, None)?.build()
     }
 }
 
@@ -446,10 +466,40 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 pub(crate) struct TableFunctionCall {
     /// The table function name.
     pub(crate) name: String,
-    /// Table name of the scan that an uncorrelated call plans.
-    scan_name: TableReference,
     pub(crate) args: Vec<Expr>,
     pub(crate) alias: Option<TableAlias>,
+    /// The call is written `LATERAL f(...)`.
+    is_lateral_syntax: bool,
+}
+
+/// Names the scan of a table function call, so that two calls with different
+/// arguments have different names. Nothing else in the plan tells them apart.
+fn table_function_scan_name(text: &str, args: &[Expr]) -> TableReference {
+    if args.iter().all(is_told_apart_by_its_text) {
+        return TableReference::bare(text);
+    }
+    let mut hasher = DefaultHasher::new();
+    args.hash(&mut hasher);
+    TableReference::bare(format!("{text} #{:016x}", hasher.finish()))
+}
+
+/// Whether no other expression has the text of this one. `Display` writes
+/// `a - (b - c)` as `a - b - c`, any subquery as `<subquery>`, and does not
+/// quote identifiers or the quotes in a string.
+fn is_told_apart_by_its_text(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(value, _) => match value.try_as_str() {
+            Some(text) => !text.is_some_and(|text| text.contains(['"', '\\'])),
+            None => !value.data_type().is_nested(),
+        },
+        Expr::Column(column) => column.quoted_flat_name() == column.flat_name(),
+        Expr::Cast(cast) => {
+            is_told_apart_by_its_text(&cast.expr)
+                && !cast.field.data_type().is_nested()
+                && cast.field.metadata().is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// A planned LATERAL relation.
