@@ -1917,6 +1917,132 @@ physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/
 statement ok
 drop table table_with_ordered_pk;
 
+# A PRIMARY KEY must stay on its own column when the scan drops columns
+# before it, otherwise the sort on (d, a) is wrongly removed
+statement ok
+COPY (VALUES (0, 3, 0, 10, 1), (0, 1, 0, 11, 1), (0, 2, 0, 12, 1), (0, 9, 0, 13, 2), (0, 5, 0, 14, 2))
+TO 'test_files/scratch/order/pk_dropped_columns.csv'
+STORED AS CSV
+OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE EXTERNAL TABLE pk_dropped_columns (a0 INT, a INT, b INT, c INT, d INT, PRIMARY KEY (c))
+STORED AS CSV
+WITH ORDER (d ASC)
+OPTIONS ('format.has_header' 'false')
+LOCATION 'test_files/scratch/order/pk_dropped_columns.csv';
+
+query IIII
+SELECT a, b, c, d FROM pk_dropped_columns ORDER BY d, a;
+----
+1 0 11 1
+2 0 12 1
+3 0 10 1
+5 0 14 2
+9 0 13 2
+
+query TT
+EXPLAIN SELECT a, b, c, d FROM pk_dropped_columns ORDER BY d, a;
+----
+logical_plan
+01)Sort: pk_dropped_columns.d ASC NULLS LAST, pk_dropped_columns.a ASC NULLS LAST
+02)--TableScan: pk_dropped_columns projection=[a, b, c, d]
+physical_plan
+01)SortExec: expr=[d@3 ASC NULLS LAST, a@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/order/pk_dropped_columns.csv]]}, projection=[a, b, c, d], output_ordering=[d@3 ASC NULLS LAST], constraints=[PrimaryKey([3])], file_type=csv, has_header=false
+
+statement ok
+drop table pk_dropped_columns;
+
+# The key of a GROUP BY must stay on its own column when the columns change
+# places, otherwise the sort on (c, k) is wrongly removed
+statement ok
+CREATE TABLE group_key_moved(k INT) AS VALUES (7), (3), (5), (1), (3), (5), (1), (7), (2), (2), (2);
+
+query II
+SELECT c, k FROM (SELECT k, count(*) AS c FROM group_key_moved GROUP BY k ORDER BY c LIMIT 10) ORDER BY c, k;
+----
+2 1
+2 3
+2 5
+2 7
+3 2
+
+query TT
+EXPLAIN SELECT c, k FROM (SELECT k, count(*) AS c FROM group_key_moved GROUP BY k ORDER BY c LIMIT 10) ORDER BY c, k;
+----
+logical_plan
+01)Sort: c ASC NULLS LAST, group_key_moved.k ASC NULLS LAST
+02)--Projection: c, group_key_moved.k
+03)----Sort: c ASC NULLS LAST, fetch=10
+04)------Projection: group_key_moved.k, count(Int64(1)) AS c
+05)--------Aggregate: groupBy=[[group_key_moved.k]], aggr=[[count(Int64(1))]]
+06)----------TableScan: group_key_moved projection=[k]
+physical_plan
+01)ProjectionExec: expr=[c@1 as c, k@0 as k]
+02)--SortExec: TopK(fetch=10), expr=[c@1 ASC NULLS LAST, k@0 ASC NULLS LAST], preserve_partitioning=[false], sort_prefix=[c@1 ASC NULLS LAST]
+03)----SortPreservingMergeExec: [c@1 ASC NULLS LAST], fetch=10
+04)------ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as c]
+05)--------SortExec: TopK(fetch=10), expr=[count(Int64(1))@1 ASC NULLS LAST], preserve_partitioning=[true]
+06)----------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[count(Int64(1))]
+07)------------RepartitionExec: partitioning=Hash([k@0], 2), input_partitions=1
+08)--------------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[count(Int64(1))]
+09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+drop table group_key_moved;
+
+# A UNIQUE constraint on a nullable column does not make rows unique: rows
+# with NULL in `b` tie on (a, b, c), so the sort on v must stay
+statement ok
+COPY (VALUES (1, NULL, 0, 2), (1, NULL, 0, 1))
+TO 'test_files/scratch/order/unique_nullable.csv'
+STORED AS CSV
+OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE EXTERNAL TABLE unique_nullable (a INT NOT NULL, b INT, c INT NOT NULL, v INT NOT NULL, UNIQUE (a, b))
+STORED AS CSV
+WITH ORDER (a ASC, b ASC, c ASC)
+OPTIONS ('format.has_header' 'false')
+LOCATION 'test_files/scratch/order/unique_nullable.csv';
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+query IIII
+SELECT a, b, c, v FROM unique_nullable ORDER BY a, b, c, v;
+----
+1 NULL 0 1
+1 NULL 0 2
+
+query TT
+EXPLAIN SELECT a, b, c, v FROM unique_nullable ORDER BY a, b, c, v;
+----
+logical_plan
+01)Sort: unique_nullable.a ASC NULLS LAST, unique_nullable.b ASC NULLS LAST, unique_nullable.c ASC NULLS LAST, unique_nullable.v ASC NULLS LAST
+02)--TableScan: unique_nullable projection=[a, b, c, v]
+physical_plan
+01)SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@2 ASC NULLS LAST, v@3 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/order/unique_nullable.csv]]}, projection=[a, b, c, v], output_ordering=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@2 ASC NULLS LAST], constraints=[Unique([0, 1])], file_type=csv, has_header=false
+
+query II
+SELECT v, row_number() OVER (ORDER BY a, b, c, v) AS n FROM unique_nullable ORDER BY n;
+----
+1 1
+2 2
+
+# The same behind a projection that moves the columns of the constraint
+query II
+SELECT w, row_number() OVER (ORDER BY a, b, c, w) AS n
+FROM (SELECT v * 2 AS w, a, b, c FROM unique_nullable) ORDER BY n;
+----
+2 1
+4 2
+
+statement ok
+drop table unique_nullable;
+
 statement ok
 set datafusion.execution.target_partitions = 1;
 

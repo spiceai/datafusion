@@ -776,15 +776,16 @@ impl EquivalenceProperties {
     /// Checks if the sort expressions are satisfied by any of the table
     /// constraints (primary key or unique). Returns true if any constraint
     /// fully satisfies the expressions (i.e. constraint indices form a valid
-    /// prefix of an existing ordering that matches the expressions). For
-    /// unique constraints, also verifies nullable columns.
+    /// prefix of an existing ordering that matches the expressions).
     fn satisfied_by_constraints_ordering(
         &self,
         normal_exprs: &[PhysicalSortExpr],
     ) -> bool {
         self.constraints.iter().any(|constraint| match constraint {
             Constraint::PrimaryKey(indices) | Constraint::Unique(indices) => {
-                let check_null = matches!(constraint, Constraint::Unique(_));
+                if !constraint.implies_unique_sort_prefix(&self.schema) {
+                    return false;
+                }
                 let normalized_size = normal_exprs.len();
                 indices.len() <= normalized_size
                     && self.oeq_class.iter().any(|ordering| {
@@ -792,23 +793,7 @@ impl EquivalenceProperties {
                         if indices.len() > length || normalized_size < length {
                             return false;
                         }
-                        // Build a map of column positions in the ordering:
-                        let mut col_positions = HashMap::with_capacity(length);
-                        for (pos, req) in ordering.iter().enumerate() {
-                            if let Some(col) = req.expr.downcast_ref::<Column>() {
-                                let nullable = col.nullable(&self.schema).unwrap_or(true);
-                                col_positions.insert(col.index(), (pos, nullable));
-                            }
-                        }
-                        // Check if all constraint indices appear in valid positions:
-                        if !indices.iter().all(|idx| {
-                            col_positions.get(idx).is_some_and(|&(pos, nullable)| {
-                                // For unique constraints, verify column is not nullable if it's first/last:
-                                !check_null
-                                    || !nullable
-                                    || (pos != 0 && pos != length - 1)
-                            })
-                        }) {
+                        if !ordering_contains_columns(ordering, indices) {
                             return false;
                         }
                         // Check if this ordering matches the prefix:
@@ -823,12 +808,13 @@ impl EquivalenceProperties {
     /// Checks if the sort requirements are satisfied by any of the table
     /// constraints (primary key or unique). Returns true if any constraint
     /// fully satisfies the requirements (i.e. constraint indices form a valid
-    /// prefix of an existing ordering that matches the requirements). For
-    /// unique constraints, also verifies nullable columns.
+    /// prefix of an existing ordering that matches the requirements).
     fn satisfied_by_constraints(&self, normal_reqs: &[PhysicalSortRequirement]) -> bool {
         self.constraints.iter().any(|constraint| match constraint {
             Constraint::PrimaryKey(indices) | Constraint::Unique(indices) => {
-                let check_null = matches!(constraint, Constraint::Unique(_));
+                if !constraint.implies_unique_sort_prefix(&self.schema) {
+                    return false;
+                }
                 let normalized_size = normal_reqs.len();
                 indices.len() <= normalized_size
                     && self.oeq_class.iter().any(|ordering| {
@@ -836,23 +822,7 @@ impl EquivalenceProperties {
                         if indices.len() > length || normalized_size < length {
                             return false;
                         }
-                        // Build a map of column positions in the ordering:
-                        let mut col_positions = HashMap::with_capacity(length);
-                        for (pos, req) in ordering.iter().enumerate() {
-                            if let Some(col) = req.expr.downcast_ref::<Column>() {
-                                let nullable = col.nullable(&self.schema).unwrap_or(true);
-                                col_positions.insert(col.index(), (pos, nullable));
-                            }
-                        }
-                        // Check if all constraint indices appear in valid positions:
-                        if !indices.iter().all(|idx| {
-                            col_positions.get(idx).is_some_and(|&(pos, nullable)| {
-                                // For unique constraints, verify column is not nullable if it's first/last:
-                                !check_null
-                                    || !nullable
-                                    || (pos != 0 && pos != length - 1)
-                            })
-                        }) {
+                        if !ordering_contains_columns(ordering, indices) {
                             return false;
                         }
                         // Check if this ordering matches the prefix:
@@ -1181,9 +1151,26 @@ impl EquivalenceProperties {
 
     /// Projects constraints according to the given projection mapping.
     ///
-    /// This function takes a projection mapping and extracts column indices of
-    /// target columns. It then projects the constraints to only include
-    /// relationships between columns that exist in the projected output.
+    /// A primary key or unique constraint is propagated only when the projection
+    /// includes every column that forms the key as a plain column reference.
+    /// Their indices are remapped to their positions in the output schema.
+    ///
+    /// # Example
+    ///
+    /// The original scan has columns `[a, b]`, with `a` as the primary key.
+    ///
+    /// The required projection is `[b, a]`, so the constraints must be updated.
+    /// Column `a` remains the primary key, but the constraint's physical
+    /// representation is updated to match the projected schema:
+    ///
+    /// ```text
+    /// Original:  [a, b]  constraints=[PrimaryKey([0])]
+    /// Projected: [b, a]  constraints=[PrimaryKey([1])]
+    /// ```
+    ///
+    /// Projecting `[b, a + 1]` instead drops the constraint because `a` is not
+    /// projected directly. This function does not infer constraints on computed
+    /// expressions.
     ///
     /// # Parameters
     ///
@@ -1192,18 +1179,27 @@ impl EquivalenceProperties {
     ///
     /// # Returns
     ///
-    /// Returns an optional `Constraints` object containing only the constraints
-    /// that are valid for the projected columns (if any exists).
+    /// Returns `Some` containing the propagated constraints if at least one
+    /// constraint survives the projection, or `None` if none do.
     fn projected_constraints(&self, mapping: &ProjectionMapping) -> Option<Constraints> {
-        let indices = mapping
-            .iter()
-            .flat_map(|(_, targets)| {
-                targets.iter().filter_map(|(target, _)| {
-                    target.downcast_ref::<Column>().map(|c| c.index())
-                })
-            })
-            .collect::<Vec<_>>();
-        self.constraints.project(&indices)
+        // Source column index of each output column, `usize::MAX` if the
+        // output is not a plain column
+        let mut source_indices = vec![];
+        for (source, targets) in mapping.iter() {
+            let Some(source) = source.downcast_ref::<Column>() else {
+                continue;
+            };
+            for (target, _) in targets.iter() {
+                if let Some(target) = target.downcast_ref::<Column>() {
+                    let index = target.index();
+                    if source_indices.len() <= index {
+                        source_indices.resize(index + 1, usize::MAX);
+                    }
+                    source_indices[index] = source.index();
+                }
+            }
+        }
+        self.constraints.project(&source_indices)
     }
 
     /// Projects these equivalence properties onto `output_schema` according to
@@ -1523,6 +1519,18 @@ impl Display for EquivalenceProperties {
         }
         Ok(())
     }
+}
+
+/// Returns `true` if all columns `indices` are columns of `ordering`.
+fn ordering_contains_columns(ordering: &LexOrdering, indices: &[usize]) -> bool {
+    indices.iter().all(|&idx| {
+        ordering.iter().any(|sort_expr| {
+            sort_expr
+                .expr
+                .downcast_ref::<Column>()
+                .is_some_and(|col| col.index() == idx)
+        })
+    })
 }
 
 /// This function examines whether a referring expression directly refers to a
