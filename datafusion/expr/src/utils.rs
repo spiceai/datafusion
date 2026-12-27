@@ -1586,7 +1586,7 @@ pub fn is_volatile_over(expr: &Expr, inputs: &[&LogicalPlan]) -> Result<bool> {
 }
 
 /// Whether a node of `plan`, or of a subquery at any depth in it, is volatile.
-fn is_volatile_plan(plan: &LogicalPlan) -> Result<bool> {
+pub fn is_volatile_plan(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|node| {
         let mut volatile = match node {
             LogicalPlan::TableScan(scan) => scan.source.is_volatile(),

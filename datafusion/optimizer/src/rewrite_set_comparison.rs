@@ -110,17 +110,17 @@ enum CorrelatedScalarSubquery {
     NotAllowed,
 }
 
-/// The plans of a comparison with a subquery can evaluate either side more than once, or
-/// share one evaluation between two comparisons or two parts of one.
+/// The plans of ANY and ALL can evaluate either side more than once, or share one
+/// evaluation between two comparisons or two parts of one. `IN (subquery)` is not
+/// refused here: `DecorrelatePredicateSubquery` refuses the plans that copy a side of it.
 fn refuse_volatile_comparisons(plan: &LogicalPlan) -> Result<()> {
     let inputs = plan.inputs();
     plan.apply_expressions(|expr| {
         expr.apply(|expr| {
-            if matches!(expr, Expr::SetComparison(_) | Expr::InSubquery(_))
-                && is_volatile_over(expr, &inputs)?
+            if matches!(expr, Expr::SetComparison(_)) && is_volatile_over(expr, &inputs)?
             {
                 return not_impl_err!(
-                    "ANY, ALL or IN over a subquery with a volatile function or table function. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+                    "ANY or ALL over a subquery with a volatile function or table function on either side. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
                 );
             }
             Ok(TreeNodeRecursion::Continue)

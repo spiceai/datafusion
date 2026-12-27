@@ -1571,6 +1571,10 @@ fn remove_duplicated_filter(
         },
         "in_predicate must use a commutative operator"
     );
+    // Two calls of a volatile function are two values, so neither filter implies the other.
+    if in_predicate.is_volatile() {
+        return Ok(filters);
+    }
 
     Ok(filters
         .into_iter()

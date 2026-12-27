@@ -26,7 +26,10 @@ use datafusion_expr::expr_rewriter::{
     create_col_from_scalar_expr, strip_outer_reference,
 };
 use datafusion_expr::logical_plan::{JoinType, Subquery};
-use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
+use datafusion_expr::utils::{
+    conjunction, expr_to_columns, is_volatile_over, is_volatile_plan,
+    split_conjunction_owned,
+};
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
     exists, in_subquery, lit, not, not_exists, not_in_subquery, when,
@@ -345,6 +348,13 @@ fn in_subquery_value_mark_join(
             "a multi-column IN subquery needs a three-valued exact mark join"
         );
     }
+    // Below, two more joins read the subquery and a CASE evaluates the left side again.
+    // The copies of a volatile side would not agree.
+    if is_volatile_plan(subquery)? || is_volatile_over(&expr, &[])? {
+        return not_impl_err!(
+            "IN with a volatile function on either side, where the comparison cannot use a hash join, so a side would be evaluated more than once. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+        );
+    }
     // SQL IN needs three facts per outer row to distinguish FALSE from UNKNOWN.
     let null_subquery = LogicalPlanBuilder::from(subquery.clone())
         .filter(output_expr.is_null())?
@@ -579,7 +589,7 @@ fn values_are_first_keys(
 /// of one tuple element of a multi-column `(a, b) IN (SELECT x, y ..)`.
 struct InValue {
     /// The value from the outer plan, as the join filter refers to it. This is
-    /// a projected column when `value_as_written` is a constant.
+    /// a projected column when `value_as_written` is a constant or volatile.
     value: Expr,
     /// The subquery output, as the join filter refers to it: a column of the
     /// aliased subquery.
@@ -655,6 +665,11 @@ fn key_may_be_null_in_scope(
 ) -> bool {
     if !nullable {
         return false;
+    }
+    // Two calls of a volatile function are two values, so a conjunct on an equal expression
+    // says nothing about this key.
+    if key.is_volatile() {
+        return true;
     }
     let key = strip_casts(key);
     !scope_filters
@@ -985,11 +1000,11 @@ fn build_join(
     }
 
     // Whether this join needs null-aware (`NOT IN` three-valued) semantics.
-    // Decided once: the constant projection below, the mark branch and the anti
+    // Decided once: the value projection below, the mark branch and the anti
     // branch all depend on the same answer. `NOT EXISTS` is two-valued and has
     // no `IN` value, so it never qualifies.
     //
-    // The left projection below only adds a column for a constant value and
+    // The left projection below only adds a column for a constant or volatile value and
     // the right projection only drops unreferenced columns, so neither changes
     // the nullability this looks at.
     let null_aware = value_may_be_null
@@ -1015,12 +1030,17 @@ fn build_join(
     //
     // Every constant element of a tuple is projected the same way, so that all
     // value keys lead the equi-join keys in order.
+    //
+    // A volatile value is projected too: an equal expression in the correlation is another
+    // call, and equal join keys would share one.
+    let needs_column =
+        |value: &Expr| value.column_refs().is_empty() || value.is_volatile();
     let mut projected_left = None;
     let mut in_values = in_values;
     if null_aware
         && in_values
             .iter()
-            .any(|in_value| in_value.value.column_refs().is_empty())
+            .any(|in_value| needs_column(&in_value.value))
     {
         let left_schema = left.schema();
         let mut projections = left_schema
@@ -1030,7 +1050,7 @@ fn build_join(
             .collect::<Vec<_>>();
         let is_tuple = in_values.len() > 1;
         for (i, in_value) in in_values.iter_mut().enumerate() {
-            if !in_value.value.column_refs().is_empty() {
+            if !needs_column(&in_value.value) {
                 continue;
             }
             // The projected column is unqualified, so a left field that already
@@ -1045,9 +1065,9 @@ fn build_join(
                 value_name.push('_');
             }
             let value_col = Column::new_unqualified(value_name);
-            let constant =
+            let written =
                 std::mem::replace(&mut in_value.value, Expr::Column(value_col.clone()));
-            projections.push(constant.alias(value_col.name()));
+            projections.push(written.alias(value_col.name()));
         }
         projected_left = Some(
             LogicalPlanBuilder::from(left.clone())

@@ -37,6 +37,7 @@ use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::datum::apply_cmp;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 
 use crate::joins::PartitionMode;
 use crate::joins::SharedBitmapBuilder;
@@ -863,14 +864,22 @@ fn mark_null_candidates_for_probe_batch(
         None => true,
     };
 
+    // A volatile filter can give another answer when it gets a pair again.
+    let pairs_once = filter.is_some_and(|filter| is_volatile(filter.expression()));
+
     // Case 1: NULL-valued build rows paired with the probe rows in their
     // correlation scope.
     if let Some(null_rows) = null_value_build_rows {
-        let probe_rows = (0..probe_batch.num_rows() as u32).filter(in_scope);
+        // Case 2 pairs the NULL-valued probe rows with these build rows again.
+        let left_to_case_2 = probe_null_value_mask.as_ref().filter(|_| pairs_once);
+        let probe_rows = (0..probe_batch.num_rows() as u32)
+            .filter(in_scope)
+            .filter(|row| left_to_case_2.is_none_or(|null| !null.value(*row as usize)));
         match &null_rows.scope_map {
             Some(scope_map) => {
                 let mut pairs =
                     UnmarkedPairs::new(marks, batch_size, &mut mark_scope_matches);
+                pairs.pairs_once = pairs_once;
                 // The map indexes only the NULL-valued build rows; translate
                 // its positions back to build row indices.
                 pairs.scope_matches(
@@ -906,6 +915,7 @@ fn mark_null_candidates_for_probe_batch(
             Some(scope_map) => {
                 let mut pairs =
                     UnmarkedPairs::new(marks, batch_size, &mut mark_scope_matches);
+                pairs.pairs_once = pairs_once;
                 pairs.scope_matches(
                     scope_map,
                     |build_row| build_row,
@@ -1000,6 +1010,9 @@ pub(super) struct LookupBuffers {
 struct UnmarkedPairs<'a, F> {
     marks: UnknownMarks<'a>,
     batch_size: usize,
+    /// Whether `f` must not get a pair twice. The switch to groups in
+    /// [`Self::scope_matches`] repeats pairs, so it is off then.
+    pairs_once: bool,
     build_chunk: Vec<u64>,
     probe_chunk: Vec<u32>,
     /// Whether the rows that the pairs decide may hold rows marked since they
@@ -1123,6 +1136,7 @@ where
         Self {
             marks,
             batch_size,
+            pairs_once: false,
             build_chunk: Vec::with_capacity(batch_size),
             probe_chunk: Vec::with_capacity(batch_size),
             needs_refresh: false,
@@ -1213,7 +1227,11 @@ where
         };
 
         self.wasted_matches = 0;
-        let max_wasted_matches = WASTED_MATCHES_PER_SORTED_ROW * probe_rows.len();
+        let max_wasted_matches = if self.pairs_once {
+            usize::MAX
+        } else {
+            WASTED_MATCHES_PER_SORTED_ROW * probe_rows.len()
+        };
         let Some((offset, matches)) = self.lookup_each_row(
             scope_map,
             hashes,
