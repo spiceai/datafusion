@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
@@ -207,23 +208,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             }
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let table_name_arg_str = args
-                        .iter()
-                        .map(|e| e.to_string())
-                        .reduce(|a, b| format!("{a}, {b}"))
-                        .unwrap_or_default();
-                    let provider = self
-                        .context_provider
-                        .get_table_function_source(&tbl_func_name, args)?;
-                    let plan = LogicalPlanBuilder::scan(
-                        TableReference::Bare {
-                            table: format!("{tbl_func_name}({table_name_arg_str})")
-                                .into(),
-                        },
-                        provider,
-                        None,
-                    )?
-                    .build()?;
+                    let plan = self.table_function_call_to_plan(
+                        &tbl_func_name,
+                        args,
+                        alias.is_some(),
+                        false,
+                    )?;
                     (plan, alias)
                 } else {
                     // Normalize name and alias
@@ -328,12 +318,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         _ => plan_err!("Unsupported function argument: {arg:?}"),
                     })
                     .collect::<Result<Vec<Expr>>>()?;
-                let provider = self
-                    .context_provider
-                    .get_table_function_source(tbl_func_ref.table(), func_args)?;
-                let plan =
-                    LogicalPlanBuilder::scan(tbl_func_ref.table(), provider, None)?
-                        .build()?;
+                let plan = self.table_function_call_to_plan(
+                    tbl_func_ref.table(),
+                    func_args,
+                    alias.is_some(),
+                    true,
+                )?;
                 (plan, alias)
             }
             // @todo Support TableFactory::TableFunction?
@@ -344,6 +334,43 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         };
         Ok(PlannedRelation::new(plan, alias))
+    }
+
+    /// Plans a call of a table function as a scan of its provider.
+    ///
+    /// The name of the scan tells calls with different arguments apart. Without
+    /// an alias, the columns of `LATERAL f(...)` are qualified by `f`, and those
+    /// of `f(...)` by the text of the call, which is also in the names of result
+    /// columns.
+    fn table_function_call_to_plan(
+        &self,
+        name: &str,
+        args: Vec<Expr>,
+        has_alias: bool,
+        is_lateral_syntax: bool,
+    ) -> Result<LogicalPlan> {
+        let text = format!(
+            "{name}({})",
+            args.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let scan_name = table_function_scan_name(&text, &args);
+        let qualifier = if is_lateral_syntax {
+            TableReference::from(name)
+        } else {
+            TableReference::bare(text)
+        };
+        let default_alias = (!has_alias && qualifier != scan_name).then_some(qualifier);
+        let provider = self
+            .context_provider
+            .get_table_function_source(name, args)?;
+        let scan = LogicalPlanBuilder::scan(scan_name, provider, None)?;
+        match default_alias {
+            Some(alias) => scan.alias(alias)?.build(),
+            None => scan.build(),
+        }
     }
 
     pub(crate) fn create_relation_subquery(
@@ -403,6 +430,36 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 spans: Spans::new(),
             })),
         }
+    }
+}
+
+/// Names the scan of a table function call, so that two calls with different
+/// arguments have different names. Nothing else in the plan tells them apart.
+fn table_function_scan_name(text: &str, args: &[Expr]) -> TableReference {
+    if args.iter().all(is_told_apart_by_its_text) {
+        return TableReference::bare(text);
+    }
+    let mut hasher = DefaultHasher::new();
+    args.hash(&mut hasher);
+    TableReference::bare(format!("{text} #{:016x}", hasher.finish()))
+}
+
+/// Whether no other expression has the text of this one. `Display` writes
+/// `a - (b - c)` as `a - b - c`, any subquery as `<subquery>`, and does not
+/// quote identifiers or the quotes in a string.
+fn is_told_apart_by_its_text(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(value, _) => match value.try_as_str() {
+            Some(text) => !text.is_some_and(|text| text.contains(['"', '\\'])),
+            None => !value.data_type().is_nested(),
+        },
+        Expr::Column(column) => column.quoted_flat_name() == column.flat_name(),
+        Expr::Cast(cast) => {
+            is_told_apart_by_its_text(&cast.expr)
+                && !cast.field.data_type().is_nested()
+                && cast.field.metadata().is_empty()
+        }
+        _ => false,
     }
 }
 

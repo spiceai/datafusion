@@ -44,12 +44,13 @@ use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::async_reader::ObjectVersionType;
 use parquet::arrow::{parquet_column, parquet_to_arrow_schema};
+use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-    RowGroupMetaData, SortingColumn,
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+    ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
@@ -98,6 +99,63 @@ pub(crate) fn version_from_head_if_same_generation(
 /// merged result to be `Inexact` rather than `Absent`, as the estimate
 /// would be too unreliable otherwise.
 const PARTIAL_NDV_THRESHOLD: f64 = 0.75;
+
+fn requires_unsigned_byte_array_order(column: &ColumnDescriptor) -> bool {
+    matches!(
+        column.physical_type(),
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+    ) && column.sort_order() != SortOrder::SIGNED
+}
+
+/// Whether a column's min/max bounds lack a comparison order matching Arrow's.
+///
+/// The deprecated Parquet `min`/`max` fields use signed comparison, unlike
+/// Arrow's string and binary comparisons. Even the modern bounds cannot be
+/// interpreted without the corresponding footer `column_orders` entry.
+/// Signed logical types, such as decimals, retain their existing behavior.
+/// Columns with undefined sort orders, such as `INT96`, never have usable
+/// min/max bounds regardless of their physical type. The `INT96` check is
+/// defensive because parquet-rs does not currently expose those bounds.
+pub(crate) fn has_untrusted_min_max_order(
+    parquet_schema: &SchemaDescriptor,
+    column_orders: Option<&[ColumnOrder]>,
+    parquet_column_index: usize,
+) -> bool {
+    let column = parquet_schema.column(parquet_column_index);
+    if column.sort_order() == SortOrder::UNDEFINED {
+        return true;
+    }
+    requires_unsigned_byte_array_order(&column)
+        && (column.sort_order() != SortOrder::UNSIGNED
+            || column_orders
+                .and_then(|orders| orders.get(parquet_column_index))
+                .copied()
+                != Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)))
+}
+
+/// Whether any row group provides bounds in the deprecated signed order for a
+/// column with an unsigned order, or the logical order of a byte array is
+/// undefined. Unsigned integers have the same problem as byte arrays: the
+/// deprecated bounds compare 4294967295 as -1.
+pub(crate) fn has_untrusted_unsigned_stats<'a>(
+    parquet_schema: &SchemaDescriptor,
+    parquet_column_index: Option<usize>,
+    row_groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
+) -> bool {
+    parquet_column_index.is_some_and(|index| {
+        let column = parquet_schema.column(index);
+        let is_unsigned = column.sort_order() == SortOrder::UNSIGNED;
+        (is_unsigned || requires_unsigned_byte_array_order(&column))
+            && (!is_unsigned
+                || row_groups.into_iter().any(|group| {
+                    group.column(index).statistics().is_some_and(|stats| {
+                        stats.is_min_max_deprecated()
+                            && (stats.min_bytes_opt().is_some()
+                                || stats.max_bytes_opt().is_some())
+                    })
+                }))
+    })
+}
 
 /// Handles fetching Parquet file schema, metadata and statistics
 /// from object store.
@@ -550,6 +608,7 @@ impl<'a> DFParquetMetadata<'a> {
         statistics.num_rows = Precision::Exact(num_rows);
 
         let file_metadata = metadata.file_metadata();
+        let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
         let mut physical_file_schema = parquet_to_arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
@@ -582,6 +641,30 @@ impl<'a> DFParquetMetadata<'a> {
                         file_metadata.schema_descr(),
                     ) {
                         Ok(stats_converter) => {
+                            // A missing count is zero only for writers that omitted
+                            // zero counts; otherwise it stays unknown, so file
+                            // statistics never report a guessed exact zero.
+                            let stats_converter = stats_converter
+                                .with_missing_null_counts_as_zero(
+                                    missing_null_counts_as_zero,
+                                );
+                            let parquet_index = stats_converter.parquet_column_index();
+                            if parquet_index.is_some_and(|index| {
+                                has_untrusted_min_max_order(
+                                    file_metadata.schema_descr(),
+                                    file_metadata.column_orders().map(Vec::as_slice),
+                                    index,
+                                )
+                            }) || has_untrusted_unsigned_stats(
+                                file_metadata.schema_descr(),
+                                parquet_index,
+                                row_groups_metadata,
+                            ) {
+                                // The remaining row groups cannot establish bounds
+                                // for the whole file. Keep unrelated statistics.
+                                min_accs[idx] = None;
+                                max_accs[idx] = None;
+                            }
                             let mut accumulators = StatisticsAccumulators {
                                 min_accs: &mut min_accs,
                                 max_accs: &mut max_accs,
@@ -790,6 +873,33 @@ fn summarize_column_statistics(
     );
 
     Ok(())
+}
+
+/// Whether a row group statistics entry without a `null_count` means zero.
+///
+/// parquet-rs before 53.1.0 left out `null_count` when it was zero
+/// (<https://github.com/apache/arrow-rs/pull/6490>), so for those writers a
+/// missing count is zero. For any other writer, or an unparsable `created_by`,
+/// it is unknown.
+pub(crate) fn missing_null_counts_are_zero(file_metadata: &FileMetaData) -> bool {
+    let Some((writer, version)) = file_metadata
+        .created_by()
+        .and_then(|created_by| created_by.split_once(" version "))
+    else {
+        return false;
+    };
+    let mut parts = version.split(['.', ' ', '-']).map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match writer {
+        "parquet-rs" => (major, minor) < (53, 1),
+        // DataFusion 42.1.0 was the first release to require parquet >= 53.1.0.
+        // A 42.0.x build may have resolved a newer parquet, but such a writer
+        // never omits a count, so a missing count still means zero.
+        "datafusion" => (major, minor) < (42, 1),
+        _ => false,
+    }
 }
 
 /// Feed a column's per-row-group min or max `values` into `acc` and decide
@@ -1413,6 +1523,80 @@ mod tests {
             );
 
             ParquetMetaData::new(file_meta, row_groups)
+        }
+
+        #[test]
+        fn test_statistics_preserve_missing_null_counts() {
+            let schema_descr = create_schema_descr(1);
+            let arrow_schema = create_arrow_schema(1);
+            for (null_counts, expected) in [
+                (vec![None], Precision::Absent),
+                (vec![Some(0), None], Precision::Inexact(0)),
+                (vec![Some(2), None], Precision::Inexact(2)),
+                (vec![Some(0), Some(0)], Precision::Exact(0)),
+            ] {
+                let row_groups = null_counts
+                    .into_iter()
+                    .map(|null_count| {
+                        create_row_group_with_stats(
+                            &schema_descr,
+                            vec![Some(ParquetStatistics::int32(
+                                Some(1),
+                                Some(10),
+                                None,
+                                null_count,
+                                false,
+                            ))],
+                            10,
+                        )
+                    })
+                    .collect();
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), row_groups);
+                let statistics = DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &arrow_schema,
+                )
+                .unwrap();
+                assert_eq!(statistics.column_statistics[0].null_count, expected);
+            }
+        }
+
+        #[test]
+        fn test_missing_null_counts_are_zero_by_writer() {
+            for (created_by, expected) in [
+                (Some("parquet-rs version 53.0.0"), true),
+                (Some("parquet-rs version 52.2.0"), true),
+                (Some("parquet-rs version 53.0.0-SNAPSHOT"), true),
+                (Some("parquet-rs version 53.1.0"), false),
+                (Some("parquet-rs version 54.0.0"), false),
+                (Some("datafusion version 42.0.0"), true),
+                (Some("datafusion version 42.1.0"), false),
+                (Some("datafusion version 56.0.0"), false),
+                (Some("parquet-mr version 1.13.1 (build abc)"), false),
+                (Some("parquet-cpp-arrow version 53.0.0"), false),
+                (Some("impala version 4.0.0"), false),
+                (Some("parquet-rs 53.0.0"), false),
+                (Some("parquet-rs version unknown"), false),
+                (Some("parquet-rs version 53"), false),
+                (Some("custom writer"), false),
+                (Some(""), false),
+                (None, false),
+            ] {
+                let file_metadata = FileMetaData::new(
+                    1,
+                    0,
+                    created_by.map(str::to_owned),
+                    None,
+                    create_schema_descr(1),
+                    None,
+                );
+                assert_eq!(
+                    missing_null_counts_are_zero(&file_metadata),
+                    expected,
+                    "created_by: {created_by:?}"
+                );
+            }
         }
 
         #[test]
