@@ -1030,12 +1030,17 @@ fn build_join(
     //
     // Every constant element of a tuple is projected the same way, so that all
     // value keys lead the equi-join keys in order.
+    //
+    // A volatile value is projected too: an equal expression in the correlation is another
+    // call, and equal join keys would share one.
+    let needs_column =
+        |value: &Expr| value.column_refs().is_empty() || value.is_volatile();
     let mut projected_left = None;
     let mut in_values = in_values;
     if null_aware
         && in_values
             .iter()
-            .any(|in_value| in_value.value.column_refs().is_empty())
+            .any(|in_value| needs_column(&in_value.value))
     {
         let left_schema = left.schema();
         let mut projections = left_schema
@@ -1045,7 +1050,7 @@ fn build_join(
             .collect::<Vec<_>>();
         let is_tuple = in_values.len() > 1;
         for (i, in_value) in in_values.iter_mut().enumerate() {
-            if !in_value.value.column_refs().is_empty() {
+            if !needs_column(&in_value.value) {
                 continue;
             }
             // The projected column is unqualified, so a left field that already

@@ -994,27 +994,50 @@ async fn not_in_keeps_the_null_of_a_volatile_value() -> Result<()> {
     for table in [
         "CREATE TABLE o(id BIGINT) AS VALUES (7)",
         "CREATE TABLE s(v BIGINT NOT NULL, y BIGINT) AS VALUES (1, 0), (1, -1)",
+        "CREATE TABLE one(y BIGINT) AS VALUES (1)",
     ] {
         ctx.sql(table).await?.collect().await?;
     }
-    // The join gets the compared value first, so that one is NULL. The condition is true, so
-    // the subquery has rows, and the comparison is NULL.
-    for (query, rows) in [
+    // The join gets the compared value first, so that one is NULL, and the calls in the
+    // condition give 1. Where the condition is true, the subquery has rows and the comparison
+    // is NULL. Where it is false, the subquery is empty and `NOT IN` is true.
+    for (query, kept, rows) in [
         (
             "SELECT id FROM o WHERE null_first(id) NOT IN
              (SELECT v FROM s WHERE null_first(o.id) > y)",
+            0,
             3,
         ),
         (
             "SELECT id FROM o WHERE id NOT IN
              (SELECT null_first(y) FROM s WHERE y = 0 AND null_first(y) < o.id)",
+            0,
             2,
+        ),
+        // The condition has the same text as the comparison.
+        (
+            "SELECT id FROM o WHERE null_first(id) NOT IN
+             (SELECT y FROM one WHERE null_first(o.id) = y)",
+            0,
+            2,
+        ),
+        (
+            "SELECT id FROM o WHERE null_first(id) NOT IN
+             (SELECT y FROM s WHERE null_first(o.id) = y)",
+            1,
+            2,
+        ),
+        (
+            "SELECT id FROM o WHERE id NOT IN
+             (SELECT null_first(y) FROM s WHERE null_first(y) = o.id)",
+            1,
+            4,
         ),
     ] {
         calls.store(0, Ordering::SeqCst);
         let batches = ctx.sql(query).await?.collect().await?;
         let ids: usize = batches.iter().map(|batch| batch.num_rows()).sum();
-        assert_eq!(ids, 0, "{query}");
+        assert_eq!(ids, kept, "{query}");
         assert_eq!(calls.load(Ordering::SeqCst), rows, "{query}");
     }
     Ok(())
