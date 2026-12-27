@@ -285,8 +285,6 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
     // comparisons. So no result is known to be the one SQL asks for.
     const SUBQUERY: &str =
         "ANY or ALL over a subquery with a volatile function or table function";
-    const LEFT: &str =
-        "IN over a subquery with a volatile function on the left side of IN";
     const GROUP_BY: &str =
         "GROUP BY an expression that reads the alias of a volatile function";
     const ALIAS: &str = "that reads the alias of a subquery with a volatile function";
@@ -342,29 +340,30 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
              ON x = ANY (SELECT count(*) WHERE tick() < 9)",
             Err(SUBQUERY),
         ),
-        // IN and NOT IN are one join. It reads the subquery once, but not always the left side.
-        ("SELECT tick() IN (SELECT 1) AS r", Err(LEFT)),
-        ("SELECT tick() NOT IN (SELECT 1) AS r", Err(LEFT)),
-        ("SELECT (SELECT tick()) IN (SELECT 1) AS r", Err(LEFT)),
+        // IN and NOT IN are one join, which evaluates each side once.
+        ("SELECT tick() IN (SELECT 1) AS r", Ok(("true", 1))),
+        ("SELECT tick() NOT IN (SELECT 1) AS r", Ok(("false", 1))),
+        ("SELECT (SELECT tick()) IN (SELECT 1) AS r", Ok(("true", 1))),
         ("SELECT 1 IN (SELECT tick()) AS r", Ok(("true", 1))),
         ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x IN (SELECT tick())", Ok(("1", 1))),
         ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x NOT IN (SELECT tick())", Ok(("0", 1))),
         // The extra parentheses change nothing.
-        ("SELECT tick() IN ((SELECT 1)) AS r", Err(LEFT)),
+        ("SELECT tick() IN ((SELECT 1)) AS r", Ok(("true", 1))),
         // Also when an aggregate, a window or a grouping computes the left side.
         ("SELECT max(tick()) = ANY (SELECT 1) AS r", Err(SUBQUERY)),
-        ("SELECT max(tick()) OVER () IN (SELECT 1) AS r", Err(LEFT)),
-        ("SELECT sum(max(tick())) OVER () IN (SELECT 1) AS r", Err(LEFT)),
+        ("SELECT max(tick()) OVER () IN (SELECT 1) AS r", Ok(("true", 1))),
+        ("SELECT sum(max(tick())) OVER () IN (SELECT 1) AS r", Ok(("true", 1))),
         ("SELECT (max((SELECT tick())) = min((SELECT tick()))) = ANY (SELECT true) AS r", Err(SUBQUERY)),
+        // The planner takes equal scalar subqueries for one value, with or without IN.
         (
             "SELECT (max((SELECT tick())) OVER () = min((SELECT tick())) OVER ()) IN (SELECT true) AS r",
-            Err(LEFT),
+            Ok(("true", 1)),
         ),
-        ("SELECT count(*) AS r FROM (VALUES (1)) t(v) HAVING max(tick()) IN (SELECT 1)", Err(LEFT)),
-        ("SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY tick()", Err(LEFT)),
+        ("SELECT count(*) AS r FROM (VALUES (1)) t(v) HAVING max(tick()) IN (SELECT 1)", Ok(("1", 1))),
+        ("SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY tick()", Ok(("true", 1))),
         (
             "SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY GROUPING SETS ((tick()), (tick(), v))",
-            Err(LEFT),
+            Ok(("true", 1)),
         ),
         // In a table function: one that does not declare its volatility, and in its arguments.
         ("SELECT 1 = ANY (SELECT max(v) FROM ticks() LIMIT 1) AS r", Err(SUBQUERY)),
@@ -485,8 +484,8 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
             Ok(("1", 0)),
         ),
         ("SELECT 5 IN (CASE WHEN true THEN (SELECT tick()) ELSE 3 END) AS r", Ok(("false", 1))),
-        ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Err(LEFT)),
-        ("SELECT (SELECT 10) + tick() IN (+(SELECT 1)) AS r", Err(LEFT)),
+        ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Ok(("false", 2))),
+        ("SELECT (SELECT 10) + tick() IN (+(SELECT 1)) AS r", Ok(("false", 1))),
         // Each `tick` has a call of its own, also where two subqueries have the same text.
         ("SELECT (SELECT tick()) + CAST(9 IN (+(SELECT tick())) AS BIGINT) > 0 AS r", Ok(("true", 2))),
         (
@@ -651,18 +650,24 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         &batches
     );
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
-    let error = ctx
+    CALLS.store(0, Ordering::SeqCst);
+    let batches = ctx
         .read_empty()?
-        .select(vec![call.in_list(vec![scalar_subquery(one)], false)])?
+        .select(vec![
+            call.in_list(vec![scalar_subquery(one)], false).alias("r"),
+        ])?
         .collect()
-        .await
-        .expect_err("refused");
-    assert!(error.to_string().contains(LEFT), "{error}");
+        .await?;
+    assert_batches_eq!(
+        ["+------+", "| r    |", "+------+", "| true |", "+------+"],
+        &batches
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
-/// `IN` and `NOT IN` read a subquery with a volatile function once: the function gets each
-/// input row of the subquery one time. A plan that would read it again is refused.
+/// `IN` and `NOT IN` evaluate a volatile function on either side once: the function gets
+/// each input row of its side one time. A plan that would copy a side is refused.
 #[tokio::test]
 async fn in_reads_a_volatile_subquery_once() -> Result<()> {
     let ctx = SessionContext::new();
@@ -698,6 +703,7 @@ async fn in_reads_a_volatile_subquery_once() -> Result<()> {
     const GROUP: &str = "SELECT v FROM s WHERE h = g AND pass(keep)";
     const NO_NULLS: &str = "SELECT v FROM no_nulls WHERE pass(keep)";
     const NONE: &str = "SELECT v FROM s WHERE pass(keep AND v < 0)";
+    const TRUE: &str = "SELECT keep FROM s WHERE v = 10";
     const PAIRS: &str = "SELECT v FROM s WHERE pass(h > g + 10)";
     let filter =
         |predicate: String| format!("SELECT id FROM o WHERE {predicate} ORDER BY id");
@@ -754,6 +760,36 @@ async fn in_reads_a_volatile_subquery_once() -> Result<()> {
             "true NULL true NULL true",
             10,
         ),
+        // On the left side the function gets each row of `o`. `v = 10` is one row, `true`.
+        (filter(format!("pass(id < 3) IN ({TRUE})")), "1 2", 5),
+        (filter(format!("pass(k > 10) NOT IN ({TRUE})")), "1 3 5", 5),
+        (
+            filter(format!("pass(id < 3) IN ({TRUE} AND h = g)")),
+            "1 2",
+            5,
+        ),
+        (
+            filter(format!("pass(id < 3) IN ({TRUE}) OR id = 4")),
+            "1 2 4",
+            5,
+        ),
+        (
+            filter(format!(
+                "pass(id < 3) IN (CASE WHEN true THEN ({TRUE}) END)"
+            )),
+            "1 2",
+            5,
+        ),
+        (
+            value(format!("pass(k > 10) IN ({TRUE})")),
+            "false true false NULL false",
+            5,
+        ),
+        (
+            value(format!("pass(k > 10) NOT IN ({TRUE})")),
+            "true false true NULL true",
+            5,
+        ),
         // The function gets pairs of rows, and keeps none: 4 with equal keys and 9 with a
         // NULL key. The pair with two NULL keys counts once.
         (filter(format!("k NOT IN ({PAIRS})")), "1 2 3 4 5", 13),
@@ -804,11 +840,17 @@ async fn in_reads_a_volatile_subquery_once() -> Result<()> {
     for query in [
         filter(format!("{} AND pass(keep))", in_group("s"))),
         value(format!("{} AND pass(keep))", in_group("s"))),
+        // The left side.
+        value(format!(
+            "{} IN (SELECT {} FROM s WHERE h = g)",
+            ree("CASE WHEN pass(id < 3) THEN k END"),
+            ree("v")
+        )),
     ] {
         let error = ctx.sql(&query).await?.collect().await.expect_err("refused");
         assert!(
             error.to_string().contains(
-                "IN over a subquery with a volatile function, where the comparison cannot use a hash join, so the subquery would be read more than once"
+                "IN with a volatile function on either side, where the comparison cannot use a hash join, so a side would be evaluated more than once"
             ),
             "{query}: {error}"
         );

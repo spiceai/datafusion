@@ -27,7 +27,8 @@ use datafusion_expr::expr_rewriter::{
 };
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::{
-    conjunction, expr_to_columns, is_volatile_plan, split_conjunction_owned,
+    conjunction, expr_to_columns, is_volatile_over, is_volatile_plan,
+    split_conjunction_owned,
 };
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
@@ -347,11 +348,11 @@ fn in_subquery_value_mark_join(
             "a multi-column IN subquery needs a three-valued exact mark join"
         );
     }
-    // The two joins below read the subquery again, so a volatile one would give each
-    // of them other rows.
-    if is_volatile_plan(subquery)? {
+    // Below, two more joins read the subquery and a CASE evaluates the left side again.
+    // The copies of a volatile side would not agree.
+    if is_volatile_plan(subquery)? || is_volatile_over(&expr, &[])? {
         return not_impl_err!(
-            "IN over a subquery with a volatile function, where the comparison cannot use a hash join, so the subquery would be read more than once. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+            "IN with a volatile function on either side, where the comparison cannot use a hash join, so a side would be evaluated more than once. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
         );
     }
     // SQL IN needs three facts per outer row to distinguish FALSE from UNKNOWN.

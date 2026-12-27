@@ -20,7 +20,6 @@ use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::nested_struct::has_one_of_more_common_fields;
 use datafusion_common::{
     DFSchema, DataFusionError, Result, ScalarValue, exec_datafusion_err, internal_err,
-    not_impl_err,
 };
 use datafusion_common::{
     HashMap,
@@ -41,13 +40,12 @@ use datafusion_expr::{
 use datafusion_expr::{expr::ScalarFunction, interval_arithmetic::NullableInterval};
 use datafusion_expr::{
     expr::{InList, InSubquery},
-    utils::{is_volatile_over, iter_conjunction, iter_conjunction_owned},
+    utils::{iter_conjunction, iter_conjunction_owned},
 };
 use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionProps};
 
 use super::inlist_simplifier::ShortenInListSimplifier;
 use super::utils::*;
-use crate::rewrite_set_comparison::VOLATILE_IN_LEFT_SIDE;
 use crate::simplify_expressions::SimplifyContext;
 use crate::simplify_expressions::cast_preimage::{
     rewrite_cast_predicate_for_binary, rewrite_cast_predicate_for_inlist,
@@ -1785,16 +1783,6 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 negated: _,
             }) if is_null(expr.as_ref()) && !list.is_empty() => {
                 Transformed::yes(lit_bool_null())
-            }
-
-            // The next arm makes this an `IN (subquery)`, which `RewriteSetComparison`
-            // refuses for a volatile left side, but it may have run already.
-            Expr::InList(InList { expr, list, .. })
-                if list.len() == 1
-                    && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
-                    && is_volatile_over(&expr, &[])? =>
-            {
-                return not_impl_err!("{VOLATILE_IN_LEFT_SIDE}");
             }
 
             // expr IN ((subquery)) -> expr IN (subquery), see ##5529
