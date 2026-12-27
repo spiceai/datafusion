@@ -1120,7 +1120,7 @@ SELECT count(DISTINCT x) FROM (SELECT x FROM r UNION ALL SELECT x FROM r)
 ----
 2
 
-# ANY, ALL and IN refuse a volatile function, but not the stored rows of one. Both
+# ANY and ALL refuse a volatile function, but not the stored rows of one. Both
 # comparisons read the same rows, so they agree.
 query I
 WITH m AS MATERIALIZED (SELECT random() AS x)

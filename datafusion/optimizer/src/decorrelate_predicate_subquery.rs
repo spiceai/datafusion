@@ -351,7 +351,7 @@ fn in_subquery_value_mark_join(
     // of them other rows.
     if is_volatile_plan(subquery)? {
         return not_impl_err!(
-            "IN over a subquery with a volatile function, where the compared type cannot be a hash join key. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+            "IN over a subquery with a volatile function, where the comparison cannot use a hash join, so the subquery would be read more than once. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
         );
     }
     // SQL IN needs three facts per outer row to distinguish FALSE from UNKNOWN.

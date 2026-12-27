@@ -30,6 +30,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::SessionContext;
 use datafusion_functions_aggregate::average::AvgAccumulator;
+use datafusion_functions_aggregate::expr_fn::bool_and;
 use futures::stream;
 
 static NEXT_VALUE: AtomicI64 = AtomicI64::new(0);
@@ -478,6 +479,11 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ),
         ("SELECT k, row_number() OVER () AS n, (SELECT tick() > 0) AS b FROM (VALUES (1)) t(k) QUALIFY b", Err(ALIAS)),
         // A list of one scalar subquery becomes `IN (subquery)`.
+        // That rule also turns a subquery without a row into an empty list, not a NULL.
+        (
+            "SELECT count(*) AS r FROM (VALUES (1)) t(v) WHERE 5 NOT IN (+(SELECT tick() WHERE false))",
+            Ok(("1", 0)),
+        ),
         ("SELECT 5 IN (CASE WHEN true THEN (SELECT tick()) ELSE 3 END) AS r", Ok(("false", 1))),
         ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Err(LEFT)),
         ("SELECT (SELECT 10) + tick() IN (+(SELECT 1)) AS r", Err(LEFT)),
@@ -616,6 +622,19 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
     // The expression API builds the same list.
     let tick = Arc::new(ctx.sql("SELECT tick()").await?.into_unoptimized_plan());
     let one = Arc::new(ctx.sql("SELECT 1").await?.into_unoptimized_plan());
+    let in_list = lit(1_i64).in_list(vec![scalar_subquery(Arc::clone(&tick))], false);
+    let error = ctx
+        .read_empty()?
+        .aggregate(vec![], vec![bool_and(in_list).alias("r")])?
+        .collect()
+        .await
+        .expect_err("an aggregate has no plan for IN over a subquery");
+    assert!(
+        error
+            .to_string()
+            .contains("Physical plan does not support logical expression InSubquery"),
+        "{error}"
+    );
     let call = ctx.state().udf("tick")?.call(vec![]);
     CALLS.store(0, Ordering::SeqCst);
     let batches = ctx
@@ -679,6 +698,7 @@ async fn in_reads_a_volatile_subquery_once() -> Result<()> {
     const GROUP: &str = "SELECT v FROM s WHERE h = g AND pass(keep)";
     const NO_NULLS: &str = "SELECT v FROM no_nulls WHERE pass(keep)";
     const NONE: &str = "SELECT v FROM s WHERE pass(keep AND v < 0)";
+    const PAIRS: &str = "SELECT v FROM s WHERE pass(h > g + 10)";
     let filter =
         |predicate: String| format!("SELECT id FROM o WHERE {predicate} ORDER BY id");
     let value = |predicate: String| format!("SELECT {predicate} AS r FROM o ORDER BY id");
@@ -728,6 +748,20 @@ async fn in_reads_a_volatile_subquery_once() -> Result<()> {
             "true NULL true NULL true",
             8,
         ),
+        // The same text twice is two reads too.
+        (
+            value(format!("k IN ({ALL}) AS a, k IN ({ALL})")),
+            "true NULL true NULL true",
+            10,
+        ),
+        // The function gets pairs of rows, and keeps none: 4 with equal keys and 9 with a
+        // NULL key. The pair with two NULL keys counts once.
+        (filter(format!("k NOT IN ({PAIRS})")), "1 2 3 4 5", 13),
+        (
+            value(format!("k NOT IN ({PAIRS})")),
+            "true true true true true",
+            13,
+        ),
     ] {
         let copies = query.matches("pass(").count();
         let frame = ctx.sql(&query).await?;
@@ -774,7 +808,7 @@ async fn in_reads_a_volatile_subquery_once() -> Result<()> {
         let error = ctx.sql(&query).await?.collect().await.expect_err("refused");
         assert!(
             error.to_string().contains(
-                "IN over a subquery with a volatile function, where the compared type cannot be a hash join key"
+                "IN over a subquery with a volatile function, where the comparison cannot use a hash join, so the subquery would be read more than once"
             ),
             "{query}: {error}"
         );

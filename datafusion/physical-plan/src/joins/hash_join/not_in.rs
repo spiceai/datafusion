@@ -37,6 +37,7 @@ use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::datum::apply_cmp;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 
 use crate::joins::PartitionMode;
 use crate::joins::SharedBitmapBuilder;
@@ -866,7 +867,14 @@ fn mark_null_candidates_for_probe_batch(
     // Case 1: NULL-valued build rows paired with the probe rows in their
     // correlation scope.
     if let Some(null_rows) = null_value_build_rows {
-        let probe_rows = (0..probe_batch.num_rows() as u32).filter(in_scope);
+        // Case 2 pairs the NULL-valued probe rows with these build rows again. A
+        // volatile filter can give another answer then, so it gets them only there.
+        let left_to_case_2 = probe_null_value_mask
+            .as_ref()
+            .filter(|_| filter.is_some_and(|f| is_volatile(f.expression())));
+        let probe_rows = (0..probe_batch.num_rows() as u32)
+            .filter(in_scope)
+            .filter(|row| left_to_case_2.is_none_or(|null| !null.value(*row as usize)));
         match &null_rows.scope_map {
             Some(scope_map) => {
                 let mut pairs =
