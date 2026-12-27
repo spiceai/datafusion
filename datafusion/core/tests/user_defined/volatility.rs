@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::collections::HashMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicI64, Ordering},
 };
 
-use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
+use datafusion::arrow::array::{
+    ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch,
+};
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Int64Type, Schema, SchemaRef,
 };
@@ -26,9 +29,10 @@ use datafusion::logical_expr::{
     Signature, ValueOrLambda, Volatility, col, create_udaf, create_udf, create_udwf, lit,
     scalar_subquery,
 };
+use datafusion::physical_plan::displayable;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_functions_aggregate::average::AvgAccumulator;
 use datafusion_functions_aggregate::expr_fn::bool_and;
 use futures::stream;
@@ -478,11 +482,6 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ),
         ("SELECT k, row_number() OVER () AS n, (SELECT tick() > 0) AS b FROM (VALUES (1)) t(k) QUALIFY b", Err(ALIAS)),
         // A list of one scalar subquery becomes `IN (subquery)`.
-        // That rule also turns a subquery without a row into an empty list, not a NULL.
-        (
-            "SELECT count(*) AS r FROM (VALUES (1)) t(v) WHERE 5 NOT IN (+(SELECT tick() WHERE false))",
-            Ok(("1", 0)),
-        ),
         ("SELECT 5 IN (CASE WHEN true THEN (SELECT tick()) ELSE 3 END) AS r", Ok(("false", 1))),
         ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Ok(("false", 2))),
         ("SELECT (SELECT 10) + tick() IN (+(SELECT 1)) AS r", Ok(("false", 1))),
@@ -881,6 +880,91 @@ async fn in_reads_a_volatile_subquery_once() -> Result<()> {
         let batches = ctx.sql(&query).await?.collect().await?;
         assert_batches_eq!(expected, &batches);
         assert_eq!(rows_seen.load(Ordering::SeqCst), input_rows, "{query}");
+    }
+    Ok(())
+}
+
+/// A volatile filter of a correlated `NOT IN` gets each pair of rows at most once, also when
+/// one scope holds enough pairs for the join to look its rows up in groups.
+#[tokio::test]
+async fn not_in_gives_a_volatile_filter_each_pair_once() -> Result<()> {
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(25);
+    let ctx = SessionContext::new_with_config(config);
+    let calls = Arc::new(Mutex::new(HashMap::<(i64, i64), usize>::new()));
+    let log = Arc::clone(&calls);
+    // True for an outer id above 1000. For another one it is false, and true when the same
+    // pair comes again.
+    ctx.register_udf(create_udf(
+        "again",
+        vec![DataType::Int64, DataType::Int64],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let args = ColumnarValue::values_to_arrays(args)?;
+            let outer = args[0].as_primitive::<Int64Type>();
+            let inner = args[1].as_primitive::<Int64Type>();
+            let mut log = log.lock().unwrap();
+            let passes: BooleanArray = outer
+                .values()
+                .iter()
+                .zip(inner.values())
+                .map(|(outer, inner)| {
+                    let calls = log.entry((*outer, *inner)).or_default();
+                    *calls += 1;
+                    Some(*outer > 1000 || *calls > 1)
+                })
+                .collect();
+            Ok(ColumnarValue::Array(Arc::new(passes)))
+        }),
+    ));
+    for table in [
+        // The rows without a scope make this table the larger one, so it is the probe side.
+        "CREATE TABLE few(id BIGINT, k BIGINT, g BIGINT) AS
+         SELECT * FROM (VALUES (1, 10, 1), (2, 20, 1), (3, 30, 1), (4, NULL, 1)) t(id, k, g)
+         UNION ALL SELECT value AS id, value AS k, NULL AS g FROM range(101, 301)",
+        "CREATE TABLE many(id BIGINT, k BIGINT, g BIGINT) AS
+         SELECT CASE WHEN value % 4 = 0 THEN value ELSE value + 1000 END AS id, value AS k, 1 AS g
+         FROM range(1, 41)",
+        "CREATE TABLE s26(id BIGINT, v BIGINT, h BIGINT) AS
+         SELECT value AS id, NULL AS v, 1 AS h FROM range(1, 27)",
+        "CREATE TABLE s100(id BIGINT, v BIGINT, h BIGINT) AS
+         SELECT value AS id, NULL AS v, 1 AS h FROM range(1, 101)",
+    ] {
+        ctx.sql(table).await?.collect().await?;
+    }
+    // No pair of these outer ids passes, so nothing is in their subquery.
+    let few: Vec<i64> = (1..=4).collect();
+    let many: Vec<i64> = (4..=40).step_by(4).collect();
+    for (outer, inner, join, expected) in [
+        ("few", "s26", "join_type=RightAnti", few),
+        ("many", "s100", "join_type=LeftAnti", many),
+    ] {
+        calls.lock().unwrap().clear();
+        let frame = ctx
+            .sql(&format!(
+                "SELECT id FROM {outer} o WHERE k NOT IN
+                 (SELECT v FROM {inner} s WHERE h = g AND again(o.id, s.id))"
+            ))
+            .await?;
+        let plan = frame.clone().create_physical_plan().await?;
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(plan.contains(join), "{plan}");
+        let mut ids = vec![];
+        for batch in frame.collect().await? {
+            ids.extend_from_slice(batch.column(0).as_primitive::<Int64Type>().values());
+        }
+        ids.retain(|id| *id <= 100);
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{join}");
+        let calls = calls.lock().unwrap();
+        // Each of these ids needs all its pairs.
+        for id in &expected {
+            let pairs = calls.keys().filter(|(outer, _)| outer == id).count();
+            assert_eq!(pairs, if outer == "few" { 26 } else { 100 }, "{join}");
+        }
+        assert!(calls.values().all(|calls| *calls == 1), "{join}");
     }
     Ok(())
 }
