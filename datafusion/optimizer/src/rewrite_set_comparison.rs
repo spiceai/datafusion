@@ -111,9 +111,8 @@ enum CorrelatedScalarSubquery {
 }
 
 /// The plans of ANY and ALL can evaluate either side more than once, or share one
-/// evaluation between two comparisons or two parts of one. `IN (subquery)` is one join,
-/// so it is not refused here: `DecorrelatePredicateSubquery` refuses the plans that copy
-/// a side of it.
+/// evaluation between two comparisons or two parts of one. `IN (subquery)` is not
+/// refused here: `DecorrelatePredicateSubquery` refuses the plans that copy a side of it.
 fn refuse_volatile_comparisons(plan: &LogicalPlan) -> Result<()> {
     let inputs = plan.inputs();
     plan.apply_expressions(|expr| {

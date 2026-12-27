@@ -666,6 +666,11 @@ fn key_may_be_null_in_scope(
     if !nullable {
         return false;
     }
+    // Two calls of a volatile function are two values, so a conjunct on an equal expression
+    // says nothing about this key.
+    if key.is_volatile() {
+        return true;
+    }
     let key = strip_casts(key);
     !scope_filters
         .iter()

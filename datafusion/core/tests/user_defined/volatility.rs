@@ -344,7 +344,7 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
              ON x = ANY (SELECT count(*) WHERE tick() < 9)",
             Err(SUBQUERY),
         ),
-        // IN and NOT IN are one join, which evaluates each side once.
+        // The plan of IN and NOT IN does not copy a side.
         ("SELECT tick() IN (SELECT 1) AS r", Ok(("true", 1))),
         ("SELECT tick() NOT IN (SELECT 1) AS r", Ok(("false", 1))),
         ("SELECT (SELECT tick()) IN (SELECT 1) AS r", Ok(("true", 1))),
@@ -665,8 +665,9 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
     Ok(())
 }
 
-/// `IN` and `NOT IN` evaluate a volatile function on either side once: the function gets
-/// each input row of its side one time. A plan that would copy a side is refused.
+/// The plan of `IN` and `NOT IN` does not copy a side with a volatile function, and a plan
+/// that would copy one is refused. So in these queries the function gets each input row of
+/// its side one time. A left side without a column can get a call per subquery row instead.
 #[tokio::test]
 async fn in_reads_a_volatile_subquery_once() -> Result<()> {
     let ctx = SessionContext::new();
@@ -934,8 +935,9 @@ async fn not_in_gives_a_volatile_filter_each_pair_once() -> Result<()> {
     ] {
         ctx.sql(table).await?.collect().await?;
     }
-    // No pair of these outer ids passes, so nothing is in their subquery.
-    let few: Vec<i64> = (1..=4).collect();
+    // No pair of these outer ids passes, so nothing is in their subquery. The ids from 101
+    // have no scope.
+    let few: Vec<i64> = (1..=4).chain(101..301).collect();
     let many: Vec<i64> = (4..=40).step_by(4).collect();
     for (outer, inner, join, expected) in [
         ("few", "s26", "join_type=RightAnti", few),
@@ -955,16 +957,65 @@ async fn not_in_gives_a_volatile_filter_each_pair_once() -> Result<()> {
         for batch in frame.collect().await? {
             ids.extend_from_slice(batch.column(0).as_primitive::<Int64Type>().values());
         }
-        ids.retain(|id| *id <= 100);
         ids.sort_unstable();
         assert_eq!(ids, expected, "{join}");
         let calls = calls.lock().unwrap();
-        // Each of these ids needs all its pairs.
-        for id in &expected {
+        // Each of these ids with a scope needs all its pairs.
+        for id in expected.iter().filter(|id| **id <= 100) {
             let pairs = calls.keys().filter(|(outer, _)| outer == id).count();
             assert_eq!(pairs, if outer == "few" { 26 } else { 100 }, "{join}");
         }
         assert!(calls.values().all(|calls| *calls == 1), "{join}");
+    }
+    Ok(())
+}
+
+/// Two calls of a volatile function are two values. So a condition on one call in the
+/// subquery does not show that the value of another call, which `NOT IN` compares, is not NULL.
+#[tokio::test]
+async fn not_in_keeps_the_null_of_a_volatile_value() -> Result<()> {
+    let ctx = SessionContext::new();
+    let calls = Arc::new(AtomicI64::new(0));
+    let counter = Arc::clone(&calls);
+    // NULL for the first row it gets, and 1 after it.
+    ctx.register_udf(create_udf(
+        "null_first",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let rows = ColumnarValue::values_to_arrays(args)?[0].len();
+            let values: Int64Array = (0..rows)
+                .map(|_| (counter.fetch_add(1, Ordering::SeqCst) > 0).then_some(1))
+                .collect();
+            Ok(ColumnarValue::Array(Arc::new(values)))
+        }),
+    ));
+    for table in [
+        "CREATE TABLE o(id BIGINT) AS VALUES (7)",
+        "CREATE TABLE s(v BIGINT NOT NULL, y BIGINT) AS VALUES (1, 0), (1, -1)",
+    ] {
+        ctx.sql(table).await?.collect().await?;
+    }
+    // The join gets the compared value first, so that one is NULL. The condition is true, so
+    // the subquery has rows, and the comparison is NULL.
+    for (query, rows) in [
+        (
+            "SELECT id FROM o WHERE null_first(id) NOT IN
+             (SELECT v FROM s WHERE null_first(o.id) > y)",
+            3,
+        ),
+        (
+            "SELECT id FROM o WHERE id NOT IN
+             (SELECT null_first(y) FROM s WHERE y = 0 AND null_first(y) < o.id)",
+            2,
+        ),
+    ] {
+        calls.store(0, Ordering::SeqCst);
+        let batches = ctx.sql(query).await?.collect().await?;
+        let ids: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(ids, 0, "{query}");
+        assert_eq!(calls.load(Ordering::SeqCst), rows, "{query}");
     }
     Ok(())
 }

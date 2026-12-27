@@ -5363,7 +5363,7 @@ select o.k, 0 <= any (select count(*) from set_cmp_agg_inner i where i.k = o.k a
 query error ANY or ALL over a subquery with a volatile function
 select o.k, random() < any (select max(v) from set_cmp_agg_inner i where i.k = o.k) from set_cmp_agg_outer o order by o.k;
 
-# IN and NOT IN are one join, which evaluates each side once.
+# The plan of IN and NOT IN does not copy a side.
 query I
 select count(*) from set_cmp_agg_outer o where o.k in (select k from set_cmp_agg_inner order by random() limit 1);
 ----
