@@ -589,7 +589,7 @@ fn values_are_first_keys(
 /// of one tuple element of a multi-column `(a, b) IN (SELECT x, y ..)`.
 struct InValue {
     /// The value from the outer plan, as the join filter refers to it. This is
-    /// a projected column when `value_as_written` is a constant.
+    /// a projected column when `value_as_written` is a constant or volatile.
     value: Expr,
     /// The subquery output, as the join filter refers to it: a column of the
     /// aliased subquery.
@@ -1000,11 +1000,11 @@ fn build_join(
     }
 
     // Whether this join needs null-aware (`NOT IN` three-valued) semantics.
-    // Decided once: the constant projection below, the mark branch and the anti
+    // Decided once: the value projection below, the mark branch and the anti
     // branch all depend on the same answer. `NOT EXISTS` is two-valued and has
     // no `IN` value, so it never qualifies.
     //
-    // The left projection below only adds a column for a constant value and
+    // The left projection below only adds a column for a constant or volatile value and
     // the right projection only drops unreferenced columns, so neither changes
     // the nullability this looks at.
     let null_aware = value_may_be_null
@@ -1065,9 +1065,9 @@ fn build_join(
                 value_name.push('_');
             }
             let value_col = Column::new_unqualified(value_name);
-            let constant =
+            let written =
                 std::mem::replace(&mut in_value.value, Expr::Column(value_col.clone()));
-            projections.push(constant.alias(value_col.name()));
+            projections.push(written.alias(value_col.name()));
         }
         projected_left = Some(
             LogicalPlanBuilder::from(left.clone())
