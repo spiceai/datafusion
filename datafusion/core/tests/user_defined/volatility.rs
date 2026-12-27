@@ -17,7 +17,7 @@ use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::test_util::batches_to_string;
 use datafusion::common::{Result, ScalarValue, assert_batches_eq};
 use datafusion::datasource::MemTable;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::execution::{FunctionRegistry, SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::expr::{HigherOrderFunction, WindowFunction};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
@@ -30,7 +30,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::SessionContext;
 use datafusion_functions_aggregate::average::AvgAccumulator;
-use datafusion_functions_aggregate::expr_fn::bool_and;
 use futures::stream;
 
 static NEXT_VALUE: AtomicI64 = AtomicI64::new(0);
@@ -284,13 +283,14 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
     // Any plan of these can call `tick` more than once, or share one call between two
     // comparisons. So no result is known to be the one SQL asks for.
     const SUBQUERY: &str =
-        "ANY, ALL or IN over a subquery with a volatile function or table function";
+        "ANY or ALL over a subquery with a volatile function or table function";
+    const LEFT: &str =
+        "IN over a subquery with a volatile function on the left side of IN";
     const GROUP_BY: &str =
         "GROUP BY an expression that reads the alias of a volatile function";
     const ALIAS: &str = "that reads the alias of a subquery with a volatile function";
     const DISTINCT_ON: &str = "DISTINCT ON with the same volatile function in two";
     const DISTINCT_ON_SORT: &str = "DISTINCT ON with a volatile function in its ORDER BY";
-    const LIST: &str = "IN over a list of one subquery with a volatile function";
     const ARRAY: &str = "ANY or ALL over an array with a volatile function";
     let mut mismatches = Vec::new();
     for (query, expected) in [
@@ -341,44 +341,44 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
              ON x = ANY (SELECT count(*) WHERE tick() < 9)",
             Err(SUBQUERY),
         ),
-        // IN is `= ANY`, and NOT IN is `<> ALL`.
-        ("SELECT tick() IN (SELECT 1) AS r", Err(SUBQUERY)),
-        ("SELECT tick() NOT IN (SELECT 1) AS r", Err(SUBQUERY)),
-        ("SELECT (SELECT tick()) IN (SELECT 1) AS r", Err(SUBQUERY)),
-        ("SELECT 1 IN (SELECT tick()) AS r", Err(SUBQUERY)),
-        ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x IN (SELECT tick())", Err(SUBQUERY)),
-        ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x NOT IN (SELECT tick())", Err(SUBQUERY)),
+        // IN and NOT IN are one join. It reads the subquery once, but not always the left side.
+        ("SELECT tick() IN (SELECT 1) AS r", Err(LEFT)),
+        ("SELECT tick() NOT IN (SELECT 1) AS r", Err(LEFT)),
+        ("SELECT (SELECT tick()) IN (SELECT 1) AS r", Err(LEFT)),
+        ("SELECT 1 IN (SELECT tick()) AS r", Ok(("true", 1))),
+        ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x IN (SELECT tick())", Ok(("1", 1))),
+        ("SELECT count(*) AS r FROM (VALUES (1)) t(x) WHERE x NOT IN (SELECT tick())", Ok(("0", 1))),
         // The extra parentheses change nothing.
-        ("SELECT tick() IN ((SELECT 1)) AS r", Err(SUBQUERY)),
+        ("SELECT tick() IN ((SELECT 1)) AS r", Err(LEFT)),
         // Also when an aggregate, a window or a grouping computes the left side.
         ("SELECT max(tick()) = ANY (SELECT 1) AS r", Err(SUBQUERY)),
-        ("SELECT max(tick()) OVER () IN (SELECT 1) AS r", Err(SUBQUERY)),
-        ("SELECT sum(max(tick())) OVER () IN (SELECT 1) AS r", Err(SUBQUERY)),
+        ("SELECT max(tick()) OVER () IN (SELECT 1) AS r", Err(LEFT)),
+        ("SELECT sum(max(tick())) OVER () IN (SELECT 1) AS r", Err(LEFT)),
         ("SELECT (max((SELECT tick())) = min((SELECT tick()))) = ANY (SELECT true) AS r", Err(SUBQUERY)),
         (
             "SELECT (max((SELECT tick())) OVER () = min((SELECT tick())) OVER ()) IN (SELECT true) AS r",
-            Err(SUBQUERY),
+            Err(LEFT),
         ),
-        ("SELECT count(*) AS r FROM (VALUES (1)) t(v) HAVING max(tick()) IN (SELECT 1)", Err(SUBQUERY)),
-        ("SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY tick()", Err(SUBQUERY)),
+        ("SELECT count(*) AS r FROM (VALUES (1)) t(v) HAVING max(tick()) IN (SELECT 1)", Err(LEFT)),
+        ("SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY tick()", Err(LEFT)),
         (
             "SELECT tick() IN (SELECT 1) AS r FROM (VALUES (1)) t(v) GROUP BY GROUPING SETS ((tick()), (tick(), v))",
-            Err(SUBQUERY),
+            Err(LEFT),
         ),
         // In a table function: one that does not declare its volatility, and in its arguments.
         ("SELECT 1 = ANY (SELECT max(v) FROM ticks() LIMIT 1) AS r", Err(SUBQUERY)),
-        ("SELECT 1 IN (SELECT v FROM ticks()) AS r", Err(SUBQUERY)),
+        ("SELECT 1 IN (SELECT v FROM ticks()) AS r", Ok(("true", 1))),
         ("SELECT max(v) IN (SELECT 1) AS r FROM ticks()", Ok(("true", 1))),
         (
-            "SELECT 1 IN (SELECT r.value FROM (VALUES (1)) t(v), LATERAL range(v, v + tick()) r) AS r",
+            "SELECT 1 = ANY (SELECT r.value FROM (VALUES (1)) t(v), LATERAL range(v, v + tick()) r) AS r",
             Err(SUBQUERY),
         ),
-        ("SELECT 1 IN (SELECT v FROM one(tick())) AS r", Err(SUBQUERY)),
-        ("SELECT 1 IN (SELECT v FROM one((SELECT tick()))) AS r", Err(SUBQUERY)),
+        ("SELECT 1 = ANY (SELECT v FROM one(tick())) AS r", Err(SUBQUERY)),
+        ("SELECT 1 = ANY (SELECT v FROM one((SELECT tick()))) AS r", Err(SUBQUERY)),
         ("SELECT 1 IN (SELECT v FROM one((SELECT 5))) AS r", Ok(("true", 0))),
         // Simplification makes the condition true without a call.
         (
-            "SELECT 1 IN (SELECT value FROM range(
+            "SELECT 1 = ANY (SELECT value FROM range(
                  CASE WHEN coalesce((SELECT tick()), 0) = coalesce((SELECT tick()), 0) THEN 2 ELSE 1 END)) AS r",
             Err(SUBQUERY),
         ),
@@ -478,20 +478,14 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
         ),
         ("SELECT k, row_number() OVER () AS n, (SELECT tick() > 0) AS b FROM (VALUES (1)) t(k) QUALIFY b", Err(ALIAS)),
         // A list of one scalar subquery becomes `IN (subquery)`.
+        ("SELECT 5 IN (CASE WHEN true THEN (SELECT tick()) ELSE 3 END) AS r", Ok(("false", 1))),
+        ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Err(LEFT)),
+        ("SELECT (SELECT 10) + tick() IN (+(SELECT 1)) AS r", Err(LEFT)),
+        // Each `tick` has a call of its own, also where two subqueries have the same text.
+        ("SELECT (SELECT tick()) + CAST(9 IN (+(SELECT tick())) AS BIGINT) > 0 AS r", Ok(("true", 2))),
         (
-            "SELECT count(*) AS r FROM (VALUES (1)) t(v) WHERE 5 NOT IN (+(SELECT tick() WHERE false))",
-            Err(LIST),
-        ),
-        (
-            "SELECT 5 IN (CASE WHEN true THEN (SELECT tick()) ELSE 3 END) AS r",
-            Err(LIST),
-        ),
-        ("SELECT (SELECT tick()) IN (+(SELECT tick())) AS r", Err(LIST)),
-        ("SELECT (SELECT 10) + tick() IN (+(SELECT 1)) AS r", Err(LIST)),
-        ("SELECT (SELECT tick()) + CAST(1 IN (+(SELECT tick())) AS BIGINT) AS r", Err(LIST)),
-        (
-            "SELECT CASE WHEN 1 IN (+(SELECT tick())) THEN (SELECT tick()) ELSE 0 END AS r",
-            Err(LIST),
+            "SELECT CASE WHEN 9 IN (+(SELECT tick())) THEN 0 ELSE (SELECT tick()) END > 0 AS r",
+            Ok(("true", 2)),
         ),
         ("SELECT (SELECT 10) IN (+(SELECT 10)) AS r", Ok(("true", 0))),
         (
@@ -621,13 +615,196 @@ async fn set_comparison_refuses_volatile_functions() -> Result<()> {
 
     // The expression API builds the same list.
     let tick = Arc::new(ctx.sql("SELECT tick()").await?.into_unoptimized_plan());
-    let in_list = lit(1_i64).in_list(vec![scalar_subquery(tick)], false);
+    let one = Arc::new(ctx.sql("SELECT 1").await?.into_unoptimized_plan());
+    let call = ctx.state().udf("tick")?.call(vec![]);
+    CALLS.store(0, Ordering::SeqCst);
+    let batches = ctx
+        .read_empty()?
+        .select(vec![
+            lit(1_i64)
+                .in_list(vec![scalar_subquery(tick)], false)
+                .alias("r"),
+        ])?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        ["+------+", "| r    |", "+------+", "| true |", "+------+"],
+        &batches
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     let error = ctx
         .read_empty()?
-        .aggregate(vec![], vec![bool_and(in_list).alias("r")])?
+        .select(vec![call.in_list(vec![scalar_subquery(one)], false)])?
         .collect()
         .await
         .expect_err("refused");
-    assert!(error.to_string().contains(LIST), "{error}");
+    assert!(error.to_string().contains(LEFT), "{error}");
+    Ok(())
+}
+
+/// `IN` and `NOT IN` read a subquery with a volatile function once: the function gets each
+/// input row of the subquery one time. A plan that would read it again is refused.
+#[tokio::test]
+async fn in_reads_a_volatile_subquery_once() -> Result<()> {
+    let ctx = SessionContext::new();
+    let rows_seen = Arc::new(AtomicI64::new(0));
+    let counter = Arc::clone(&rows_seen);
+    // Returns its argument, so the rows of each query follow from the tables.
+    ctx.register_udf(create_udf(
+        "pass",
+        vec![DataType::Boolean],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let rows = match &args[0] {
+                ColumnarValue::Array(array) => array.len(),
+                ColumnarValue::Scalar(_) => 1,
+            };
+            counter.fetch_add(rows as i64, Ordering::SeqCst);
+            Ok(args[0].clone())
+        }),
+    ));
+    for table in [
+        "CREATE TABLE o(id BIGINT, g BIGINT, k BIGINT) AS VALUES
+         (1, 1, 10), (2, 1, 20), (3, 2, 10), (4, 2, NULL), (5, 3, 10)",
+        // `pass` keeps 10, 30 for group 1 and NULL, 30 for group 2. Group 3 is empty.
+        "CREATE TABLE s(h BIGINT, v BIGINT, keep BOOLEAN) AS VALUES
+         (1, 10, true), (1, 20, false), (1, 30, true), (2, NULL, true), (2, 30, true)",
+        "CREATE TABLE no_nulls(v BIGINT, keep BOOLEAN) AS VALUES (10, true), (20, false), (30, true)",
+    ] {
+        ctx.sql(table).await?.collect().await?;
+    }
+
+    const ALL: &str = "SELECT v FROM s WHERE pass(keep)";
+    const GROUP: &str = "SELECT v FROM s WHERE h = g AND pass(keep)";
+    const NO_NULLS: &str = "SELECT v FROM no_nulls WHERE pass(keep)";
+    const NONE: &str = "SELECT v FROM s WHERE pass(keep AND v < 0)";
+    let filter =
+        |predicate: String| format!("SELECT id FROM o WHERE {predicate} ORDER BY id");
+    let value = |predicate: String| format!("SELECT {predicate} AS r FROM o ORDER BY id");
+    for (query, expected, input_rows) in [
+        (filter(format!("k IN ({ALL})")), "1 3 5", 5),
+        // The subquery has a NULL, so no row is known not to be in it.
+        (filter(format!("k NOT IN ({ALL})")), "", 5),
+        (filter(format!("k NOT IN ({NO_NULLS})")), "2", 3),
+        // Nothing is in an empty subquery, a NULL included.
+        (filter(format!("k NOT IN ({NONE})")), "1 2 3 4 5", 5),
+        (filter(format!("k IN ({GROUP})")), "1", 5),
+        (filter(format!("k NOT IN ({GROUP})")), "2 5", 5),
+        (filter(format!("k IN ({ALL}) OR id = 2")), "1 2 3 5", 5),
+        (
+            value(format!("k IN ({ALL})")),
+            "true NULL true NULL true",
+            5,
+        ),
+        (
+            value(format!("k NOT IN ({ALL})")),
+            "false NULL false NULL false",
+            5,
+        ),
+        (
+            value(format!("k NOT IN ({NO_NULLS})")),
+            "false true false NULL false",
+            3,
+        ),
+        (
+            value(format!("k IN ({GROUP})")),
+            "true false NULL NULL false",
+            5,
+        ),
+        (
+            value(format!("k NOT IN ({GROUP})")),
+            "false true NULL NULL true",
+            5,
+        ),
+        (
+            value(format!("CASE WHEN k IN ({GROUP}) THEN 1 ELSE 0 END")),
+            "1 0 0 0 0",
+            5,
+        ),
+        // Two subqueries are two reads.
+        (
+            value(format!("k IN ({ALL}) OR k IN ({NO_NULLS})")),
+            "true NULL true NULL true",
+            8,
+        ),
+    ] {
+        let copies = query.matches("pass(").count();
+        let frame = ctx.sql(&query).await?;
+        let plan = frame
+            .clone()
+            .into_optimized_plan()?
+            .display_indent()
+            .to_string();
+        assert_eq!(plan.matches("pass(").count(), copies, "{query}\n{plan}");
+
+        rows_seen.store(0, Ordering::SeqCst);
+        let mut values = vec![];
+        for batch in frame.collect().await? {
+            for row in 0..batch.num_rows() {
+                values.push(if batch.column(0).is_null(row) {
+                    "NULL".to_string()
+                } else {
+                    array_value_to_string(batch.column(0), row)?
+                });
+            }
+        }
+        assert_eq!(values.join(" "), expected, "{query}");
+        assert_eq!(rows_seen.load(Ordering::SeqCst), input_rows, "{query}");
+    }
+
+    // A hash join cannot use this type as its key, so the plan has three joins with the
+    // subquery.
+    let ree = |column: &str| {
+        format!(
+            "arrow_cast({column}, 'RunEndEncoded(\"run_ends\": non-null Int32, \"values\": Int64)')"
+        )
+    };
+    let in_group = |from: &str| {
+        format!(
+            "{} NOT IN (SELECT {} FROM {from} WHERE h = g",
+            ree("k"),
+            ree("v")
+        )
+    };
+    for query in [
+        filter(format!("{} AND pass(keep))", in_group("s"))),
+        value(format!("{} AND pass(keep))", in_group("s"))),
+    ] {
+        let error = ctx.sql(&query).await?.collect().await.expect_err("refused");
+        assert!(
+            error.to_string().contains(
+                "IN over a subquery with a volatile function, where the compared type cannot be a hash join key"
+            ),
+            "{query}: {error}"
+        );
+    }
+    // What the errors say to write.
+    ctx.sql("SET datafusion.sql_parser.dialect = 'postgres'")
+        .await?
+        .collect()
+        .await?;
+    for (query, expected, input_rows) in [
+        (
+            format!(
+                "WITH m AS MATERIALIZED (SELECT * FROM s WHERE pass(keep)) {}",
+                filter(format!("{})", in_group("m")))
+            ),
+            ["+----+", "| id |", "+----+", "| 2  |", "| 5  |", "+----+"],
+            5,
+        ),
+        (
+            "WITH m AS MATERIALIZED (SELECT id, pass(id < 3) AS x FROM o)
+             SELECT id FROM m WHERE x IN (SELECT keep FROM s WHERE v = 10) ORDER BY id"
+                .to_string(),
+            ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"],
+            5,
+        ),
+    ] {
+        rows_seen.store(0, Ordering::SeqCst);
+        let batches = ctx.sql(&query).await?.collect().await?;
+        assert_batches_eq!(expected, &batches);
+        assert_eq!(rows_seen.load(Ordering::SeqCst), input_rows, "{query}");
+    }
     Ok(())
 }

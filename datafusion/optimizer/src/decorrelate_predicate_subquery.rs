@@ -26,7 +26,9 @@ use datafusion_expr::expr_rewriter::{
     create_col_from_scalar_expr, strip_outer_reference,
 };
 use datafusion_expr::logical_plan::{JoinType, Subquery};
-use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
+use datafusion_expr::utils::{
+    conjunction, expr_to_columns, is_volatile_plan, split_conjunction_owned,
+};
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
     exists, in_subquery, lit, not, not_exists, not_in_subquery, when,
@@ -343,6 +345,13 @@ fn in_subquery_value_mark_join(
     if in_subquery_tuple_values(&expr, subquery)?.is_some() {
         return internal_err!(
             "a multi-column IN subquery needs a three-valued exact mark join"
+        );
+    }
+    // The two joins below read the subquery again, so a volatile one would give each
+    // of them other rows.
+    if is_volatile_plan(subquery)? {
+        return not_impl_err!(
+            "IN over a subquery with a volatile function, where the compared type cannot be a hash join key. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
         );
     }
     // SQL IN needs three facts per outer row to distinguish FALSE from UNKNOWN.

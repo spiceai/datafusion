@@ -20,7 +20,7 @@ use datafusion_common::{
     plan_err,
 };
 use datafusion_expr::expr::{
-    self, Exists, InList, ScalarFunction, SetComparison, SetQuantifier,
+    self, Exists, InList, InSubquery, ScalarFunction, SetComparison, SetQuantifier,
 };
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::logical_plan::{Filter, Projection, Subquery, SubqueryAlias};
@@ -110,18 +110,29 @@ enum CorrelatedScalarSubquery {
     NotAllowed,
 }
 
-/// The plans of a comparison with a subquery can evaluate either side more than once, or
-/// share one evaluation between two comparisons or two parts of one.
+/// The error for a volatile left side of `IN (subquery)`. A left side without a column
+/// is evaluated for each subquery row, so one outer row is compared with several values.
+pub(crate) const VOLATILE_IN_LEFT_SIDE: &str = "IN over a subquery with a volatile function on the left side of IN. Compute the left side in a `WITH ... AS MATERIALIZED` query and compare that column";
+
+/// The plans of ANY and ALL can evaluate either side more than once, or share one
+/// evaluation between two comparisons or two parts of one. `IN (subquery)` is one join
+/// that reads the subquery once, so only its left side is checked.
 fn refuse_volatile_comparisons(plan: &LogicalPlan) -> Result<()> {
     let inputs = plan.inputs();
     plan.apply_expressions(|expr| {
         expr.apply(|expr| {
-            if matches!(expr, Expr::SetComparison(_) | Expr::InSubquery(_))
-                && is_volatile_over(expr, &inputs)?
-            {
-                return not_impl_err!(
-                    "ANY, ALL or IN over a subquery with a volatile function or table function. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
-                );
+            match expr {
+                Expr::SetComparison(_) if is_volatile_over(expr, &inputs)? => {
+                    return not_impl_err!(
+                        "ANY or ALL over a subquery with a volatile function or table function on either side. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
+                    );
+                }
+                Expr::InSubquery(InSubquery { expr, .. })
+                    if is_volatile_over(expr, &inputs)? =>
+                {
+                    return not_impl_err!("{VOLATILE_IN_LEFT_SIDE}");
+                }
+                _ => {}
             }
             Ok(TreeNodeRecursion::Continue)
         })

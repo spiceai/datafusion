@@ -47,6 +47,7 @@ use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionP
 
 use super::inlist_simplifier::ShortenInListSimplifier;
 use super::utils::*;
+use crate::rewrite_set_comparison::VOLATILE_IN_LEFT_SIDE;
 use crate::simplify_expressions::SimplifyContext;
 use crate::simplify_expressions::cast_preimage::{
     rewrite_cast_predicate_for_binary, rewrite_cast_predicate_for_inlist,
@@ -1787,16 +1788,13 @@ impl TreeNodeRewriter for Simplifier<'_> {
             }
 
             // The next arm makes this an `IN (subquery)`, which `RewriteSetComparison`
-            // refuses for a volatile function, but it may have run already.
+            // refuses for a volatile left side, but it may have run already.
             Expr::InList(InList { expr, list, .. })
                 if list.len() == 1
                     && matches!(list.first(), Some(Expr::ScalarSubquery { .. }))
-                    && (is_volatile_over(&expr, &[])?
-                        || is_volatile_over(&list[0], &[])?) =>
+                    && is_volatile_over(&expr, &[])? =>
             {
-                return not_impl_err!(
-                    "IN over a list of one subquery with a volatile function on either side. Compute the volatile values in a `WITH ... AS MATERIALIZED` query and compare those"
-                );
+                return not_impl_err!("{VOLATILE_IN_LEFT_SIDE}");
             }
 
             // expr IN ((subquery)) -> expr IN (subquery), see ##5529

@@ -1096,7 +1096,7 @@ async fn create_scalar_function_is_as_volatile_as_its_body_and_defaults() -> Res
     assert!(
         error
             .to_string()
-            .contains("ANY, ALL or IN over a subquery with a volatile function"),
+            .contains("ANY or ALL over a subquery with a volatile function"),
         "{error}"
     );
     Ok(())
