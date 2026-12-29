@@ -34,6 +34,7 @@ use arrow::{
     array::{Array, AsArray},
     datatypes::{DataType, Field, SchemaRef},
     record_batch::RecordBatch,
+    temporal_conversions::MILLISECONDS_IN_DAY,
 };
 use datafusion_execution::cache::TableScopedPath;
 use datafusion_expr::execution_props::ExecutionProps;
@@ -310,9 +311,14 @@ fn only_directory_name(col: &str, val: &ScalarValue) -> Option<String> {
     let data_type = val.data_type();
     // The text of another type is not what a writer names the directory: that of a
     // timestamp is a count of units, that of a `Date64` leaves out the time.
-    let has_plain_text = data_type.is_string()
-        || data_type.is_numeric()
-        || matches!(data_type, DataType::Boolean | DataType::Date32);
+    let has_plain_text = match val {
+        ScalarValue::Date64(Some(ms)) => ms % MILLISECONDS_IN_DAY == 0,
+        _ => {
+            data_type.is_string()
+                || data_type.is_numeric()
+                || matches!(data_type, DataType::Boolean | DataType::Date32)
+        }
+    };
     let text = val.to_string();
     (has_plain_text && is_plain(col) && is_plain(&text)).then(|| format!("{col}={text}"))
 }
@@ -1432,6 +1438,13 @@ mod tests {
                 )),],
             ),
             Some(Path::from("a=1970-01-05")),
+        );
+        assert_eq!(
+            evaluate_partition_prefix(
+                partitions,
+                &[col("a").eq(lit(ScalarValue::Date64(Some(1))))],
+            ),
+            None,
         );
     }
 }
