@@ -17,16 +17,18 @@
 
 use std::sync::Arc;
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use futures::{FutureExt, StreamExt as _, TryStreamExt as _};
-use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+use object_store::{
+    ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
+};
 
 use datafusion::execution::SessionStateBuilder;
 use datafusion_catalog_listing::helpers::{
     describe_partition, list_partitions, pruned_partition_list,
     pruned_partition_list_with_metadata,
 };
-use datafusion_common::ScalarValue;
+use datafusion_common::{Result, ScalarValue, assert_contains};
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::metadata::MetadataColumn;
 use datafusion_expr::{Expr, col, lit};
@@ -96,6 +98,252 @@ async fn test_pruned_partition_list() {
         "tablepath/mypartition=val1/other=val3/file.parquet"
     );
     assert_eq!(f2.partition_values, &[ScalarValue::from("val1"),]);
+}
+
+/// The same partition value has another directory name under each writer: DuckDB
+/// and PyArrow escape every character but letters, digits and `-_.~`, Hive and
+/// Spark escape a short list, and `object_store` escapes a third set.
+#[tokio::test]
+async fn test_pruned_partition_list_finds_every_spelling_of_a_value() {
+    let mut missed = vec![];
+    for (value, directories) in [
+        ("x=y", vec!["x%3Dy", "x=y"]),
+        ("a+b", vec!["a%2Bb", "a+b"]),
+        ("it's", vec!["it%27s", "it's"]),
+        ("a~b", vec!["a~b", "a%7Eb"]),
+        ("a:b", vec!["a%3Ab", "a:b"]),
+        ("a&b", vec!["a%26b", "a&b"]),
+        ("a,b", vec!["a%2Cb", "a,b"]),
+        ("a;b", vec!["a%3Bb", "a;b"]),
+        ("a@b", vec!["a%40b", "a@b"]),
+        ("a$b", vec!["a%24b", "a$b"]),
+        ("a(b)", vec!["a%28b%29", "a(b)"]),
+        ("a!b", vec!["a%21b", "a!b"]),
+        ("a b", vec!["a%20b", "a b"]),
+        ("a/b", vec!["a%2Fb"]),
+        ("100%", vec!["100%25", "100%"]),
+        ("a%20b", vec!["a%2520b"]),
+        ("é", vec!["%C3%A9", "é"]),
+        ("", vec![""]),
+        ("plain-1_2.3", vec!["plain-1_2.3"]),
+    ] {
+        let paths = directories
+            .iter()
+            .chain(&["other", "__HIVE_DEFAULT_PARTITION__"])
+            .map(|directory| format!("tablepath/part={directory}/file.parquet"))
+            .collect::<Vec<_>>();
+        let mut expected = paths[..directories.len()].to_vec();
+        expected.sort();
+
+        let columns = [("part", DataType::Utf8)];
+        let filter = col("part").eq(lit(value));
+        let directory = tempfile::tempdir().unwrap();
+        let local = LocalFileSystem::new_with_prefix(directory.path()).unwrap();
+        let stores: [&dyn ObjectStore; 2] = [&InMemory::new(), &local];
+        for store in stores {
+            // Windows does not allow some of these names
+            if cfg!(windows) && store.to_string().starts_with("LocalFileSystem") {
+                continue;
+            }
+            put_files(store, &paths).await;
+            let found = list_by(store, &columns, filter.clone()).await;
+            if found.as_ref().ok() != Some(&expected) {
+                missed.push(format!(
+                    "{value:?} in {store}: found {found:?}, expected {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// A partition value is compared as the column's type, so that another text of the
+/// same value is found too.
+#[tokio::test]
+async fn test_pruned_partition_list_compares_values_as_the_column_type() {
+    let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let at_ten = ScalarValue::try_from_string("2026-12-29 10:00:00".into(), &ts).unwrap();
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8));
+    let decimal = |text: &str| {
+        ScalarValue::try_from_string(text.into(), &DataType::Decimal128(10, 2)).unwrap()
+    };
+    for (data_type, value, directories, others) in [
+        (
+            ts,
+            at_ten,
+            vec![
+                "2026-12-29 10:00:00",
+                "2026-12-29T10:00:00",
+                "2026-12-29T10%3A00%3A00",
+                "2026-12-29%2010%3A00%3A00.000",
+            ],
+            vec!["2026-12-29 11:00:00", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+        (
+            DataType::Boolean,
+            ScalarValue::from(true),
+            vec!["true"],
+            vec!["false", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+        (
+            DataType::Decimal128(10, 2),
+            decimal("-1.50"),
+            vec!["-1.50"],
+            vec!["1.50", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+        (
+            DataType::Date32,
+            ScalarValue::try_from_string("2026-12-29".into(), &DataType::Date32).unwrap(),
+            vec!["2026-12-29"],
+            vec!["2026-12-30", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+        (
+            dictionary.clone(),
+            ScalarValue::try_from_string("x=y".into(), &dictionary).unwrap(),
+            vec!["x=y", "x%3Dy"],
+            vec!["x", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+    ] {
+        let paths = directories
+            .iter()
+            .chain(&others)
+            .map(|directory| format!("tablepath/part={directory}/file.parquet"))
+            .collect::<Vec<_>>();
+        let mut expected = paths[..directories.len()].to_vec();
+        expected.sort();
+
+        let columns = [("part", data_type)];
+        let filter = col("part").eq(lit(value));
+        let store = InMemory::new();
+        put_files(&store, &paths).await;
+        let listed = list_by(&store, &columns, filter.clone()).await.unwrap();
+        assert_eq!(listed, expected, "{filter}");
+        let scanned = scan_by(&store, &columns, filter.clone()).await.unwrap();
+        assert_eq!(scanned, expected, "{filter}");
+    }
+}
+
+/// A directory whose value the column's type cannot hold is an error with files in it
+/// and is skipped without, as in a listing of the whole table.
+#[tokio::test]
+async fn test_pruned_partition_list_reports_an_unreadable_value() {
+    let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let at_ten = ScalarValue::try_from_string("2026-12-29 10:00:00".into(), &ts).unwrap();
+    let columns = [("part", ts)];
+    let filter = col("part").eq(lit(at_ten));
+    let good = "tablepath/part=2026-12-29T10:00:00/file.parquet".to_string();
+    let store = InMemory::new();
+    let paths = [good.clone(), "tablepath/part=a:b/other.csv".to_string()];
+    put_files(&store, &paths).await;
+    let listed = list_by(&store, &columns, filter.clone()).await.unwrap();
+    assert_eq!(listed, [good]);
+
+    put_files(&store, &["tablepath/part=a:b/file.parquet".to_string()]).await;
+    let listed = list_by(&store, &columns, filter.clone()).await;
+    let scanned = scan_by(&store, &columns, filter).await;
+    assert_contains!(listed.unwrap_err().to_string(), "'a:b'");
+    assert_contains!(scanned.unwrap_err().to_string(), "'a:b'");
+}
+
+/// Every combination of equalities on three partition columns finds the files that a
+/// listing of the whole table finds with the same filter, each file once.
+#[tokio::test]
+async fn test_pruned_partition_list_with_special_values_at_several_levels() {
+    let spellings = [
+        "east", "x=y", "x%3Dy", "a+b", "a%2Bb", "100%", "100%25", "a%20b",
+    ];
+    let values = [
+        "east", "x=y", "a+b", "100%", "a b", "a%20b", "absent", "ab=sent",
+    ];
+    let columns = [
+        ("region", DataType::Utf8),
+        ("yr", DataType::Utf8),
+        ("city", DataType::Utf8),
+    ];
+    let mut paths = vec![];
+    for region in spellings {
+        for yr in ["2024", "20%3A24", "20:24"] {
+            for city in spellings {
+                paths.push(format!(
+                    "tablepath/region={region}/yr={yr}/city={city}/file.parquet"
+                ));
+            }
+        }
+    }
+
+    let store = InMemory::new();
+    put_files(&store, &paths).await;
+
+    let choices = |values: &[&str]| {
+        let values = values.iter().map(|v| Some(v.to_string()));
+        std::iter::once(None).chain(values).collect::<Vec<_>>()
+    };
+    let mut found_files = 0;
+    for region in choices(&values) {
+        for yr in choices(&["2024", "20:24"]) {
+            for city in choices(&values) {
+                let filter = [("region", &region), ("yr", &yr), ("city", &city)]
+                    .into_iter()
+                    .filter_map(|(name, value)| Some(col(name).eq(lit(value.clone()?))))
+                    .reduce(Expr::and);
+                let Some(filter) = filter else {
+                    continue;
+                };
+                let found = list_by(&store, &columns, filter.clone()).await.unwrap();
+                let expected = scan_by(&store, &columns, filter.clone()).await.unwrap();
+                assert_eq!(found, expected, "{filter}");
+                found_files += found.len();
+            }
+        }
+    }
+    // With a value or none, each level selects as many directories as it has, summed
+    // over the choices. The combination without any filter is left out.
+    assert_eq!(found_files, (8 + 8) * (3 + 3) * (8 + 8) - 8 * 3 * 8);
+}
+
+async fn put_files(store: &dyn ObjectStore, paths: &[String]) {
+    for path in paths {
+        let path = Path::parse(path).unwrap();
+        store.put(&path, vec![0; 100].into()).await.unwrap();
+    }
+}
+
+/// The files that `filter` selects, sorted by path.
+async fn list_by(
+    store: &dyn ObjectStore,
+    partition_cols: &[(&str, DataType)],
+    filter: Expr,
+) -> Result<Vec<String>> {
+    let partition_cols = partition_cols
+        .iter()
+        .map(|(name, data_type)| (name.to_string(), data_type.clone()))
+        .collect::<Vec<_>>();
+    let state = SessionStateBuilder::new().build();
+    let mut files = pruned_partition_list(
+        &state,
+        store,
+        &ListingTableUrl::parse("file:///tablepath/").unwrap(),
+        &[filter],
+        ".parquet",
+        &partition_cols,
+    )
+    .await?
+    .map_ok(|file| file.object_meta.location.to_string())
+    .try_collect::<Vec<_>>()
+    .await?;
+    files.sort();
+    Ok(files)
+}
+
+/// [`list_by`] in a form of `filter` that does not choose directories: every file is
+/// listed, then filtered.
+async fn scan_by(
+    store: &dyn ObjectStore,
+    partition_cols: &[(&str, DataType)],
+    filter: Expr,
+) -> Result<Vec<String>> {
+    list_by(store, partition_cols, filter.is_true()).await
 }
 
 #[tokio::test]
