@@ -18,9 +18,13 @@
 use std::sync::Arc;
 
 use arrow_schema::{DataType, TimeUnit};
+use async_trait::async_trait;
+use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt as _, TryStreamExt as _};
 use object_store::{
-    ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    local::LocalFileSystem, memory::InMemory, path::Path,
 };
 
 use datafusion::execution::SessionStateBuilder;
@@ -157,8 +161,8 @@ async fn test_pruned_partition_list_finds_every_spelling_of_a_value() {
     assert!(missed.is_empty(), "{}", missed.join("\n"));
 }
 
-/// A partition value is compared as the column's type, so that another text of the
-/// same value is found too.
+/// An equality on a typed partition column finds what a listing of the whole table
+/// finds, and so every directory name of a time.
 #[tokio::test]
 async fn test_pruned_partition_list_compares_values_as_the_column_type() {
     let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
@@ -199,6 +203,25 @@ async fn test_pruned_partition_list_compares_values_as_the_column_type() {
             vec!["2026-12-30", "__HIVE_DEFAULT_PARTITION__"],
         ),
         (
+            DataType::Date64,
+            ScalarValue::try_from_string("2026-12-29T10:00:00".into(), &DataType::Date64)
+                .unwrap(),
+            vec!["2026-12-29T10%3A00%3A00", "2026-12-29T10:00:00"],
+            vec!["2026-12-29", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+        (
+            DataType::Utf8,
+            ScalarValue::Utf8(None),
+            vec![],
+            vec!["NULL", "", "x=y", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+        (
+            DataType::Date64,
+            ScalarValue::Date64(None),
+            vec![],
+            vec!["2026-12-29", "__HIVE_DEFAULT_PARTITION__"],
+        ),
+        (
             dictionary.clone(),
             ScalarValue::try_from_string("x=y".into(), &dictionary).unwrap(),
             vec!["x=y", "x%3Dy"],
@@ -224,8 +247,9 @@ async fn test_pruned_partition_list_compares_values_as_the_column_type() {
     }
 }
 
-/// A directory whose value the column's type cannot hold is an error with files in it
-/// and is skipped without, as in a listing of the whole table.
+/// A directory whose value the column's type cannot hold, or the filter cannot be
+/// compared with, is an error with files in it and is skipped without, as in a listing
+/// of the whole table.
 #[tokio::test]
 async fn test_pruned_partition_list_reports_an_unreadable_value() {
     let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
@@ -244,6 +268,33 @@ async fn test_pruned_partition_list_reports_an_unreadable_value() {
     let scanned = scan_by(&store, &columns, filter).await;
     assert_contains!(listed.unwrap_err().to_string(), "'a:b'");
     assert_contains!(scanned.unwrap_err().to_string(), "'a:b'");
+
+    let columns = [("part", DataType::Utf8)];
+    let filter = col("part").eq(lit(ScalarValue::Utf8View(Some("a=b".into()))));
+    let store = InMemory::new();
+    put_files(&store, &["tablepath/part=x/other.csv".to_string()]).await;
+    let listed = list_by(&store, &columns, filter.clone()).await.unwrap();
+    assert!(listed.is_empty());
+
+    put_files(&store, &["tablepath/part=x/file.parquet".to_string()]).await;
+    let listed = list_by(&store, &columns, filter.clone()).await;
+    let scanned = scan_by(&store, &columns, filter).await;
+    assert_contains!(listed.unwrap_err().to_string(), "comparison");
+    assert_contains!(scanned.unwrap_err().to_string(), "comparison");
+}
+
+/// A store that cannot list directories lists the files beside the partition.
+#[tokio::test]
+async fn test_pruned_partition_list_without_directory_listing() {
+    let paths = ["x=y", "x%3Dy", "x"]
+        .map(|directory| format!("tablepath/part={directory}/file.parquet"));
+    let store = NoDirectoryListing(InMemory::new());
+    put_files(&store.0, &paths).await;
+    let filter = col("part").eq(lit("x=y"));
+    let listed = list_by(&store, &[("part", DataType::Utf8)], filter)
+        .await
+        .unwrap();
+    assert_eq!(listed, [paths[1].clone(), paths[0].clone()]);
 }
 
 /// Every combination of equalities on three partition columns finds the files that a
@@ -300,6 +351,76 @@ async fn test_pruned_partition_list_with_special_values_at_several_levels() {
     // With a value or none, each level selects as many directories as it has, summed
     // over the choices. The combination without any filter is left out.
     assert_eq!(found_files, (8 + 8) * (3 + 3) * (8 + 8) - 8 * 3 * 8);
+}
+
+#[derive(Debug)]
+struct NoDirectoryListing(InMemory);
+
+impl std::fmt::Display for NoDirectoryListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NoDirectoryListing")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for NoDirectoryListing {
+    async fn put_opts(
+        &self,
+        _location: &Path,
+        _payload: PutPayload,
+        _opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        unimplemented!()
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _location: &Path,
+        _opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        unimplemented!()
+    }
+
+    async fn get_opts(
+        &self,
+        _location: &Path,
+        _options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        unimplemented!()
+    }
+
+    fn delete_stream(
+        &self,
+        _locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        unimplemented!()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        _prefix: Option<&Path>,
+    ) -> object_store::Result<ListResult> {
+        Err(object_store::Error::NotImplemented {
+            operation: "list_with_delimiter".to_string(),
+            implementer: self.to_string(),
+        })
+    }
+
+    async fn copy_opts(
+        &self,
+        _from: &Path,
+        _to: &Path,
+        _options: CopyOptions,
+    ) -> object_store::Result<()> {
+        unimplemented!()
+    }
 }
 
 async fn put_files(store: &dyn ObjectStore, paths: &[String]) {

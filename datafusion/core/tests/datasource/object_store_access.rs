@@ -462,8 +462,8 @@ async fn query_partitioned_csv_file_after_list_cache_eviction() {
 }
 
 /// An equality on a partition value that writers escape differently lists the
-/// directories beside the partition, then the partition: one request more than a value
-/// with one directory name, and none when the table's files are in the list-files cache.
+/// directories beside the partition, then each directory with that value. It lists
+/// nothing when the table's files are in the list-files cache.
 #[tokio::test]
 async fn query_partitioned_csv_file_by_escaped_value() {
     let mut test = Test::new();

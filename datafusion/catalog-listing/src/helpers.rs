@@ -308,14 +308,11 @@ fn only_directory_name(col: &str, val: &ScalarValue) -> Option<String> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
     let data_type = val.data_type();
-    // The text of another type, such as a timestamp's count of units, is not what a
-    // writer names the directory.
+    // The text of another type is not what a writer names the directory: that of a
+    // timestamp is a count of units, that of a `Date64` leaves out the time.
     let has_plain_text = data_type.is_string()
         || data_type.is_numeric()
-        || matches!(
-            data_type,
-            DataType::Boolean | DataType::Date32 | DataType::Date64
-        );
+        || matches!(data_type, DataType::Boolean | DataType::Date32);
     let text = val.to_string();
     (has_plain_text && is_plain(col) && is_plain(&text)).then(|| format!("{col}={text}"))
 }
@@ -396,7 +393,8 @@ async fn partition_prefixes(
 }
 
 /// The `directories` that are partitions of `col` whose value `filter` accepts, or
-/// whose value cannot be read as `data_type`: reading a file in them reports that.
+/// whose value cannot be read as `data_type` or compared: that is an error only if
+/// there is a file in them.
 fn matching_directories<'a>(
     directories: &'a [Path],
     col: &str,
@@ -428,7 +426,7 @@ fn matching_directories<'a>(
                     Arc::clone(schema.inner()),
                     vec![value.to_array()?],
                 )?;
-                if is_true(filter.as_ref(), &batch)? {
+                if is_true(filter.as_ref(), &batch).unwrap_or(true) {
                     matching.push(directory);
                 }
             }
