@@ -228,7 +228,7 @@ impl CachedFileList {
             Some(prefix) => self
                 .files
                 .iter()
-                .filter(|meta| meta.location.as_ref().starts_with(prefix.as_ref()))
+                .filter(|meta| meta.location.prefix_matches(prefix))
                 .cloned()
                 .collect(),
             None => self.files.as_ref().clone(),
