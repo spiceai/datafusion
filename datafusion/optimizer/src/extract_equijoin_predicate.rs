@@ -4,13 +4,21 @@
 
 //! [`ExtractEquijoinPredicate`] identifies equality join (equijoin) predicates
 use crate::optimizer::ApplyOrder;
+use crate::simplify_expressions::{SimplifyContext, can_fail};
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::Transformed;
-use datafusion_common::{DFSchema, assert_or_internal_err};
+use datafusion_common::{DFSchema, ScalarValue, assert_or_internal_err};
 use datafusion_common::{NullEquality, Result};
+use datafusion_expr::expr::Case;
 use datafusion_expr::utils::split_conjunction_owned;
-use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair};
-use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, Join, LogicalPlan, Operator};
+use datafusion_expr::utils::{
+    can_hash, check_all_columns_from_schema, find_valid_equijoin_key_pair,
+};
+use datafusion_expr::{
+    BinaryExpr, Expr, ExprSchemable, Join, JoinType, LogicalPlan, Operator,
+};
+use std::sync::Arc;
+
 // equijoin predicate
 type EquijoinPredicate = (Expr, Expr);
 
@@ -154,6 +162,99 @@ impl OptimizerRule for ExtractEquijoinPredicate {
     }
 }
 
+/// Gives an inner join without keys the key inside its filter
+/// `CASE WHEN condition THEN key = other ELSE false END`, or returns `None` if there is none.
+///
+/// The key keeps the condition, `CASE WHEN condition THEN key END`, so it is not evaluated
+/// for a row that the condition excludes. The filter stays, because a NULL key can match.
+///
+/// This is for physical planning. An optimizer rule that runs later could move the key to a
+/// join that has rows which another predicate excludes before the filter of this join.
+pub fn join_with_key_in_case(join: &Join) -> Result<Option<Join>> {
+    let (JoinType::Inner, [], Some(filter)) =
+        (join.join_type, join.on.as_slice(), &join.filter)
+    else {
+        return Ok(None);
+    };
+    let Some((condition, then)) = split_filter_case(filter) else {
+        return Ok(None);
+    };
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = then else {
+        return Ok(None);
+    };
+    let null_equality = match op {
+        Operator::Eq => NullEquality::NullEqualsNothing,
+        Operator::IsNotDistinctFrom => NullEquality::NullEqualsNull,
+        _ => return Ok(None),
+    };
+    let (left_schema, right_schema) = (join.left.schema(), join.right.schema());
+    let Some((left, right)) =
+        find_valid_equijoin_key_pair(left, right, left_schema, right_schema)?
+    else {
+        return Ok(None);
+    };
+    let info = SimplifyContext::builder()
+        .with_schema(Arc::clone(&join.schema))
+        .build();
+    if filter.is_volatile() || can_fail(condition, &info)? {
+        return Ok(None);
+    }
+    // The input can have a column with the name of the key
+    let guarded = |key: Expr, schema: &DFSchema, name: &str| -> Result<Option<Expr>> {
+        if !can_hash(&key.get_type(schema)?) {
+            Ok(None)
+        } else if matches!(key, Expr::Column(_)) {
+            Ok(Some(key))
+        } else if !can_fail(&key, &info)? {
+            Ok(Some(key.alias(name)))
+        } else if check_all_columns_from_schema(&condition.column_refs(), schema)? {
+            let when_then = vec![(Box::new(condition.clone()), Box::new(key))];
+            let key = Expr::Case(Case::new(None, when_then, None));
+            Ok(Some(key.alias(name)))
+        } else {
+            Ok(None)
+        }
+    };
+    let (Some(left), Some(right)) = (
+        guarded(left, left_schema, "__left_case_key")?,
+        guarded(right, right_schema, "__right_case_key")?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Join {
+        on: vec![(left, right)],
+        null_equality,
+        ..join.clone()
+    }))
+}
+
+/// The condition and the result of a `CASE` that is true only where both are.
+fn split_filter_case(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Case(Case {
+        expr: None,
+        when_then_expr,
+        else_expr,
+    }) = expr
+    else {
+        return None;
+    };
+    let is_never_true = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Literal(
+                ScalarValue::Null | ScalarValue::Boolean(None | Some(false)),
+                _
+            )
+        )
+    };
+    match when_then_expr.as_slice() {
+        [(when, then)] if else_expr.as_deref().is_none_or(is_never_true) => {
+            Some((when, then))
+        }
+        _ => None,
+    }
+}
+
 /// Splits an ANDed filter expression into equijoin predicates and remaining filters.
 /// Returns all equijoin predicates and the remaining filters combined with AND.
 ///
@@ -277,7 +378,7 @@ mod tests {
     use crate::test::*;
     use arrow::datatypes::DataType;
     use datafusion_expr::{
-        JoinType, Operator, binary_expr, col, lit,
+        JoinType, Operator, binary_expr, cast, col, lit,
         logical_plan::builder::LogicalPlanBuilder,
     };
     use std::sync::Arc;
@@ -617,6 +718,72 @@ mod tests {
         assert_eq!(join2.on.len(), 2);
         assert!(join2.filter.is_none());
 
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_with_a_key_in_a_case() -> Result<()> {
+        let key = |table: &str| cast(col(format!("{table}.a")), DataType::Int8);
+        let case = |when: Expr, then: Expr, r#else: Option<Expr>| {
+            let when_then = vec![(Box::new(when), Box::new(then))];
+            Expr::Case(Case::new(None, when_then, r#else.map(Box::new)))
+        };
+        let keys_of = |join_type, filter: Expr| -> Result<Option<_>> {
+            let plan = LogicalPlanBuilder::from(test_table_scan_with_name("t1")?)
+                .join_on(test_table_scan_with_name("t2")?, join_type, Some(filter))?
+                .build()?;
+            let LogicalPlan::Join(join) = plan else {
+                panic!("Expected Join, got {plan}")
+            };
+            let with_key = join_with_key_in_case(&join)?;
+            if let Some(with_key) = &with_key {
+                assert_eq!(with_key.filter, join.filter);
+            }
+            Ok(with_key.map(|join| (join.on, join.null_equality)))
+        };
+        let used = || col("t1.b").gt(lit(1u32));
+
+        // The key keeps the condition. The operands can be in either order
+        let guarded = || case(used(), key("t1"), None).alias("__left_case_key");
+        assert_eq!(
+            keys_of(
+                JoinType::Inner,
+                case(used(), key("t1").eq(col("t2.a")), Some(lit(false)))
+            )?,
+            Some((
+                vec![(guarded(), col("t2.a"))],
+                NullEquality::NullEqualsNothing
+            ))
+        );
+        let then = binary_expr(col("t2.a"), Operator::IsNotDistinctFrom, key("t1"));
+        assert_eq!(
+            keys_of(JoinType::Inner, case(used(), then, None))?,
+            Some((vec![(guarded(), col("t2.a"))], NullEquality::NullEqualsNull))
+        );
+
+        let equal = || key("t1").eq(col("t2.a"));
+        let of_both = used().and(col("t2.b").gt(lit(1u32)));
+        for (join_type, filter) in [
+            // The key would be evaluated without the condition
+            (JoinType::Inner, case(of_both, equal(), None)),
+            (
+                JoinType::Inner,
+                case(used(), col("t1.a").eq(key("t2")), None),
+            ),
+            // Another predicate excludes rows too
+            (
+                JoinType::Inner,
+                case(used(), equal(), None).and(col("t1.c").lt(col("t2.c"))),
+            ),
+            (JoinType::Inner, case(used(), equal(), Some(lit(true)))),
+            (
+                JoinType::Inner,
+                case(used(), key("t1").lt(col("t2.a")), None),
+            ),
+            (JoinType::Left, case(used(), equal(), None)),
+        ] {
+            assert_eq!(keys_of(join_type, filter)?, None);
+        }
         Ok(())
     }
 }

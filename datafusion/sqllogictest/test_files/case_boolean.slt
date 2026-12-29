@@ -306,7 +306,45 @@ CREATE TABLE guarded_l(id INT, ok BOOLEAN, s VARCHAR) AS VALUES
 statement ok
 CREATE TABLE guarded_r(k INT, used BOOLEAN) AS VALUES (1, true), (2, false), (3, true), (NULL, true);
 
-# A key that can fail
+# A key that can fail keeps the condition
+statement ok
+SET datafusion.explain.logical_plan_only = false;
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(k@0, __left_case_key@3)], filter=CASE WHEN ok@0 THEN CAST(s@1 AS Int32) = k@2 ELSE false END, projection=[id@1, k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--ProjectionExec: expr=[id@0 as id, ok@1 as ok, s@2 as s, CASE WHEN ok@1 THEN CAST(s@2 AS Int32) END as __left_case_key]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT id, k FROM guarded_l, guarded_r WHERE CASE WHEN ok THEN CAST(s AS INT) IS NOT DISTINCT FROM k END;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(k@0, __left_case_key@3)], filter=CASE WHEN ok@0 THEN CAST(s@1 AS Int32) IS NOT DISTINCT FROM k@2 END, projection=[id@1, k@0], NullsEqual: true
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--ProjectionExec: expr=[id@0 as id, ok@1 as ok, s@2 as s, CASE WHEN ok@1 THEN CAST(s@2 AS Int32) END as __left_case_key]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok AND used THEN CAST(s AS INT) = k ELSE false END;
+----
+physical_plan
+01)NestedLoopJoinExec: join_type=Inner, filter=CASE WHEN ok@0 AND used@3 THEN CAST(s@1 AS Int32) = k@2 ELSE false END, projection=[id@2, k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET datafusion.explain.physical_plan_only = false;
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
 query II rowsort
 SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
 ----
