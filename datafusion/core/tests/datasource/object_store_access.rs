@@ -461,6 +461,140 @@ async fn query_partitioned_csv_file_after_list_cache_eviction() {
     );
 }
 
+/// An equality on a partition value that writers escape differently lists the
+/// directories beside the partition, then each directory with that value. It lists
+/// nothing when the table's files are in the list-files cache.
+#[tokio::test]
+async fn query_partitioned_csv_file_by_escaped_value() {
+    let mut test = Test::new();
+    for (i, directory) in ["a=plain/b=1", "a=x%3Dy/b=1", "a=x=y/b=p%2Bq"]
+        .into_iter()
+        .enumerate()
+    {
+        let path = Path::parse(format!("data/{directory}/file_{i}.csv")).unwrap();
+        let bytes = PutPayload::from(format!("d\n{i}\n"));
+        test.object_store.inner.put(&path, bytes).await.unwrap();
+    }
+    test = test.register_partitioned_csv("t", "/data/").await;
+
+    assert_snapshot!(
+        test.query("select * from t WHERE a='x=y' AND b='p+q'").await,
+        @r"
+    ------- Query Output (1 rows) -------
+    +---+-----+-----+
+    | d | a   | b   |
+    +---+-----+-----+
+    | 2 | x=y | p+q |
+    +---+-----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - GET  (opts) path=data/a=x=y/b=p%2Bq/file_2.csv
+    "
+    );
+
+    // Evict the listing cached when the table was registered
+    test.query("set datafusion.runtime.list_files_cache_limit=\"0K\"")
+        .await;
+    test.query("set datafusion.runtime.list_files_cache_limit=\"1M\"")
+        .await;
+
+    assert_snapshot!(
+        test.query("select * from t WHERE a='plain' AND b='1'").await,
+        @r"
+    ------- Query Output (1 rows) -------
+    +---+-------+---+
+    | d | a     | b |
+    +---+-------+---+
+    | 0 | plain | 1 |
+    +---+-------+---+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 2
+    - LIST prefix=data/a=plain/b=1
+    - GET  (opts) path=data/a=plain/b=1/file_0.csv
+    "
+    );
+    assert_snapshot!(
+        test.query("select * from t WHERE a='plain' AND b='p+q'").await,
+        @r"
+    ------- Query Output (0 rows) -------
+    ++
+    ++
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - LIST (with delimiter) prefix=data/a=plain
+    "
+    );
+    assert_snapshot!(
+        test.query("select * from t WHERE a='x=y'").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---+-----+-----+
+    | d | a   | b   |
+    +---+-----+-----+
+    | 1 | x=y | 1   |
+    | 2 | x=y | p+q |
+    +---+-----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 5
+    - LIST (with delimiter) prefix=data
+    - LIST prefix=data/a=x%3Dy
+    - LIST prefix=data/a=x=y
+    - GET  (opts) path=data/a=x%3Dy/b=1/file_1.csv
+    - GET  (opts) path=data/a=x=y/b=p%2Bq/file_2.csv
+    "
+    );
+    assert_snapshot!(
+        test.query("select * from t WHERE a='x=y' AND b='1'").await,
+        @r"
+    ------- Query Output (1 rows) -------
+    +---+-----+---+
+    | d | a   | b |
+    +---+-----+---+
+    | 1 | x=y | 1 |
+    +---+-----+---+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 4
+    - LIST (with delimiter) prefix=data
+    - LIST prefix=data/a=x%3Dy/b=1
+    - LIST prefix=data/a=x=y/b=1
+    - GET  (opts) path=data/a=x%3Dy/b=1/file_1.csv
+    "
+    );
+    assert_snapshot!(
+        test.query("select * from t WHERE a='no=ne'").await,
+        @r"
+    ------- Query Output (0 rows) -------
+    ++
+    ++
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - LIST (with delimiter) prefix=data
+    "
+    );
+    assert_snapshot!(
+        test.query("select * from t WHERE b='p+q'").await,
+        @r"
+    ------- Query Output (1 rows) -------
+    +---+-----+-----+
+    | d | a   | b   |
+    +---+-----+-----+
+    | 2 | x=y | p+q |
+    +---+-----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 2
+    - LIST prefix=data
+    - GET  (opts) path=data/a=x=y/b=p%2Bq/file_2.csv
+    "
+    );
+}
+
 // =====================================================================
 // JSON (NDJSON) tests — mirrors the CSV tests above
 // =====================================================================
