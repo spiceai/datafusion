@@ -21,7 +21,9 @@ use arrow::{
     array::{Array, AsArray},
     datatypes::{DataType, Field, Metadata, SchemaRef},
     record_batch::RecordBatch,
+    temporal_conversions::MILLISECONDS_IN_DAY,
 };
+use datafusion_execution::cache::TableScopedPath;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use futures::stream::FuturesUnordered;
@@ -35,10 +37,7 @@ use datafusion_physical_expr::create_physical_expr;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-
-const PARTITION_VALUE_ENCODE_SET: &AsciiSet =
-    &CONTROLS.add(b' ').add(b'%').add(b'/').add(b'?').add(b'#');
+use percent_encoding::percent_decode_str;
 
 /// Check whether the given expression can be resolved using only the columns `col_names`.
 /// This means that if this function returns true:
@@ -216,13 +215,13 @@ pub async fn list_partitions(
 }
 
 #[derive(Debug)]
-enum PartitionValue {
-    Single(String),
+enum PartitionValue<'a> {
+    Single(&'a ScalarValue),
     Multi,
 }
 
 fn populate_partition_values<'a>(
-    partition_values: &mut HashMap<&'a str, PartitionValue>,
+    partition_values: &mut HashMap<&'a str, PartitionValue<'a>>,
     filter: &'a Expr,
 ) {
     if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = filter {
@@ -231,7 +230,7 @@ fn populate_partition_values<'a>(
                 (Expr::Column(Column { name, .. }), Expr::Literal(val, _))
                 | (Expr::Literal(val, _), Expr::Column(Column { name, .. }))
                     if partition_values
-                        .insert(name, PartitionValue::Single(val.to_string()))
+                        .insert(name, PartitionValue::Single(val))
                         .is_some() =>
                 {
                     partition_values.insert(name, PartitionValue::Multi);
@@ -249,6 +248,12 @@ fn populate_partition_values<'a>(
     }
 }
 
+/// Returns the path of the partition directories that `filters` select, relative to
+/// the table, as far as it is known without listing the table.
+///
+/// The path ends before the first partition column that `filters` do not hold to one
+/// value, or whose value does not have one directory name: `a=b` is `x=a=b` or
+/// `x=a%3Db`, depending on the writer.
 pub fn evaluate_partition_prefix<'a>(
     partition_cols: &'a [(String, DataType)],
     filters: &'a [Expr],
@@ -258,33 +263,15 @@ pub fn evaluate_partition_prefix<'a>(
         populate_partition_values(&mut partition_values, filter);
     }
 
-    if partition_values.is_empty() {
-        return None;
-    }
-
     let mut parts = Vec::with_capacity(partition_cols.len());
     for (p, _) in partition_cols {
-        match partition_values.get(p.as_str()) {
-            Some(PartitionValue::Single(val)) => {
-                // if a partition only has a single literal value, then it can be added to the
-                // prefix
-                let encoded = encode_partition_value(val);
-                if encoded != val.as_str() {
-                    // The same decoded value can be represented by both raw and
-                    // percent-encoded partition directories. Prefix pruning is
-                    // an optimization, so stop before this partition rather
-                    // than listing only one spelling and potentially skipping
-                    // valid rows.
-                    break;
-                }
-                parts.push(format!("{p}={encoded}"));
-            }
-            _ => {
-                // break on the first unconstrainted partition to create a common prefix
-                // for all covered partitions.
-                break;
-            }
-        }
+        let Some(PartitionValue::Single(val)) = partition_values.get(p.as_str()) else {
+            break;
+        };
+        let Some(directory) = only_directory_name(p, val) else {
+            break;
+        };
+        parts.push(directory);
     }
 
     if parts.is_empty() {
@@ -294,8 +281,168 @@ pub fn evaluate_partition_prefix<'a>(
     }
 }
 
-fn encode_partition_value(value: &str) -> Cow<'_, str> {
-    utf8_percent_encode(value, PARTITION_VALUE_ENCODE_SET).into()
+/// The name of the directory that holds the rows of `col = val`, or `None` when
+/// writers do not agree on it.
+fn only_directory_name(col: &str, val: &ScalarValue) -> Option<String> {
+    if let ScalarValue::Dictionary(_, val) = val {
+        return only_directory_name(col, val);
+    }
+    // Every writer, and `object_store`, leaves these characters as they are. Which of
+    // the others are percent-encoded differs between them.
+    let is_plain = |text: &str| {
+        text.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let data_type = val.data_type();
+    // The text of another type is not what a writer names the directory: that of a
+    // timestamp is a count of units, that of a `Date64` leaves out the time.
+    let has_plain_text = match val {
+        ScalarValue::Date64(Some(ms)) => ms % MILLISECONDS_IN_DAY == 0,
+        _ => {
+            data_type.is_string()
+                || data_type.is_numeric()
+                || matches!(data_type, DataType::Boolean | DataType::Date32)
+        }
+    };
+    let text = val.to_string();
+    (has_plain_text && is_plain(col) && is_plain(&text)).then(|| format!("{col}={text}"))
+}
+
+/// Returns the paths below which the files that `filters` select are, relative to the
+/// table. An empty path is the whole table.
+///
+/// Where the name of a partition's directory is not known, this lists the directories
+/// beside it, not the files in them, and keeps those whose value `filters` accept. A
+/// table whose files are in the list-files cache needs neither.
+async fn partition_prefixes(
+    ctx: &dyn Session,
+    store: &dyn ObjectStore,
+    table_path: &ListingTableUrl,
+    partition_cols: &[(String, DataType)],
+    filters: &[Expr],
+) -> Result<Vec<Path>> {
+    let mut partition_values = HashMap::new();
+    for filter in filters {
+        populate_partition_values(&mut partition_values, filter);
+    }
+
+    let null_partition_name = ctx
+        .config_options()
+        .execution
+        .listing_table_hive_default_partition_name
+        .as_str();
+    let is_cached = || {
+        let cache = ctx.runtime_env().cache_manager.get_list_files_cache();
+        cache.is_some_and(|cache| {
+            cache.contains_key(&TableScopedPath {
+                table: table_path.get_table_ref().clone(),
+                path: table_path.prefix().clone(),
+            })
+        })
+    };
+
+    let mut prefixes = vec![Path::default()];
+    let mut remaining = partition_cols;
+    loop {
+        if let Some(known) = evaluate_partition_prefix(remaining, filters) {
+            remaining = &remaining[known.parts_count()..];
+            for prefix in &mut prefixes {
+                *prefix = Path::from_iter(prefix.parts().chain(known.parts()));
+            }
+        }
+
+        let Some(((col, data_type), rest)) = remaining.split_first() else {
+            break;
+        };
+        let Some(PartitionValue::Single(val)) = partition_values.get(col.as_str()) else {
+            break;
+        };
+        if is_cached() {
+            break;
+        }
+        remaining = rest;
+
+        let filter = Expr::Column(Column::from_name(col)).eq(lit((*val).clone()));
+        let mut matching = vec![];
+        for prefix in &prefixes {
+            let parent =
+                Path::from_iter(table_path.prefix().parts().chain(prefix.parts()));
+            let parent = Some(&parent).filter(|p| !p.as_ref().is_empty());
+            let directories = match store.list_with_delimiter(parent).await {
+                Ok(listed) => listed.common_prefixes,
+                Err(
+                    object_store::Error::NotImplemented { .. }
+                    | object_store::Error::NotSupported { .. },
+                ) => return Ok(prefixes),
+                Err(e) => return Err(e.into()),
+            };
+            for directory in matching_directories(
+                &directories,
+                col,
+                data_type,
+                &filter,
+                null_partition_name,
+            )? {
+                matching.push(Path::from_iter(
+                    prefix.parts().chain(directory.parts().next_back()),
+                ));
+            }
+        }
+        prefixes = matching;
+    }
+    Ok(prefixes)
+}
+
+/// The `directories` that are partitions of `col` whose value `filter` accepts, or
+/// whose value cannot be read as `data_type` or compared: that is an error only if
+/// there is a file in them.
+fn matching_directories<'a>(
+    directories: &'a [Path],
+    col: &str,
+    data_type: &DataType,
+    filter: &Expr,
+    null_partition_name: &str,
+) -> Result<Vec<&'a Path>> {
+    let schema = DFSchema::from_unqualified_fields(
+        vec![Field::new(col, data_type.clone(), true)].into(),
+        Metadata::new(),
+    )?;
+    let filter = create_physical_expr(
+        filter,
+        &schema,
+        &ExecutionProps::new(),
+        &PhysicalPlanningContext::default(),
+    )?;
+
+    let mut matching = vec![];
+    for directory in directories {
+        let value = directory
+            .filename()
+            .and_then(|name| partition_directory_value(name, col));
+        let Some(value) = value else {
+            continue;
+        };
+        match parse_partition_value(value, data_type, null_partition_name) {
+            Ok(value) => {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(schema.inner()),
+                    vec![value.to_array()?],
+                )?;
+                if is_true(filter.as_ref(), &batch).unwrap_or(true) {
+                    matching.push(directory);
+                }
+            }
+            Err(_) => matching.push(directory),
+        }
+    }
+    Ok(matching)
+}
+
+/// Whether `expr` is true for the only row of `batch`. NULL is not true.
+fn is_true(expr: &dyn PhysicalExpr, batch: &RecordBatch) -> Result<bool> {
+    let result = expr.evaluate(batch)?.into_array(1)?;
+    let result = result.as_boolean();
+    Ok(result.is_valid(0) && result.value(0))
 }
 
 pub fn filter_partitioned_file(
@@ -329,13 +476,7 @@ pub fn filter_partitioned_file(
     // Since we're only operating on a single file, our batch and resulting "array" holds only one
     // value indicating if the input file matches the provided filters. A NULL is not a match:
     // a null partition value makes that reachable, as `part = 1` is NULL for a null partition.
-    let matches = expr.evaluate(&batch)?.into_array(1)?;
-    let matches = matches.as_boolean();
-    if matches.is_valid(0) && matches.value(0) {
-        return Ok(Some(pf));
-    }
-
-    Ok(None)
+    Ok(is_true(expr.as_ref(), &batch)?.then_some(pf))
 }
 
 /// Returns `Ok(None)` when the file is not inside a valid partition path
@@ -364,10 +505,7 @@ fn try_into_partitioned_file(
         .into_iter()
         .zip(partition_cols)
         .map(|(parsed, (_, datatype))| {
-            if !null_partition_name.is_empty() && parsed == null_partition_name {
-                return ScalarValue::try_new_null(datatype);
-            }
-            ScalarValue::try_from_string(parsed.into_owned(), datatype)
+            parse_partition_value(parsed, datatype, null_partition_name)
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -376,6 +514,20 @@ fn try_into_partitioned_file(
     pf.table_reference.clone_from(table_path.get_table_ref());
 
     Ok(Some(pf))
+}
+
+/// Reads a decoded partition value as `data_type`.
+///
+/// A value named `null_partition_name` is read as NULL; an empty name matches none.
+fn parse_partition_value(
+    value: Cow<'_, str>,
+    data_type: &DataType,
+    null_partition_name: &str,
+) -> Result<ScalarValue> {
+    if !null_partition_name.is_empty() && value == null_partition_name {
+        return ScalarValue::try_new_null(data_type);
+    }
+    ScalarValue::try_from_string(value.into_owned(), data_type)
 }
 
 /// Discover the partitions on the given path and prune out files
@@ -434,11 +586,8 @@ pub async fn pruned_partition_list_with_metadata<'a>(
     metadata_cols: &'a [MetadataColumn],
     file_filter: Option<&'a dyn ListingFileFilter>,
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
-    let prefix = if !partition_cols.is_empty() {
-        evaluate_partition_prefix(partition_cols, filters)
-    } else {
-        None
-    };
+    let prefixes =
+        partition_prefixes(ctx, store, table_path, partition_cols, filters).await?;
 
     let metadata_predicate = MetadataPredicate::try_new(
         metadata_filters,
@@ -446,9 +595,18 @@ pub async fn pruned_partition_list_with_metadata<'a>(
         ctx.execution_props(),
     )?;
 
-    let objects = table_path
-        .list_prefixed_files(ctx, store, prefix, file_extension)
-        .await?
+    let mut listings = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        let prefix = Some(prefix).filter(|p| !p.as_ref().is_empty());
+        listings.push(
+            table_path
+                .list_prefixed_files(ctx, store, prefix, file_extension)
+                .await?,
+        );
+    }
+
+    let objects = futures::stream::iter(listings)
+        .flatten()
         .try_filter_map(move |object_meta| {
             futures::future::ready(match file_filter {
                 Some(file_filter) => file_filter
@@ -644,15 +802,9 @@ where
 
     let mut part_values = vec![];
     for (part, expected_partition) in subpath.zip(table_partition_cols) {
-        match part.split_once('=') {
-            Some((name, val)) if name == expected_partition => {
-                // Preserve the original value if percent-decoding produces invalid UTF-8.
-                let decoded = percent_decode_str(val)
-                    .decode_utf8()
-                    .unwrap_or(Cow::Borrowed(val));
-                part_values.push(decoded);
-            }
-            _ => {
+        match partition_directory_value(part, expected_partition) {
+            Some(value) => part_values.push(value),
+            None => {
                 debug!(
                     "Ignoring file: file_path='{file_path}', table_path='{table_path}', part='{part}', partition_col='{expected_partition}'",
                 );
@@ -662,6 +814,19 @@ where
     }
     Some(part_values)
 }
+
+/// The percent-decoded value of `col` in the directory name `<col>=<value>`, or `None`
+/// for another name.
+fn partition_directory_value<'a>(name: &'a str, col: &str) -> Option<Cow<'a, str>> {
+    let (name, value) = name.split_once('=')?;
+    (name == col).then(|| {
+        // Preserve the original value if percent-decoding produces invalid UTF-8.
+        percent_decode_str(value)
+            .decode_utf8()
+            .unwrap_or(Cow::Borrowed(value))
+    })
+}
+
 /// Describe a partition as a (path, depth, files) tuple for easier assertions
 pub fn describe_partition(partition: &Partition) -> (&str, usize, Vec<&str>) {
     (
@@ -1215,6 +1380,19 @@ mod tests {
             None,
         );
 
+        // the directory of these values is spelled differently by different writers
+        for value in ["x=y", "a+b", "a~b", "it's", "é"] {
+            let filters = [col("a").eq(lit(value))];
+            assert_eq!(evaluate_partition_prefix(partitions, &filters), None);
+        }
+
+        // a timestamp's text is a number, its directory is named by a date and time
+        let timestamp = lit(ScalarValue::TimestampSecond(Some(1), None));
+        assert_eq!(
+            evaluate_partition_prefix(partitions, &[col("a").eq(timestamp)]),
+            None,
+        );
+
         assert_eq!(
             evaluate_partition_prefix(
                 partitions,
@@ -1313,6 +1491,13 @@ mod tests {
                 )),],
             ),
             Some(Path::from("a=1970-01-05")),
+        );
+        assert_eq!(
+            evaluate_partition_prefix(
+                partitions,
+                &[col("a").eq(lit(ScalarValue::Date64(Some(1))))],
+            ),
+            None,
         );
     }
 }

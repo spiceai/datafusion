@@ -1931,6 +1931,7 @@ mod tests {
             create_object_meta_with_path("my_table/a=1/file2.parquet"),
             create_object_meta_with_path("my_table/a=2/file3.parquet"),
             create_object_meta_with_path("my_table/a=2/file4.parquet"),
+            create_object_meta_with_path("my_table/a=10/file5.parquet"),
         ];
 
         // Cache the full table listing
@@ -1943,14 +1944,14 @@ mod tests {
 
         let result = cache.get(&key).unwrap();
 
-        // Filter for partition a=1
+        // Filter for partition a=1, which is not a=10
         let prefix_a1 = Some(Path::from("my_table/a=1"));
         let filtered = result.files_matching_prefix(&prefix_a1);
         assert_eq!(filtered.len(), 2);
         assert!(
             filtered
                 .iter()
-                .all(|m| m.location.as_ref().starts_with("my_table/a=1"))
+                .all(|m| m.location.as_ref().starts_with("my_table/a=1/"))
         );
 
         // Filter for partition a=2
@@ -1965,7 +1966,7 @@ mod tests {
 
         // No filter returns all
         let all = result.files_matching_prefix(&None);
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 5);
     }
 
     #[test]
