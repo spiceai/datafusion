@@ -87,6 +87,7 @@ use datafusion_expr::{
     MaterializedCteScan, Operator, RecursiveQuery, Show, ShowKind, SkipType,
     StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
 };
+use datafusion_optimizer::extract_equijoin_predicate::join_with_key_in_case;
 use datafusion_physical_expr::aggregate::{
     AggregateFunctionExpr, LoweredAggregate, LoweredAggregateBuilder,
 };
@@ -791,6 +792,17 @@ impl DefaultPhysicalPlanner {
         children: ChildrenContainer,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let execution_props = session.execution_props();
+        // Without `prefer_hash_join` this could become a sort-merge join, which sorts both
+        // inputs
+        let with_key = match node {
+            LogicalPlan::Join(join)
+                if session.config_options().optimizer.prefer_hash_join =>
+            {
+                join_with_key_in_case(join)?.map(LogicalPlan::Join)
+            }
+            _ => None,
+        };
+        let node = with_key.as_ref().unwrap_or(node);
         let exec_node: Arc<dyn ExecutionPlan> = match node {
             // Leaves (no children)
             LogicalPlan::TableScan(scan) => {

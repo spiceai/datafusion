@@ -1,0 +1,551 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# A boolean CASE and AND/OR. A CASE becomes AND/OR only if no part that can fail is left
+# in it, because AND/OR, a filter below a join, and an aggregate can evaluate a part for
+# rows that the CASE excludes. The expected rows come from DuckDB, or from PostgreSQL where
+# DuckDB fails.
+
+statement ok
+CREATE TABLE guarded_cast(s VARCHAR) AS VALUES ('1'), ('abc'), ('2'), (NULL);
+
+statement ok
+CREATE TABLE guarded(n INT, p DECIMAL(12, 2)) AS VALUES (2, 1.00), (0, 3000000000.00), (NULL, NULL);
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+##########
+# The CASE stays
+##########
+
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[a-z]+$' THEN false
+           WHEN CAST(s AS INT) = 1 THEN false
+           WHEN CAST(s AS INT) = 2 THEN true ELSE false END;
+----
+2
+
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s IS NOT NULL
+           THEN CASE WHEN s <> 'abc' THEN CAST(s AS INT) > 1 ELSE false END
+           ELSE true END;
+----
+2
+NULL
+
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN CASE WHEN s <> 'abc' THEN CAST(s AS INT) > 1 ELSE false END
+           THEN CAST(s AS INT) < 5 ELSE false END;
+----
+2
+
+query I rowsort
+SELECT n FROM guarded WHERE CASE WHEN n <> 0 THEN 10 / n = 5 ELSE false END;
+----
+2
+
+query IB rowsort
+SELECT n, CASE WHEN n <> 0 THEN CAST(p AS INT) = 1 ELSE false END FROM guarded;
+----
+0 false
+2 true
+NULL false
+
+# The error of the condition does not depend on the results
+query error Cannot cast string 'abc' to value of Int32 type
+SELECT CASE WHEN CAST(s AS INT) > 0 THEN n > 1 ELSE n > 1 END FROM (VALUES ('abc', 1)) t(s, n);
+
+# A CASE that is only false or NULL guards the condition next to it, a constant NULL does not
+query I
+SELECT n FROM guarded
+WHERE CASE WHEN n = 0 THEN false WHEN p = 1 THEN false END AND 10 / n > 2;
+----
+
+query I
+SELECT n FROM guarded
+WHERE CASE WHEN n = 0 THEN false WHEN p = 1 THEN NULL ELSE NULL END AND 10 / n > 2;
+----
+
+query I
+SELECT n FROM guarded WHERE CASE WHEN n = 0 THEN false ELSE n NOT IN (1, NULL) END AND 10 / n > 2;
+----
+
+# Integer overflow, a cast of a date, of binary and of a struct field
+query I rowsort
+SELECT id FROM (VALUES (1, CAST(-5 AS INT)), (2, CAST(-2147483648 AS INT))) t(id, n)
+WHERE CASE WHEN n > -10 THEN -n = 5 ELSE false END;
+----
+1
+
+query B rowsort
+SELECT CASE WHEN ok THEN CAST(d AS VARCHAR) LIKE '1970%' ELSE false END
+FROM (VALUES (true, CAST(CAST(0 AS INT) AS DATE)), (false, CAST(CAST(2147483647 AS INT) AS DATE))) t(ok, d);
+----
+false
+true
+
+query I
+SELECT l.id FROM (VALUES (1, CAST(CAST(0 AS INT) AS DATE)), (2, CAST(CAST(2147483647 AS INT) AS DATE))) l(id, d)
+JOIN (VALUES (1, true), (2, false)) r(id, ok) ON l.id = r.id
+WHERE CASE WHEN r.ok THEN TRY_CAST(l.d AS VARCHAR) LIKE '1970%' ELSE false END;
+----
+1
+
+query I rowsort
+SELECT id FROM (VALUES (1, true, X'61'), (2, false, X'ff')) t(id, ok, b)
+WHERE CASE WHEN ok THEN CAST(b AS VARCHAR) = 'a' ELSE false END;
+----
+1
+
+statement ok
+CREATE TABLE guarded_struct AS SELECT s = '1' AS ok, named_struct('v', s) AS u FROM guarded_cast;
+
+query B
+SELECT ok FROM guarded_struct WHERE CASE WHEN ok THEN CAST(u['v'] AS INT) = 1 ELSE false END;
+----
+true
+
+statement ok
+DROP TABLE guarded_struct;
+
+# TRY_CAST of a decimal with a negative scale is an error for every value
+statement ok
+CREATE TABLE guarded_decimal AS SELECT 1 AS id, arrow_cast(0, 'Decimal32(5, -10)') AS d;
+
+query I
+SELECT l.id FROM guarded_decimal l JOIN (VALUES (1, false)) r(id, ok) ON l.id = r.id
+WHERE CASE WHEN r.ok THEN TRY_CAST(l.d AS BIGINT) = 0 ELSE false END;
+----
+
+statement ok
+DROP TABLE guarded_decimal;
+
+# More distinct values than the dictionary has keys
+query I
+SELECT count(*) FROM (SELECT v, CAST(v AS VARCHAR) AS s FROM generate_series(1, 300) g(v)) t
+WHERE CASE WHEN v <= 100 THEN arrow_cast(s, 'Dictionary(Int8, Utf8)') LIKE '%7' ELSE false END;
+----
+10
+
+# AND and OR in a result
+statement ok
+CREATE TABLE guarded_or(ok BOOLEAN NOT NULL, m BIGINT, n BIGINT) AS VALUES (true, 5, 2), (false, 10, 0);
+
+query B rowsort
+SELECT CASE WHEN ok THEN (10 / n = 5 OR ok) AND 10 / m = 2 ELSE false END FROM guarded_or;
+----
+false
+true
+
+query I
+SELECT m FROM guarded_or WHERE CASE WHEN NOT ok THEN false ELSE 10 / m = 2 AND (ok OR 10 / n = 5) END;
+----
+5
+
+statement ok
+DROP TABLE guarded_or;
+
+# In aggregates and windows
+statement ok
+CREATE TABLE guarded_flags(a BOOLEAN, n INT, b BOOLEAN) AS VALUES (true, 2, false), (false, 0, false), (NULL, 0, true);
+
+query IIII
+SELECT
+  count(*) FILTER (WHERE CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE false END),
+  sum(CASE WHEN CASE WHEN a IS UNKNOWN THEN false WHEN a IS NOT FALSE THEN 10 / n = 5 ELSE false END THEN n ELSE 1 END),
+  sum(CASE WHEN CASE WHEN NOT (a IS NOT TRUE) THEN 10 / n = 5 ELSE false END THEN n ELSE 1 END),
+  count(*)
+FROM guarded_flags;
+----
+1 4 4 3
+
+query III
+SELECT
+  count(*) FILTER (WHERE CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE b END),
+  sum(n) FILTER (WHERE CASE WHEN a IS TRUE THEN 10 / n = 5 END),
+  count(*) FILTER (WHERE a IS TRUE)
+FROM guarded_flags;
+----
+2 2 1
+
+query BI rowsort
+SELECT CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE false END AS k, count(*) FROM guarded_flags
+GROUP BY CASE WHEN a IS TRUE THEN 10 / n = 5 ELSE false END;
+----
+false 2
+true 1
+
+statement ok
+DROP TABLE guarded_flags;
+
+query BI rowsort
+SELECT v, count(*) FROM (
+  SELECT CASE WHEN n <> 0 THEN 10 / n = 5 ELSE false END AS v FROM (VALUES (2), (0)) t(n)
+  UNION ALL SELECT false
+) u GROUP BY v;
+----
+false 2
+true 1
+
+query II rowsort
+SELECT id, row_number() OVER (PARTITION BY (CASE WHEN a THEN CAST(s AS INT) = 1 ELSE a END) > false ORDER BY id)
+FROM (VALUES (1, true, '1'), (2, false, '2'), (3, false, 'abc')) t(id, a, s);
+----
+1 1
+2 1
+3 2
+
+# A CASE that is not NULL does not become an AND that the plan has to treat as nullable
+query IB rowsort
+SELECT k, bool_or(f) FROM (
+  SELECT n AS k, coalesce(p = 1, false) AS f FROM guarded UNION ALL SELECT 0, true
+) u GROUP BY k;
+----
+0 true
+2 true
+NULL false
+
+##########
+# The CASE becomes AND/OR
+##########
+
+# No part can fail
+query TT
+EXPLAIN SELECT n FROM guarded WHERE CASE WHEN n > 0 THEN p = 1 ELSE false END;
+----
+logical_plan
+01)Projection: guarded.n
+02)--Filter: (guarded.n > Int32(0)) IS NOT DISTINCT FROM Boolean(true) AND guarded.p = Decimal128(1.00,12,2)
+03)----TableScan: guarded projection=[n, p]
+
+# The part that can fail belongs to a condition that is never true
+query B
+SELECT CASE WHEN NULL THEN CAST(CASE WHEN (n = NULL) IS UNKNOWN THEN 'abc' ELSE CAST(n AS VARCHAR) END AS BIGINT) = 1 ELSE false END
+FROM (VALUES (1), (2)) t(n);
+----
+false
+false
+
+query B
+SELECT CASE WHEN n IS TRUE THEN true WHEN n IS TRUE THEN arrow_cast('abc', 'Int64') = 1 ELSE false END
+FROM (VALUES (true), (false)) t(n);
+----
+true
+false
+
+# IN, ANY and ALL become a join only outside the CASE, with the condition as a filter below it
+statement ok
+CREATE TABLE case_outer(k INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE case_inner(k INT, v INT) AS VALUES (1, 10), (1, NULL), (2, NULL), (NULL, 20);
+
+query I rowsort
+SELECT k FROM case_outer o
+WHERE CASE WHEN k > 0 THEN k IN (SELECT max(i.k) AS m FROM case_inner i WHERE i.k = o.k) ELSE false END;
+----
+1
+2
+
+query I
+SELECT n FROM guarded WHERE CASE WHEN n <> 0 THEN 10 / n IN (SELECT v / 2 FROM case_inner) ELSE false END;
+----
+2
+
+query I
+SELECT n FROM guarded WHERE CASE WHEN n <> 0 THEN 10 / n > ANY (SELECT k FROM case_inner) ELSE false END;
+----
+2
+
+query I
+SELECT n FROM guarded WHERE CASE WHEN n <> 0 THEN 10 / n > ALL (SELECT k FROM case_inner WHERE k > 0) ELSE false END;
+----
+2
+
+query I
+SELECT n FROM guarded WHERE CASE WHEN n <> 0 THEN 10 / n NOT IN (SELECT k FROM case_inner WHERE k > 0) ELSE false END;
+----
+2
+
+query I
+SELECT n FROM guarded WHERE CASE WHEN n = 0 OR n IS NULL THEN false ELSE 10 / n IN (SELECT v / 2 FROM case_inner) END;
+----
+2
+
+query T rowsort
+SELECT s FROM guarded_cast WHERE CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) IN (SELECT k FROM case_inner) ELSE false END;
+----
+1
+2
+
+statement ok
+DROP TABLE case_outer;
+
+statement ok
+DROP TABLE case_inner;
+
+statement ok
+DROP TABLE guarded_cast;
+
+statement ok
+DROP TABLE guarded;
+
+##########
+# Joins and subqueries
+##########
+
+statement ok
+CREATE TABLE guarded_l(id INT, ok BOOLEAN, s VARCHAR) AS VALUES
+(1, true, '1'), (2, false, 'abc'), (3, NULL, 'abc'), (4, true, NULL), (5, true, '2'), (6, false, '1');
+
+statement ok
+CREATE TABLE guarded_r(k INT, used BOOLEAN) AS VALUES (1, true), (2, false), (3, true), (NULL, true);
+
+# A key that can fail keeps the condition
+statement ok
+SET datafusion.explain.logical_plan_only = false;
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(k@0, __left_case_key@3)], filter=CASE WHEN ok@0 THEN CAST(s@1 AS Int32) = k@2 ELSE false END, projection=[id@1, k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--ProjectionExec: expr=[id@0 as id, ok@1 as ok, s@2 as s, CASE WHEN ok@1 THEN CAST(s@2 AS Int32) END as __left_case_key]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT id, k FROM guarded_l, guarded_r WHERE CASE WHEN ok THEN CAST(s AS INT) IS NOT DISTINCT FROM k END;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(k@0, __left_case_key@3)], filter=CASE WHEN ok@0 THEN CAST(s@1 AS Int32) IS NOT DISTINCT FROM k@2 END, projection=[id@1, k@0], NullsEqual: true
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--ProjectionExec: expr=[id@0 as id, ok@1 as ok, s@2 as s, CASE WHEN ok@1 THEN CAST(s@2 AS Int32) END as __left_case_key]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok AND used THEN CAST(s AS INT) = k ELSE false END;
+----
+physical_plan
+01)NestedLoopJoinExec: join_type=Inner, filter=CASE WHEN ok@0 AND used@3 THEN CAST(s@1 AS Int32) = k@2 ELSE false END, projection=[id@2, k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET datafusion.explain.physical_plan_only = false;
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+query II rowsort
+SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+1 1
+5 2
+
+query II rowsort
+SELECT id, k FROM guarded_l, guarded_r WHERE CASE WHEN ok THEN CAST(s AS INT) IS NOT DISTINCT FROM k END;
+----
+1 1
+4 NULL
+5 2
+
+query II rowsort
+SELECT id, k FROM guarded_r JOIN guarded_l ON CASE WHEN s ~ '^[0-9]+$' THEN k = CAST(s AS INT) ELSE false END;
+----
+1 1
+5 2
+6 1
+
+# The inputs have columns with the names of the keys
+query BTTIB rowsort
+SELECT * FROM (SELECT ok, s, CASE WHEN ok THEN s END FROM guarded_l) JOIN guarded_r
+ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+true 1 1 1 true
+true 2 2 2 false
+
+query IBTIIB rowsort
+SELECT * FROM (SELECT id, ok, s, CASE WHEN ok THEN CAST(s AS INT) END FROM guarded_l) guarded_l
+JOIN guarded_r ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+1 true 1 1 1 true
+5 true 2 2 2 false
+
+query IBTII
+SELECT * FROM guarded_l JOIN (SELECT k, k + 1 FROM guarded_r)
+ON CASE WHEN ok THEN CAST(s AS INT) = k + 1 ELSE false END;
+----
+5 true 2 1 2
+
+# The condition uses the other input too
+query II rowsort
+SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok AND used THEN CAST(s AS INT) = k ELSE false END;
+----
+1 1
+
+query II rowsort
+SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN s ~ '^[0-9]+$' AND k > 1 THEN CAST(s AS INT) = k ELSE false END;
+----
+5 2
+
+# The condition or the key uses another table, or another key excludes the rows for which
+# this one fails
+statement ok
+CREATE TABLE guarded_ids(id INT, s VARCHAR) AS VALUES (1, '1'), (5, '2'), (6, 'abc'), (7, 'abc');
+
+query II rowsort
+SELECT l.id, r.k FROM guarded_r r JOIN (guarded_l l JOIN guarded_ids i ON l.id = i.id)
+ON CASE WHEN l.ok THEN r.k = CAST(i.s AS INT) ELSE false END;
+----
+1 1
+5 2
+
+query II rowsort
+SELECT i.id, r.k FROM guarded_ids i JOIN guarded_r r
+ON CASE WHEN i.id > 0 THEN CAST(i.s AS INT) = r.k ELSE false END WHERE i.id = r.k;
+----
+1 1
+
+query II rowsort
+SELECT i.id, r.k FROM guarded_r r JOIN (guarded_ids i JOIN guarded_l l ON i.id = l.id AND l.id < 6)
+ON CASE WHEN i.id > 0 THEN CAST(i.s AS INT) = r.k ELSE false END;
+----
+1 1
+5 2
+
+query II rowsort
+SELECT i.id, r.k FROM guarded_ids i JOIN guarded_r r
+ON CASE WHEN (SELECT count(*) FROM guarded_l) = 0 THEN CAST(i.s AS INT) = r.k ELSE false END;
+----
+
+statement ok
+SET datafusion.optimizer.filter_null_join_keys = true;
+
+query II rowsort
+SELECT id, k FROM guarded_l JOIN guarded_r ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+1 1
+5 2
+
+statement ok
+RESET datafusion.optimizer.filter_null_join_keys;
+
+statement ok
+DROP TABLE guarded_ids;
+
+# Outer joins
+query II rowsort
+SELECT id, k FROM guarded_l LEFT JOIN guarded_r ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 2
+6 NULL
+
+query II rowsort
+SELECT id, k FROM guarded_l FULL JOIN guarded_r ON id = k AND CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END;
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+NULL 2
+NULL 3
+NULL NULL
+
+# The other key excludes the rows for which a part fails: a part that uses only one input
+# must not become a filter below the join
+query II rowsort
+SELECT id, k FROM guarded_l JOIN guarded_r ON id = k AND CASE WHEN id <> 6 THEN k > 0 AND CAST(s AS INT) = 1 ELSE false END WHERE id = 1;
+----
+1 1
+
+query I rowsort
+SELECT l.id FROM (VALUES (1, 1, '1'), (2, 9, 'abc')) l(id, k, s) JOIN guarded_r r
+ON l.k = r.k AND CASE WHEN CAST(l.s AS INT) > 0 THEN r.used ELSE false END;
+----
+1
+
+query I rowsort
+SELECT id FROM (
+  SELECT l.id, l.s, r.used FROM (VALUES (1, 1, '1'), (2, 9, 'abc')) l(id, k, s) JOIN guarded_r r ON l.k = r.k
+) t WHERE CASE WHEN id > 0 THEN CAST(s AS INT) = 1 AND used ELSE false END;
+----
+1
+
+# Beside and above other joins and subqueries
+query IB rowsort
+SELECT id, used FROM guarded_l JOIN guarded_r ON id = k WHERE CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE false END;
+----
+1 true
+
+query I rowsort
+SELECT id FROM guarded_l
+WHERE CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 AND id IN (SELECT k FROM guarded_r) ELSE false END;
+----
+1
+
+query I rowsort
+SELECT id FROM guarded_l
+WHERE EXISTS (SELECT 1 FROM guarded_r WHERE k = id) AND CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE false END;
+----
+1
+
+query I rowsort
+SELECT id FROM guarded_l
+WHERE NOT EXISTS (SELECT 1 FROM guarded_r WHERE CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END);
+----
+2
+3
+4
+6
+
+query I rowsort
+SELECT id FROM guarded_l WHERE CASE WHEN ok THEN CAST(s AS INT) >= (SELECT min(k) FROM guarded_r) ELSE false END;
+----
+1
+5
+
+query II rowsort
+SELECT id, (SELECT max(k) FROM guarded_r WHERE k = id) FROM guarded_l
+WHERE CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE false END;
+----
+1 1
+5 NULL
+6 NULL
+
+query II rowsort
+SELECT id, k FROM (SELECT * FROM guarded_l WHERE CASE WHEN ok AND id < 2 THEN CAST(s AS INT) = 1 ELSE false END) l
+JOIN guarded_r ON id = k;
+----
+1 1
+
+query I rowsort
+SELECT id FROM guarded_l
+WHERE CASE WHEN s = 'x' THEN false WHEN s = 'y' THEN false WHEN s ~ '^[a-z]+$' THEN false WHEN CAST(s AS INT) > 0 THEN true ELSE false END;
+----
+1
+5
+6
+
+statement ok
+DROP TABLE guarded_l;
+
+statement ok
+DROP TABLE guarded_r;
+
+statement ok
+RESET datafusion.explain.logical_plan_only;
