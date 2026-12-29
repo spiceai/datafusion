@@ -25,7 +25,9 @@ use datafusion_common::{
     HashMap,
     cast::{as_large_list_array, as_list_array},
     metadata::FieldMetadata,
-    tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
+    tree_node::{
+        Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
+    },
 };
 use datafusion_expr::expr::HigherOrderFunction;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -42,7 +44,9 @@ use datafusion_expr::{
     expr::{InList, InSubquery},
     utils::{iter_conjunction, iter_conjunction_owned},
 };
-use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionProps};
+use datafusion_physical_expr::{
+    create_physical_expr, execution_props::ExecutionProps, expressions::CastExpr,
+};
 
 use super::inlist_simplifier::ShortenInListSimplifier;
 use super::utils::*;
@@ -856,6 +860,27 @@ fn modulo_one_is_zero_type(data_type: &DataType) -> bool {
     }
 }
 
+impl Simplifier<'_> {
+    /// Simplifies `expr` until neither this rewrite nor the evaluation of constants
+    /// changes it.
+    fn simplify_fully(&mut self, mut expr: Expr) -> Result<Transformed<Expr>> {
+        let config_options = Some(Arc::clone(self.info.config_options()));
+        let mut const_evaluator = ConstEvaluator::try_new(config_options)?;
+        let mut transformed = false;
+        for _ in 0..DEFAULT_MAX_SIMPLIFIER_CYCLES {
+            let simplified = expr
+                .rewrite(self)?
+                .transform_data(|expr| expr.rewrite(&mut const_evaluator))?;
+            expr = simplified.data;
+            if !simplified.transformed {
+                break;
+            }
+            transformed = true;
+        }
+        Ok(Transformed::new_transformed(expr, transformed))
+    }
+}
+
 impl TreeNodeRewriter for Simplifier<'_> {
     type Node = Expr;
 
@@ -1534,8 +1559,8 @@ impl TreeNodeRewriter for Simplifier<'_> {
             //
             // Note: the rationale for this rewrite is that the expr can then be further
             // simplified using the existing rules for AND/OR. Unlike CASE, AND/OR
-            // do not guarantee branch-local evaluation, so only expose columns
-            // and literals from conditional branches.
+            // do not guarantee branch-local evaluation, so the CASE stays if a part
+            // that can fail would remain.
             Expr::Case(Case {
                 expr: None,
                 when_then_expr,
@@ -1547,8 +1572,19 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     || (when_then_expr.iter().all(|(_, then)| is_bool_lit(then))
                         && when_then_expr.iter().filter(|(_, then)| is_true(then)).count() < 3))
                 && info.is_boolean_type(&when_then_expr[0].1)?
-                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref()) =>
+                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref(), info)? =>
             {
+                let is_leaf =
+                    |expr: &Expr| matches!(expr, Expr::Column(_) | Expr::Literal(..));
+                let is_case_of_leaves = when_then_expr
+                    .iter()
+                    .all(|(when, then)| is_leaf(when) && is_leaf(then))
+                    && else_expr.as_deref().is_none_or(is_leaf);
+                let case = Expr::Case(Case {
+                    expr: None,
+                    when_then_expr: when_then_expr.clone(),
+                    else_expr: else_expr.clone(),
+                });
                 // String disjunction of all the when predicates encountered so far. Not nullable.
                 let mut filter_expr = lit(false);
                 // The disjunction of all the cases
@@ -1568,7 +1604,26 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 out_expr = out_expr.or(case_expr);
 
                 // Do a first pass at simplification
-                out_expr.rewrite(self)?
+                let mut lowered = out_expr.rewrite(self)?;
+                // The part that can fail may belong to a condition that is never true.
+                // Its error, if it is constant, belongs to the evaluation of the CASE.
+                if can_fail(&lowered.data, info)?
+                    && let Ok(simplified) = self.simplify_fully(lowered.data.clone())
+                {
+                    lowered = simplified;
+                }
+                // A CASE of columns and literals always becomes AND/OR. The nullability is
+                // part of the schema of the plan. A filter folds a predicate that is never
+                // true to NULL, which guards no condition next to it.
+                if !is_case_of_leaves
+                    && (can_fail(&lowered.data, info)?
+                        || (!info.nullable(&case)? && info.nullable(&lowered.data)?)
+                        || (is_never_true(&lowered.data) && !is_false(&lowered.data)))
+                {
+                    Transformed::no(case)
+                } else {
+                    lowered
+                }
             }
             // CASE
             //   WHEN X THEN true
@@ -1605,7 +1660,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     .count()
                     < 3
                 && else_expr.as_deref().is_none_or(is_bool_lit)
-                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref()) =>
+                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref(), info)? =>
             {
                 Transformed::yes(
                     Expr::Case(Case {
@@ -2390,18 +2445,172 @@ fn simplify_inlist_set_operation(
     }))
 }
 
-/// Conservatively checks the inputs whose evaluation can change when lowering
-/// CASE to AND/OR. [`Expr`] has no general fallibility analysis: only columns and
-/// literals are admitted for all WHEN conditions and branch outputs.
+/// Whether `AND` and `OR` can evaluate the conditions of a boolean `CASE` as `CASE` does:
+/// they repeat a condition, evaluate it for other rows, and drop it if every result is the
+/// same.
+///
+/// A `CASE` with an outer reference stays because an `AND` over it would be split, and
+/// only a part of it pulled out of the subquery.
 fn can_lower_case_to_boolean(
     when_then_expr: &[(Box<Expr>, Box<Expr>)],
     else_expr: Option<&Expr>,
-) -> bool {
-    let is_leaf = |expr: &Expr| matches!(expr, Expr::Column(_) | Expr::Literal(..));
-    when_then_expr
-        .iter()
-        .all(|(when, then)| is_leaf(when) && is_leaf(then))
-        && else_expr.is_none_or(is_leaf)
+    info: &SimplifyContext,
+) -> Result<bool> {
+    let thens = when_then_expr.iter().map(|(_, then)| then.as_ref());
+    if thens
+        .chain(else_expr)
+        .any(|expr| expr.is_volatile() || expr.contains_outer())
+    {
+        return Ok(false);
+    }
+    for (when, _) in when_then_expr {
+        if when.is_volatile()
+            || when.contains_outer()
+            || when.exists(|expr| Ok(is_subquery(expr)))?
+            || can_fail(when, info)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the literals in `expr` alone keep it from being true.
+fn is_never_true(expr: &Expr) -> bool {
+    match expr {
+        // `x NOT IN (1, NULL)` is false or NULL
+        Expr::InList(InList { list, negated, .. }) if *negated => {
+            list.iter().any(is_null)
+        }
+        Expr::InList(InList { list, .. }) => list.iter().all(is_null),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::And => is_never_true(left) || is_never_true(right),
+            Operator::Or => is_never_true(left) && is_never_true(right),
+            _ => false,
+        },
+        expr => is_false(expr) || is_null(expr),
+    }
+}
+
+fn is_subquery(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::SetComparison(_)
+    )
+}
+
+/// Whether evaluating `expr` can return an error for some row that a `CASE` around `expr`
+/// would exclude. Errs on the side of `true`.
+///
+/// The operand of `IN` with a subquery does not count: the join that the subquery becomes
+/// computes it for every row of its input, inside a `CASE` too.
+pub(crate) fn can_fail(expr: &Expr, info: &SimplifyContext) -> Result<bool> {
+    let has_type = |expr: &Expr, test: fn(&DataType) -> bool| {
+        info.get_data_type(expr).is_ok_and(|t| test(&t))
+    };
+    let mut found = false;
+    expr.apply(|expr| {
+        found = match expr {
+            Expr::InSubquery(_) => return Ok(TreeNodeRecursion::Jump),
+            Expr::Cast(Cast { expr, field }) => info
+                .get_data_type(expr)
+                .map_or(true, |from| cast_can_fail(&from, field.data_type())),
+            // Only between these types is every value that does not fit NULL. A date out of
+            // range, for example, has no text
+            Expr::TryCast(TryCast { expr, field }) => {
+                let is_simple = |t: &DataType| {
+                    t.is_integer() || t.is_floating() || *t == DataType::Boolean
+                };
+                let to = field.data_type();
+                info.get_data_type(expr).map_or(true, |from| {
+                    !(is_simple(to) && (is_simple(&from) || from.is_string()))
+                        && cast_can_fail(&from, to)
+                })
+            }
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+                Operator::Divide | Operator::Modulo | Operator::IntegerDivide => {
+                    !(is_safe_divisor(right) && has_type(left, DataType::is_integer))
+                }
+                Operator::Plus | Operator::Minus | Operator::Multiply => {
+                    // Integers wrap around
+                    let wraps = |t: &DataType| t.is_integer() || t.is_floating();
+                    !(has_type(left, wraps) && has_type(right, wraps))
+                }
+                Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+                | Operator::And
+                | Operator::Or
+                | Operator::BitwiseAnd
+                | Operator::BitwiseOr
+                | Operator::BitwiseXor => false,
+                Operator::RegexMatch
+                | Operator::RegexIMatch
+                | Operator::RegexNotMatch
+                | Operator::RegexNotIMatch => {
+                    // Planning rejects a literal that is not a valid pattern
+                    !matches!(right.as_ref(), Expr::Literal(..))
+                        || !regex_is_within_planning_budget(op, right)
+                }
+                _ => true,
+            },
+            // The regular expression of a pattern can be too large
+            Expr::Like(Like { pattern, .. }) => match pattern.as_ref() {
+                Expr::Literal(pattern, _) => pattern
+                    .try_as_str()
+                    .flatten()
+                    .is_some_and(|pattern| pattern.len() > 1000),
+                _ => true,
+            },
+            Expr::ScalarFunction(_)
+            | Expr::HigherOrderFunction(_)
+            | Expr::SetComparison(_)
+            | Expr::SimilarTo(_)
+            | Expr::Negative(_) => true,
+            _ => false,
+        };
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+/// Whether `expr` is an integer literal that divides every integer without an error.
+/// The quotient of the smallest integer and -1 overflows.
+fn is_safe_divisor(expr: &Expr) -> bool {
+    let Expr::Literal(value, _) = expr else {
+        return false;
+    };
+    value.data_type().is_integer()
+        && matches!(
+            value.cast_to(&DataType::Int64),
+            Ok(ScalarValue::Int64(Some(divisor))) if !matches!(divisor, 0 | -1)
+        )
+}
+
+/// Whether a cast can return an error for some value of `from`.
+fn cast_can_fail(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Null, _) => false,
+        (DataType::Boolean, to) => {
+            !(to.is_integer() || to.is_floating() || to.is_string())
+        }
+        _ => {
+            !(CastExpr::check_bigger_cast(to, from)
+                || (from.is_numeric() && (to.is_string() || to.is_floating())))
+        }
+    }
 }
 
 /// Returns expression testing a boolean `expr` for being exactly `true` (not `false` or NULL).
@@ -2549,15 +2758,12 @@ mod tests {
         //     ELSE false
         //   END
         //
-        // Fold the constant conditions, but preserve CASE because the THEN
-        // expression is outside the conservative column/literal subset.
+        // Can be simplified to `i < 5`
         let expr = when(col("i").gt(lit(5)).and(lit(false)), col("i").gt(lit(5)))
             .when(col("i").lt(lit(5)).and(lit(true)), col("i").lt(lit(5)))
             .otherwise(lit(false))
             .unwrap();
-        let expected = when(col("i").lt(lit(5)), col("i").lt(lit(5)))
-            .otherwise(lit(false))
-            .unwrap();
+        let expected = col("i").lt(lit(5));
         assert_eq!(expected, simplifier.simplify(expr).unwrap());
     }
 
@@ -4213,47 +4419,76 @@ mod tests {
             Some(Box::new(lit("ready"))),
         ));
 
-        // Comparisons still fold into literal outputs, but later WHEN conditions must
-        // remain conditional: they are not columns or literals.
-        for (op, value, outputs) in [
-            (
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::Eq,
-                "completed",
-                [false, false, true, false, false, false, false],
-            ),
-            (
+                lit("completed"),
+            )),
+            not_distinct_from(col("c1").eq(lit("completed")), lit(true)).and(
+                distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                    .and(distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+            )
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::NotEq,
-                "completed",
-                [true, true, false, true, true, true, true],
-            ),
-            (
+                lit("completed"),
+            )),
+            distinct_from(col("c1").eq(lit("completed")), lit(true))
+                .or(not_distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                    .or(not_distinct_from(col("c1").eq(lit("scheduled")), lit(true))))
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::Eq,
-                "running",
-                [false, false, false, false, true, false, false],
-            ),
-            (
+                lit("running"),
+            )),
+            not_distinct_from(col("c2"), lit(true)).and(
+                distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                    .and(distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+                    .and(distinct_from(col("c1").eq(lit("completed")), lit(true)))
+                    .and(distinct_from(col("c1").eq(lit("paused")), lit(true)))
+            )
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::Eq,
-                "ready",
-                [false, false, false, false, false, false, true],
-            ),
-            (
+                lit("ready"),
+            )),
+            distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                .and(distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+                .and(distinct_from(col("c1").eq(lit("completed")), lit(true)))
+                .and(distinct_from(col("c1").eq(lit("paused")), lit(true)))
+                .and(distinct_from(col("c2"), lit(true)))
+                .and(distinct_from(
+                    col("c1").eq(lit("invoked")).and(col("c3").gt(lit(0))),
+                    lit(true)
+                ))
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::NotEq,
-                "ready",
-                [true, true, true, true, true, true, false],
-            ),
-        ] {
-            let Expr::Case(mut expected) = complex_case.clone() else {
-                unreachable!()
-            };
-            for ((_, then), value) in expected.when_then_expr.iter_mut().zip(outputs) {
-                **then = lit(value);
-            }
-            expected.else_expr = Some(Box::new(lit(outputs[6])));
-            assert_eq!(
-                simplify(binary_expr(complex_case.clone(), op, lit(value))),
-                Expr::Case(expected)
-            );
-        }
+                lit("ready"),
+            )),
+            not_distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                .or(not_distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+                .or(not_distinct_from(col("c1").eq(lit("completed")), lit(true)))
+                .or(not_distinct_from(col("c1").eq(lit("paused")), lit(true)))
+                .or(not_distinct_from(col("c2"), lit(true)))
+                .or(not_distinct_from(
+                    col("c1").eq(lit("invoked")).and(col("c3").gt(lit(0))),
+                    lit(true)
+                ))
+        );
     }
 
     #[test]
@@ -4339,20 +4574,19 @@ mod tests {
 
         // CASE WHEN ISNULL(c2) THEN true ELSE c2
         // -->
-        // Preserve CASE because the WHEN expression is outside the conservative
-        // column/literal subset.
-        let expected = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(col("c2").is_null()), Box::new(lit(true)))],
-            Some(Box::new(col("c2"))),
-        ));
+        // ISNULL(c2) OR c2
+        //
+        // Need to call simplify 2x due to
+        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
             simplify(simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c2").is_null()), Box::new(lit(true)),)],
                 Some(Box::new(col("c2"))),
             )))),
-            expected
+            col("c2")
+                .is_null()
+                .or(col("c2").is_not_null().and(col("c2")))
         );
 
         // CASE WHEN c1 then true WHEN c2 then false ELSE true
@@ -4393,21 +4627,29 @@ mod tests {
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
-        // Preserve CASE with a non-leaf WHEN condition, with or without ELSE.
-        for expr in [
-            Expr::Case(Case::new(
+        // CASE WHEN c > 0 THEN true END AS c1
+        assert_eq!(
+            simplify(simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c3").gt(lit(0_i64))), Box::new(lit(true)))],
                 None,
-            )),
-            Expr::Case(Case::new(
+            )))),
+            not_distinct_from(col("c3").gt(lit(0_i64)), lit(true)).or(distinct_from(
+                col("c3").gt(lit(0_i64)),
+                lit(true)
+            )
+            .and(lit_bool_null()))
+        );
+
+        // CASE WHEN c > 0 THEN true ELSE false END AS c1
+        assert_eq!(
+            simplify(simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c3").gt(lit(0_i64))), Box::new(lit(true)))],
                 Some(Box::new(lit(false))),
-            )),
-        ] {
-            assert_eq!(simplify(simplify(expr.clone())), expr);
-        }
+            )))),
+            not_distinct_from(col("c3").gt(lit(0_i64)), lit(true))
+        );
     }
 
     #[test]
@@ -4602,6 +4844,126 @@ mod tests {
             Some(Box::new(lit(2))),
         ));
         assert_eq!(simplify(expr.clone()), expr);
+    }
+
+    fn distinct_from(left: impl Into<Expr>, right: impl Into<Expr>) -> Expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(left.into()),
+            op: Operator::IsDistinctFrom,
+            right: Box::new(right.into()),
+        })
+    }
+
+    fn not_distinct_from(left: impl Into<Expr>, right: impl Into<Expr>) -> Expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(left.into()),
+            op: Operator::IsNotDistinctFrom,
+            right: Box::new(right.into()),
+        })
+    }
+
+    /// A boolean `CASE` with one `WHEN`
+    fn case_when(when: Expr, then: Expr, else_expr: Expr) -> Expr {
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(when), Box::new(then))],
+            Some(Box::new(else_expr)),
+        ))
+    }
+
+    #[test]
+    fn simplify_case_keeps_what_and_or_would_evaluate_differently() {
+        let volatile = || {
+            let udf = ScalarUDF::new_from_impl(VolatileUdf::new());
+            Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), vec![]))
+        };
+        let outer = || out_ref_col(DataType::Boolean, "t.b");
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let is_large = || col("c3").gt(lit(5_i64));
+        for expr in [
+            // TRY_CAST returns an error for some values
+            case_when(
+                col("c2"),
+                try_cast(col("c1"), dictionary).like(lit("a%")),
+                lit(false),
+            ),
+            case_when(
+                col("c2"),
+                try_cast(col("c5"), DataType::Utf8).like(lit("a%")),
+                lit(false),
+            ),
+            // A pattern can be invalid or too large
+            case_when(
+                binary_expr(col("c1"), Operator::RegexMatch, col("c4")),
+                col("c2"),
+                lit(false),
+            ),
+            case_when(
+                col("c2"),
+                binary_expr(col("c1"), Operator::RegexMatch, lit("a{2000000}")),
+                lit(false),
+            ),
+            case_when(col("c2"), col("c1").like(col("c4")), lit(false)),
+            case_when(col("c2"), col("c1").like(lit("_".repeat(1001))), lit(false)),
+            case_when(col("c2"), in_subquery(volatile(), one_row()), lit(false)),
+            case_when(col("c2"), col("c2").and(outer()), lit(false)),
+            case_when(outer(), col("c2"), lit(false)),
+            // Not NULL, but `c2 IS NOT NULL AND c2` is nullable
+            case_when(col("c2").is_not_null(), col("c2"), lit(false)),
+            // Never true, but not always false
+            case_when(is_large(), lit(false), lit_bool_null()),
+            case_when(is_large(), lit_bool_null(), lit(false)),
+            case_when(
+                is_large(),
+                lit(false),
+                col("c3").in_list(vec![lit(1_i64), lit(ScalarValue::Int64(None))], true),
+            ),
+        ] {
+            assert_eq!(simplify(expr.clone()), expr);
+        }
+    }
+
+    fn one_row() -> Arc<LogicalPlan> {
+        let plan = LogicalPlanBuilder::empty(true).project(vec![lit(1).alias("x")]);
+        Arc::new(plan.unwrap().build().unwrap())
+    }
+
+    #[test]
+    fn simplify_case_that_cannot_fail() {
+        let safe = || cast(col("c3"), DataType::Utf8).like(lit("1%"));
+        let matches = || binary_expr(col("c1"), Operator::RegexMatch, lit("^[0-9]+$"));
+        for (when, then) in [
+            (col("c3").gt(lit(5_i64)), safe()),
+            (matches(), col("c3").lt(lit(5_i64))),
+        ] {
+            assert_eq!(
+                simplify(case_when(when.clone(), then.clone(), lit(false))),
+                not_distinct_from(when, lit(true)).and(then)
+            );
+        }
+
+        // The operand of a subquery in a join is computed for every row in a CASE as well
+        let operand_can_fail =
+            || in_subquery(cast(col("c1"), DataType::Int32), one_row());
+        assert_eq!(
+            simplify(case_when(col("c2"), operand_can_fail(), lit(false))),
+            not_distinct_from(col("c2"), lit(true)).and(operand_can_fail())
+        );
+
+        // The second condition is never true where it is evaluated
+        let fails = cast(col("c1"), DataType::Int32).eq(lit(1));
+        assert_eq!(
+            simplify(Expr::Case(Case::new(
+                None,
+                vec![
+                    (Box::new(col("c2_non_null")), Box::new(lit(true))),
+                    (Box::new(col("c2_non_null")), Box::new(fails)),
+                ],
+                Some(Box::new(lit(false))),
+            ))),
+            col("c2_non_null")
+        );
     }
 
     #[test]
