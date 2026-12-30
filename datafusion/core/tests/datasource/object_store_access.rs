@@ -25,16 +25,24 @@
 //! [`ListingTable`]: datafusion::datasource::listing::ListingTable
 
 use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+use arrow::datatypes::DataType;
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{
     CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionContext,
 };
-use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
+use datafusion_catalog_listing::{
+    ListingFileFilter, ListingOptions, ListingTable, ListingTableConfig,
+    helpers::pruned_partition_list_with_metadata,
+};
+use datafusion_common::Result;
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource_csv::CsvFormat;
 use datafusion_datasource_json::JsonFormat;
-use futures::stream::BoxStream;
+use datafusion_execution::cache::TableScopedPath;
+use datafusion_expr::{col, lit};
+use futures::{TryStreamExt, stream::BoxStream};
 use insta::assert_snapshot;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -49,6 +57,73 @@ use std::fmt::{Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
 use url::Url;
+
+#[derive(Debug)]
+struct AcceptEveryFile;
+
+impl ListingFileFilter for AcceptEveryFile {
+    fn is_data_file(&self, _object: &ObjectMeta) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn accepts_inserted_files(&self, _file_extension: &str) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_successful_filtered_cache_hit_only_discovers_directories() -> Result<()> {
+    let inner = Arc::new(InMemory::new());
+    for name in ["table/p=1/one.csv", "table/p=2/two.csv"] {
+        inner.put(&Path::from(name), vec![1; 10].into()).await?;
+    }
+    let store = RequestCountingObjectStore {
+        inner,
+        requests: Mutex::new(vec![]),
+    };
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("memory:///table/")?;
+    let warmed = table
+        .list_all_files(&state, &store, ".csv")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(warmed.len(), 2);
+    let cache = state
+        .runtime_env()
+        .cache_manager
+        .get_list_files_cache()
+        .expect("list-files cache");
+    let key = TableScopedPath {
+        table: table.get_table_ref().clone(),
+        path: table.prefix().clone(),
+    };
+    assert_eq!(cache.get(&key).expect("cached listing").files.len(), 2);
+    store.clear_requests();
+    let selected = pruned_partition_list_with_metadata(
+        &state,
+        &store,
+        &table,
+        &[col("p").eq(lit("1"))],
+        ".csv",
+        &[("p".to_string(), DataType::Utf8)],
+        &[],
+        &[],
+        Some(&AcceptEveryFile),
+    )
+    .await?
+    .map_ok(|file| file.object_meta.location)
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(selected, [Path::from("table/p=1/one.csv")]);
+    let requests = store
+        .recorded_requests()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(requests, ["LIST (with delimiter) prefix=table"]);
+    Ok(())
+}
 
 #[tokio::test]
 async fn create_single_csv_file() {
@@ -398,7 +473,7 @@ async fn query_partitioned_csv_file_after_list_cache_eviction() {
     test.query("set datafusion.runtime.list_files_cache_limit=\"1M\"")
         .await;
 
-    // A cache miss on a partition-pruned query lists only that partition
+    // A cache miss discovers the matching directory, then lists only it.
     assert_snapshot!(
         test.query("select * from csv_table_partitioned WHERE a='2'").await,
         @r"
@@ -411,7 +486,8 @@ async fn query_partitioned_csv_file_after_list_cache_eviction() {
     +---------+-------+-------+---+----+-----+
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
-    Total Requests: 2
+    Total Requests: 3
+    - LIST (with delimiter) prefix=data
     - LIST prefix=data/a=2
     - GET  (opts) path=data/a=2/b=20/c=200/file_2.csv
     "
@@ -456,6 +532,44 @@ async fn query_partitioned_csv_file_after_list_cache_eviction() {
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
     Total Requests: 1
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.csv
+    "
+    );
+}
+
+/// A root file from before partitioning is skipped without making an equality
+/// scan list unrelated partitions.
+#[tokio::test]
+async fn partitioned_csv_root_file_keeps_pruned_listing() {
+    let test = Test::new().with_partitioned_csv().await;
+    test.query("set datafusion.runtime.list_files_cache_limit=\"0K\"")
+        .await;
+    test.query("set datafusion.runtime.list_files_cache_limit=\"1M\"")
+        .await;
+    test.object_store
+        .inner
+        .put(
+            &Path::from("data/stale.csv"),
+            PutPayload::from("d1,d2,d3\n999,0,true\n"),
+        )
+        .await
+        .unwrap();
+
+    assert_snapshot!(
+        test.query("select * from csv_table_partitioned WHERE a='2'").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 3
+    - LIST (with delimiter) prefix=data
+    - LIST prefix=data/a=2
     - GET  (opts) path=data/a=2/b=20/c=200/file_2.csv
     "
     );
@@ -510,7 +624,9 @@ async fn query_partitioned_csv_file_by_escaped_value() {
     +---+-------+---+
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
-    Total Requests: 2
+    Total Requests: 4
+    - LIST (with delimiter) prefix=data
+    - LIST (with delimiter) prefix=data/a=plain
     - LIST prefix=data/a=plain/b=1
     - GET  (opts) path=data/a=plain/b=1/file_0.csv
     "
@@ -523,7 +639,8 @@ async fn query_partitioned_csv_file_by_escaped_value() {
     ++
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
-    Total Requests: 1
+    Total Requests: 2
+    - LIST (with delimiter) prefix=data
     - LIST (with delimiter) prefix=data/a=plain
     "
     );
@@ -558,10 +675,11 @@ async fn query_partitioned_csv_file_by_escaped_value() {
     +---+-----+---+
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
-    Total Requests: 4
+    Total Requests: 5
     - LIST (with delimiter) prefix=data
+    - LIST (with delimiter) prefix=data/a=x%3Dy
+    - LIST (with delimiter) prefix=data/a=x=y
     - LIST prefix=data/a=x%3Dy/b=1
-    - LIST prefix=data/a=x=y/b=1
     - GET  (opts) path=data/a=x%3Dy/b=1/file_1.csv
     "
     );

@@ -16,6 +16,7 @@
 // under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_schema::{DataType, TimeUnit};
 use async_trait::async_trait;
@@ -35,6 +36,7 @@ use datafusion_catalog_listing::helpers::{
 use datafusion_common::{Result, ScalarValue, assert_contains};
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::metadata::MetadataColumn;
+use datafusion_execution::cache::cache_manager::{CachedFileList, TableScopedPath};
 use datafusion_expr::{Expr, col, lit};
 use datafusion_session::Session;
 
@@ -62,6 +64,71 @@ async fn test_pruned_partition_list_empty() {
     .await;
 
     assert_eq!(pruned.len(), 0);
+}
+
+#[tokio::test]
+async fn direct_file_with_a_partition_name_is_preserved() {
+    let path = "tablepath/part=foo.parquet".to_string();
+    let ignored = "tablepath/part=foo.csv".to_string();
+    let store = InMemory::new();
+    put_files(&store, &[path.clone(), ignored]).await;
+    let columns = [("part", DataType::Utf8)];
+    let filter = col("part").eq(lit("foo.parquet"));
+    let listed = list_by(&store, &columns, filter.clone()).await.unwrap();
+    assert_eq!(listed.as_slice(), std::slice::from_ref(&path));
+    assert_eq!(scan_by(&store, &columns, filter).await.unwrap(), [path]);
+    assert!(
+        list_by(&store, &columns, col("part").eq(lit("foo.csv")))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_warm_cache_preserves_a_direct_partition_parse_error() -> Result<()> {
+    let data = "tablepath/p=1/data.parquet";
+    let malformed = "tablepath/p=bad.parquet";
+    let store = InMemory::new();
+    put_files(&store, &[data.to_string(), malformed.to_string()]).await;
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("file:///tablepath/")?;
+    let columns = [("p".to_string(), DataType::Int32)];
+    let filters = [col("p").eq(lit(1))];
+    let cold =
+        pruned_partition_list(&state, &store, &table, &filters, ".parquet", &columns)
+            .await?
+            .take(1)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("the direct file has an invalid partition value");
+    assert_contains!(cold.to_string(), "bad.parquet");
+
+    let cached = table
+        .list_all_files(&state, &store, ".parquet")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(cached.len(), 2);
+    assert_eq!(cached[0].location.as_ref(), data);
+    let warm =
+        pruned_partition_list(&state, &store, &table, &filters, ".parquet", &columns)
+            .await?
+            .take(1)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("a cached direct file must retain its parse error");
+    assert_eq!(warm.strip_backtrace(), cold.strip_backtrace());
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_direct_partition_path_is_skipped() {
+    let store = InMemory::new();
+    put_files(&store, &["tablepath/a=good.parquet".to_string()]).await;
+    let columns = [("a", DataType::Utf8), ("b", DataType::Int32)];
+    let filter = col("a").eq(lit("good.parquet"));
+    assert!(list_by(&store, &columns, filter).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -129,7 +196,8 @@ async fn test_pruned_partition_list_finds_every_spelling_of_a_value() {
         ("a%20b", vec!["a%2520b"]),
         ("é", vec!["%C3%A9", "é"]),
         ("", vec![""]),
-        ("plain-1_2.3", vec!["plain-1_2.3"]),
+        ("plain-1_2.3", vec!["plain-1_2.3", "%70lain-1_2.3"]),
+        ("2024-01", vec!["2024-01", "2024%2D01"]),
     ] {
         let paths = directories
             .iter()
@@ -159,6 +227,47 @@ async fn test_pruned_partition_list_finds_every_spelling_of_a_value() {
         }
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// A backend without delimiter listing keeps its raw file order even when
+/// several directory spellings parse to the same typed partition value.
+#[tokio::test]
+async fn cached_fallback_preserves_the_store_order_of_typed_equivalent_directories()
+-> Result<()> {
+    let store = NoDirectoryListing(
+        InMemory::new(),
+        AtomicUsize::new(0),
+        None,
+        None,
+        AtomicUsize::new(0),
+    );
+    let first = Path::from("tablepath/p=1.0/data.parquet");
+    let second = Path::from("tablepath/p=1/data.parquet");
+    for path in [&first, &second] {
+        store.0.put(path, vec![1; 100].into()).await?;
+    }
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("file:///tablepath/")?;
+    let columns = [("p".to_string(), DataType::Float64)];
+    let filters = [col("p").eq(lit(1.0_f64))];
+    let scan =
+        || pruned_partition_list(&state, &store, &table, &filters, ".parquet", &columns);
+    let cold = scan().await?.take(1).try_collect::<Vec<_>>().await?;
+    assert_eq!(cold.len(), 1);
+    assert_eq!(cold[0].object_meta.location, first);
+    let cached = table
+        .list_all_files(&state, &store, ".parquet")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(
+        cached.iter().map(|meta| &meta.location).collect::<Vec<_>>(),
+        vec![&first, &second]
+    );
+    let warm = scan().await?.take(1).try_collect::<Vec<_>>().await?;
+    assert_eq!(warm.len(), 1);
+    assert_eq!(warm[0].object_meta.location, first);
+    Ok(())
 }
 
 /// An equality on a typed partition column finds what a listing of the whole table
@@ -288,13 +397,338 @@ async fn test_pruned_partition_list_reports_an_unreadable_value() {
 async fn test_pruned_partition_list_without_directory_listing() {
     let paths = ["x=y", "x%3Dy", "x"]
         .map(|directory| format!("tablepath/part={directory}/file.parquet"));
-    let store = NoDirectoryListing(InMemory::new());
+    let store = NoDirectoryListing(
+        InMemory::new(),
+        AtomicUsize::new(0),
+        None,
+        None,
+        AtomicUsize::new(0),
+    );
     put_files(&store.0, &paths).await;
     let filter = col("part").eq(lit("x=y"));
     let listed = list_by(&store, &[("part", DataType::Utf8)], filter)
         .await
         .unwrap();
     assert_eq!(listed, [paths[1].clone(), paths[0].clone()]);
+}
+
+#[tokio::test]
+async fn full_table_fallback_reuses_the_file_list_cache() {
+    let paths = [
+        "tablepath/part=x%3Dy/file.parquet".to_string(),
+        "tablepath/part=other/file.parquet".to_string(),
+    ];
+    let store = NoDirectoryListing(
+        InMemory::new(),
+        AtomicUsize::new(0),
+        None,
+        None,
+        AtomicUsize::new(0),
+    );
+    put_files(&store.0, &paths).await;
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("file:///tablepath/").unwrap();
+    let columns = [("part".to_string(), DataType::Utf8)];
+    let filters = [col("part").eq(lit("x=y"))];
+    for _ in 0..2 {
+        let files =
+            pruned_partition_list(&state, &store, &table, &filters, ".parquet", &columns)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].object_meta.location.as_ref(), paths[0]);
+    }
+    assert_eq!(store.1.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_generic_cached_listing_preserves_the_stores_file_order() {
+    let first = "tablepath/part=1/data.parquet";
+    let second = "tablepath/schema.json";
+    let store = NoDirectoryListing(
+        InMemory::new(),
+        AtomicUsize::new(0),
+        None,
+        Some(Path::from(first)),
+        AtomicUsize::new(0),
+    );
+    put_files(&store.0, &[first.to_string(), second.to_string()]).await;
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("file:///tablepath/").unwrap();
+    let listed = table
+        .list_all_files(&state, &store, "")
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(listed, [first, second]);
+}
+
+#[tokio::test]
+async fn warm_cache_skips_an_invalid_value_under_an_unrelated_parent() {
+    let (store, state) = make_test_store_and_state(&[
+        ("tablepath/a=good/b=1/file.parquet", 100),
+        ("tablepath/a=other/b=bad/file.parquet", 100),
+    ]);
+    let table = ListingTableUrl::parse("file:///tablepath/").unwrap();
+    let columns = [
+        ("a".to_string(), DataType::Utf8),
+        ("b".to_string(), DataType::Int32),
+    ];
+    let filters = [col("a").eq(lit("good"))];
+    let selected = || {
+        pruned_partition_list(
+            state.as_ref(),
+            store.as_ref(),
+            &table,
+            &filters,
+            ".parquet",
+            &columns,
+        )
+    };
+    let cold = selected()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(cold.len(), 1);
+    assert_eq!(
+        cold[0].object_meta.location.as_ref(),
+        "tablepath/a=good/b=1/file.parquet"
+    );
+    let cached = table
+        .list_prefixed_files(state.as_ref(), store.as_ref(), None, ".parquet")
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(cached.len(), 2);
+    let warm = selected()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(warm.len(), 1);
+    assert_eq!(
+        warm[0].object_meta.location.as_ref(),
+        "tablepath/a=good/b=1/file.parquet"
+    );
+}
+
+#[tokio::test]
+async fn a_path_without_a_trailing_slash_prunes_after_head_not_found() {
+    let (store, state) = make_test_store_and_state(&[
+        ("tablepath/a=good/b=1/file.parquet", 100),
+        ("tablepath/a=other/b=bad/file.parquet", 100),
+    ]);
+    let table = ListingTableUrl::parse("file:///tablepath").unwrap();
+    let columns = [
+        ("a".to_string(), DataType::Utf8),
+        ("b".to_string(), DataType::Int32),
+    ];
+    let files = pruned_partition_list(
+        state.as_ref(),
+        store.as_ref(),
+        &table,
+        &[col("a").eq(lit("good"))],
+        ".parquet",
+        &columns,
+    )
+    .await
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].object_meta.location.as_ref(),
+        "tablepath/a=good/b=1/file.parquet"
+    );
+}
+
+#[tokio::test]
+async fn a_slashless_directory_fallback_checks_head_once() {
+    let store = NoDirectoryListing(
+        InMemory::new(),
+        AtomicUsize::new(0),
+        None,
+        None,
+        AtomicUsize::new(0),
+    );
+    let path = "tablepath/p=chosen/data.parquet".to_string();
+    put_files(&store.0, std::slice::from_ref(&path)).await;
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("file:///tablepath").unwrap();
+    let listed = pruned_partition_list(
+        &state,
+        &store,
+        &table,
+        &[col("p").eq(lit("chosen"))],
+        ".parquet",
+        &[("p".to_string(), DataType::Utf8)],
+    )
+    .await
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].object_meta.location.as_ref(), path);
+    assert_eq!(store.4.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_path_without_a_trailing_slash_uses_one_cached_snapshot() {
+    let (store, state) =
+        make_test_store_and_state(&[("tablepath/p=chosen/old.parquet", 100)]);
+    let table = ListingTableUrl::parse("file:///tablepath").unwrap();
+    let warmed = table
+        .list_all_files(state.as_ref(), store.as_ref(), ".parquet")
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(warmed.len(), 1);
+    put_files(
+        store.as_ref(),
+        &["tablepath/p=chosen/new.parquet".to_string()],
+    )
+    .await;
+    let cached = table
+        .list_all_files(state.as_ref(), store.as_ref(), ".parquet")
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(
+        cached[0].location.as_ref(),
+        "tablepath/p=chosen/old.parquet"
+    );
+
+    let listed = pruned_partition_list(
+        state.as_ref(),
+        store.as_ref(),
+        &table,
+        &[col("p").eq(lit("chosen"))],
+        ".parquet",
+        &[("p".to_string(), DataType::Utf8)],
+    )
+    .await
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].object_meta.location, cached[0].location);
+}
+
+#[tokio::test]
+async fn a_partition_directory_may_also_be_an_object_key() {
+    let store = InMemory::new();
+    let paths = [
+        "tablepath/p=foo.parquet".to_string(),
+        "tablepath/p=foo.parquet/data.parquet".to_string(),
+    ];
+    put_files(&store, &paths).await;
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("file:///tablepath").unwrap();
+    let listed = pruned_partition_list(
+        &state,
+        &store,
+        &table,
+        &[col("p").eq(lit("foo.parquet"))],
+        ".parquet",
+        &[("p".to_string(), DataType::Utf8)],
+    )
+    .await
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    let locations = listed
+        .into_iter()
+        .map(|file| file.object_meta.location.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(locations, paths);
+}
+
+#[tokio::test]
+async fn a_cached_collection_does_not_scan_its_namesake_object() -> Result<()> {
+    let store = InMemory::new();
+    let marker = Path::from("tablepath");
+    let data = Path::from("tablepath/p=1/data.parquet");
+    store.put(&marker, vec![1; 10].into()).await?;
+    store.put(&data, vec![2; 10].into()).await?;
+    let state = SessionStateBuilder::new().build();
+    let table = ListingTableUrl::parse("file:///tablepath/")?;
+    let cold = pruned_partition_list(&state, &store, &table, &[], "", &[])
+        .await?
+        .map_ok(|file| file.object_meta.location)
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(cold.as_slice(), std::slice::from_ref(&data));
+
+    // Some stores list a directory-marker key with its descendants. Recreate
+    // that cache snapshot using the exact metadata the store reports.
+    let cache = state
+        .runtime_env()
+        .cache_manager
+        .get_list_files_cache()
+        .expect("list-files cache");
+    let key = TableScopedPath {
+        table: table.get_table_ref().clone(),
+        path: table.prefix().clone(),
+    };
+    cache.put(
+        &key,
+        CachedFileList::new(vec![store.head(&marker).await?, store.head(&data).await?]),
+    );
+    assert_eq!(cache.get(&key).expect("stored snapshot").files.len(), 2);
+    let warm = pruned_partition_list(&state, &store, &table, &[], "", &[])
+        .await?
+        .map_ok(|file| file.object_meta.location)
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(warm, cold);
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_directory_fallback_keeps_the_remaining_equalities() {
+    let paths = [
+        "tablepath/a=1/b=2/c=5/file.parquet".to_string(),
+        "tablepath/a=1/b=3/c=bad/file.parquet".to_string(),
+        "tablepath/a=2/b=2/c=bad/file.parquet".to_string(),
+    ];
+    let store = NoDirectoryListing(
+        InMemory::new(),
+        AtomicUsize::new(0),
+        Some(Path::from("tablepath/a=1")),
+        None,
+        AtomicUsize::new(0),
+    );
+    put_files(&store.0, &paths).await;
+    let columns = [
+        ("a", DataType::Utf8),
+        ("b", DataType::Utf8),
+        ("c", DataType::Int32),
+    ];
+    let filter = col("a").eq(lit("1")).and(col("b").eq(lit("2")));
+    let found = list_by(&store, &columns, filter).await.unwrap();
+    assert_eq!(found.as_slice(), std::slice::from_ref(&paths[0]));
 }
 
 /// Every combination of equalities on three partition columns finds the files that a
@@ -353,8 +787,33 @@ async fn test_pruned_partition_list_with_special_values_at_several_levels() {
     assert_eq!(found_files, (8 + 8) * (3 + 3) * (8 + 8) - 8 * 3 * 8);
 }
 
+/// A raw parent directory cannot be used as the only prefix even when its
+/// decoded value contains only letters. A nested date has the same ambiguity.
+#[tokio::test]
+async fn test_pruned_partition_list_finds_encoded_parent_and_child() {
+    let paths = [
+        "tablepath/region=plain/yr=2024-01/file.parquet".to_string(),
+        "tablepath/region=%70lain/yr=2024%2D01/file.parquet".to_string(),
+        "tablepath/region=other/yr=2024-01/file.parquet".to_string(),
+    ];
+    let store = InMemory::new();
+    put_files(&store, &paths).await;
+    let columns = [("region", DataType::Utf8), ("yr", DataType::Utf8)];
+    let filter = col("region")
+        .eq(lit("plain"))
+        .and(col("yr").eq(lit("2024-01")));
+    let listed = list_by(&store, &columns, filter).await.unwrap();
+    assert_eq!(listed, [paths[1].clone(), paths[0].clone()]);
+}
+
 #[derive(Debug)]
-struct NoDirectoryListing(InMemory);
+pub(super) struct NoDirectoryListing(
+    pub(super) InMemory,
+    pub(super) AtomicUsize,
+    pub(super) Option<Path>,
+    pub(super) Option<Path>,
+    pub(super) AtomicUsize,
+);
 
 impl std::fmt::Display for NoDirectoryListing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -383,10 +842,13 @@ impl ObjectStore for NoDirectoryListing {
 
     async fn get_opts(
         &self,
-        _location: &Path,
-        _options: GetOptions,
+        location: &Path,
+        options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        unimplemented!()
+        if options.head {
+            self.4.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0.get_opts(location, options).await
     }
 
     fn delete_stream(
@@ -400,13 +862,29 @@ impl ObjectStore for NoDirectoryListing {
         &self,
         prefix: Option<&Path>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.list(prefix)
+        self.1.fetch_add(1, Ordering::Relaxed);
+        let list = self.0.list(prefix);
+        let Some(first) = self.3.clone() else {
+            return list;
+        };
+        futures::stream::once(async move {
+            let mut objects = list.collect::<Vec<_>>().await;
+            objects.sort_by_key(|object| {
+                object.as_ref().map_or(true, |meta| meta.location != first)
+            });
+            futures::stream::iter(objects)
+        })
+        .flatten()
+        .boxed()
     }
 
     async fn list_with_delimiter(
         &self,
-        _prefix: Option<&Path>,
+        prefix: Option<&Path>,
     ) -> object_store::Result<ListResult> {
+        if self.2.as_ref().is_some_and(|failed| Some(failed) != prefix) {
+            return self.0.list_with_delimiter(prefix).await;
+        }
         Err(object_store::Error::NotImplemented {
             operation: "list_with_delimiter".to_string(),
             implementer: self.to_string(),

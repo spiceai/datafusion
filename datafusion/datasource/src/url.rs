@@ -18,8 +18,9 @@
 use std::sync::Arc;
 
 use datafusion_common::{DataFusionError, Result, TableReference};
-use datafusion_execution::cache::cache_manager::CachedFileList;
-use datafusion_execution::cache::cache_manager::TableScopedPath;
+use datafusion_execution::cache::cache_manager::{
+    CachedFileList, TableScopedPath, meta_heap_bytes,
+};
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_session::Session;
 
@@ -45,6 +46,13 @@ pub struct ListingTableUrl {
     glob: Option<Pattern>,
     /// Optional table reference for the table this url belongs to
     table_ref: Option<TableReference>,
+}
+
+#[derive(Clone, Copy)]
+enum ListingMode {
+    Standard,
+    Fresh,
+    DiscoveredCollection { fresh: bool },
 }
 
 impl ListingTableUrl {
@@ -251,6 +259,73 @@ impl ListingTableUrl {
         prefix: Option<Path>,
         file_extension: &'a str,
     ) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
+        self.list_prefixed_files_impl(
+            ctx,
+            store,
+            prefix,
+            file_extension,
+            ListingMode::Standard,
+        )
+        .await
+    }
+
+    /// Lists a partitioned table directly from the store. Each scan must see its
+    /// own listing: another scan may populate the table's cache after this scan
+    /// invalidates it, and the full listing may exceed the cache's memory budget.
+    pub async fn list_prefixed_files_uncached<'a>(
+        &'a self,
+        ctx: &'a dyn Session,
+        store: &'a dyn ObjectStore,
+        prefix: Option<Path>,
+        file_extension: &'a str,
+    ) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
+        self.list_prefixed_files_impl(
+            ctx,
+            store,
+            prefix,
+            file_extension,
+            ListingMode::Fresh,
+        )
+        .await
+    }
+
+    /// Lists a collection already established by directory discovery or a
+    /// failed HEAD on its table path. This avoids a second HEAD and lets a
+    /// directory share its key with a direct object without hiding children.
+    /// An oversized cached miss can retain the store's LIST request while this
+    /// stream is consumed. Drain or drop it before starting another store
+    /// request when the store allows only one concurrent request.
+    pub async fn list_prefixed_files_from_collection<'a>(
+        &'a self,
+        ctx: &'a dyn Session,
+        store: &'a dyn ObjectStore,
+        prefix: Option<Path>,
+        file_extension: &'a str,
+        uncached: bool,
+    ) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
+        self.list_prefixed_files_impl(
+            ctx,
+            store,
+            prefix,
+            file_extension,
+            ListingMode::DiscoveredCollection { fresh: uncached },
+        )
+        .await
+    }
+
+    async fn list_prefixed_files_impl<'a>(
+        &'a self,
+        ctx: &'a dyn Session,
+        store: &'a dyn ObjectStore,
+        prefix: Option<Path>,
+        file_extension: &'a str,
+        mode: ListingMode,
+    ) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
+        let (uncached, known_collection, bounded_cache_miss) = match mode {
+            ListingMode::Standard => (false, false, false),
+            ListingMode::Fresh => (true, false, false),
+            ListingMode::DiscoveredCollection { fresh } => (fresh, true, true),
+        };
         let exec_options = &ctx.config_options().execution;
         let ignore_subdirectory = exec_options.listing_table_ignore_subdirectory;
 
@@ -263,31 +338,50 @@ impl ListingTableUrl {
             self.prefix.clone()
         };
 
-        let list: BoxStream<'a, Result<ObjectMeta>> = if self.is_collection() {
+        let is_collection = self.is_collection() || known_collection;
+        let mut exact_file = false;
+        let list: BoxStream<'a, Result<ObjectMeta>> = if uncached && is_collection {
+            store
+                .list(Some(&full_prefix))
+                .map(|res| res.map_err(|e| DataFusionError::ObjectStore(Box::new(e))))
+                .boxed()
+        } else if is_collection {
             list_with_cache(
                 ctx,
                 store,
                 self.table_ref.as_ref(),
                 &self.prefix,
                 prefix.as_ref(),
-            )
-            .await?
+                bounded_cache_miss,
+            )?
         } else {
             match store.head(&full_prefix).await {
-                Ok(meta) => futures::stream::once(async { Ok(meta) })
-                    .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
-                    .boxed(),
+                Ok(meta) => {
+                    exact_file = true;
+                    futures::stream::once(async { Ok(meta) })
+                        .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
+                        .boxed()
+                }
                 // If the head command fails, it is likely that object doesn't exist.
                 // Retry as though it were a prefix (aka a collection)
                 Err(object_store::Error::NotFound { .. }) => {
-                    list_with_cache(
-                        ctx,
-                        store,
-                        self.table_ref.as_ref(),
-                        &self.prefix,
-                        prefix.as_ref(),
-                    )
-                    .await?
+                    if uncached {
+                        store
+                            .list(Some(&full_prefix))
+                            .map(|res| {
+                                res.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
+                            })
+                            .boxed()
+                    } else {
+                        list_with_cache(
+                            ctx,
+                            store,
+                            self.table_ref.as_ref(),
+                            &self.prefix,
+                            prefix.as_ref(),
+                            bounded_cache_miss,
+                        )?
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -298,7 +392,9 @@ impl ListingTableUrl {
                 let path = &meta.location;
                 let extension_match = path.as_ref().ends_with(file_extension);
                 let glob_match = self.contains(path, ignore_subdirectory);
-                futures::future::ready(extension_match && glob_match)
+                futures::future::ready(
+                    (exact_file || path != &full_prefix) && extension_match && glob_match,
+                )
             })
             .boxed())
     }
@@ -380,12 +476,13 @@ impl ListingTableUrl {
 /// partition-pruned query never pays for a listing of the whole table, which
 /// it would on every query wherever the cache entry is evicted or invalidated
 /// between scans.
-async fn list_with_cache<'b>(
+fn list_with_cache<'b>(
     ctx: &'b dyn Session,
     store: &'b dyn ObjectStore,
     table_ref: Option<&TableReference>,
     table_base_path: &Path,
     prefix: Option<&Path>,
+    bounded_cache_miss: bool,
 ) -> Result<BoxStream<'b, Result<ObjectMeta>>> {
     // Build the full listing path (table_base + prefix)
     let full_prefix = match prefix {
@@ -412,33 +509,83 @@ async fn list_with_cache<'b>(
             };
 
             // Try cache lookup - get returns CachedFileList
-            let vec = if let Some(cached) = cache.get(&table_scoped_base_path) {
+            if let Some(cached) = cache.get(&table_scoped_base_path) {
                 debug!("Hit list files cache");
-                cached.files_matching_prefix(&filter_prefix)
-            } else if prefix.is_some() {
+                let files = cached.files_matching_prefix(&filter_prefix);
+                return Ok(futures::stream::iter(
+                    Arc::unwrap_or_clone(files).into_iter().map(Ok),
+                )
+                .boxed());
+            }
+            if prefix.is_some() {
                 // Cache miss on a prefix listing: list only the prefix. It is not
                 // cached, because invalidation removes only the table's base path.
                 return Ok(store
                     .list(Some(&full_prefix))
                     .map(|res| res.map_err(|e| DataFusionError::ObjectStore(Box::new(e))))
                     .boxed());
-            } else {
-                // Cache miss on the full table: list and cache it, so later
-                // prefix queries can be served from cache.
-                let mut vec = store
-                    .list(Some(table_base_path))
-                    .try_collect::<Vec<ObjectMeta>>()
-                    .await?;
+            }
+            // A cache miss can return a partially consumed store stream when
+            // the listing exceeds the budget. Defer polling that stream until
+            // this result is consumed, so a caller can initialize other table
+            // paths without holding the store's request permit.
+            let budget = ctx.runtime_env().cache_manager.get_list_files_cache_limit();
+            let table_base_path = table_base_path.clone();
+            let pending = async move {
+                let mut list = store.list(Some(&table_base_path));
+                let mut vec = Vec::new();
+                let mut heap_bytes = 0usize;
+                while let Some(meta) = list.try_next().await? {
+                    if bounded_cache_miss {
+                        heap_bytes = heap_bytes.saturating_add(meta_heap_bytes(&meta));
+                        let slots =
+                            budget.saturating_sub(heap_bytes) / size_of::<ObjectMeta>();
+                        // Include spare capacity in the cache budget. Keep the
+                        // first overflow object on the stream, outside the Vec.
+                        if slots < vec.capacity() && slots > vec.len() {
+                            // Halve the remaining slack so that the next heap
+                            // allocation need not shrink the vector again.
+                            vec.shrink_to(vec.len() + (slots - vec.len()).div_ceil(2));
+                        }
+                        if slots <= vec.len() {
+                            return Ok::<
+                                BoxStream<'b, Result<ObjectMeta>>,
+                                DataFusionError,
+                            >(
+                                futures::stream::iter(
+                                    vec.into_iter().chain([meta]).map(Ok),
+                                )
+                                .chain(list.map(|result| {
+                                    result.map_err(|e| {
+                                        DataFusionError::ObjectStore(Box::new(e))
+                                    })
+                                }))
+                                .boxed(),
+                            );
+                        }
+                        if vec.len() == vec.capacity() {
+                            let additional = vec.capacity().max(1).min(slots - vec.len());
+                            vec.try_reserve_exact(additional).map_err(|error| {
+                                DataFusionError::ResourcesExhausted(format!(
+                                    "Failed to reserve cached file listing: {error}"
+                                ))
+                            })?;
+                        }
+                    }
+                    vec.push(meta);
+                }
                 vec.shrink_to_fit(); // Right-size before caching
                 let cached: CachedFileList = vec.into();
                 let result = cached.files_matching_prefix(&filter_prefix);
                 cache.put(&table_scoped_base_path, cached);
-                result
-            };
-            Ok(
-                futures::stream::iter(Arc::unwrap_or_clone(vec).into_iter().map(Ok))
+                Ok::<BoxStream<'b, Result<ObjectMeta>>, DataFusionError>(
+                    futures::stream::iter(
+                        Arc::unwrap_or_clone(result).into_iter().map(Ok),
+                    )
                     .boxed(),
-            )
+                )
+            };
+            Ok(futures::stream::once(pending).try_flatten().boxed())
         }
     }
 }
@@ -542,6 +689,7 @@ mod tests {
     use std::any::Any;
     use std::collections::HashMap;
     use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     #[test]
@@ -761,6 +909,7 @@ mod tests {
         let store = MockObjectStore {
             in_mem: object_store::memory::InMemory::new(),
             forbidden_paths: vec!["forbidden/e.parquet".into()],
+            yielded: Arc::new(AtomicUsize::new(0)),
         };
 
         // Create some files:
@@ -862,6 +1011,7 @@ mod tests {
         let store = MockObjectStore {
             in_mem: object_store::memory::InMemory::new(),
             forbidden_paths: vec![],
+            yielded: Arc::new(AtomicUsize::new(0)),
         };
 
         // Create test files with partition-style paths
@@ -968,6 +1118,7 @@ mod tests {
         let store = MockObjectStore {
             in_mem: object_store::memory::InMemory::new(),
             forbidden_paths: vec![],
+            yielded: Arc::new(AtomicUsize::new(0)),
         };
 
         // Create test files
@@ -1086,10 +1237,193 @@ mod tests {
         Ok(files)
     }
 
+    #[tokio::test]
+    async fn spare_capacity_does_not_prevent_caching_a_fitting_listing() -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        let store = MockObjectStore {
+            in_mem: object_store::memory::InMemory::new(),
+            forbidden_paths: vec![],
+            yielded: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut expected = vec![];
+        let mut budget = 0;
+        for index in 0..80 {
+            let key = Path::from(format!("table/part={index:02}/file.parquet"));
+            create_file(&store, key.as_ref()).await;
+            let meta = store.in_mem.head(&key).await?;
+            budget += size_of::<ObjectMeta>() + meta_heap_bytes(&meta);
+            expected.push(key);
+        }
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(budget + size_of::<ObjectMeta>())
+            .build_arc()?;
+        let session = MockSession::with_runtime_env(runtime);
+        let url = ListingTableUrl::parse("/table/")?;
+        for _ in 0..2 {
+            let paths = url
+                .list_prefixed_files_from_collection(
+                    &session, &store, None, ".parquet", false,
+                )
+                .await?
+                .map_ok(|meta| meta.location)
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(paths, expected);
+            assert_eq!(store.yielded.load(Ordering::Relaxed), expected.len());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_listing_larger_than_the_cache_budget_stays_streaming() -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let store = MockObjectStore {
+            in_mem: object_store::memory::InMemory::new(),
+            forbidden_paths: vec![],
+            yielded: Arc::new(AtomicUsize::new(0)),
+        };
+        for index in 0..20 {
+            create_file(&store, &format!("/table/part={index}/file.parquet")).await;
+        }
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(256)
+            .build_arc()?;
+        let session = MockSession::with_runtime_env(runtime);
+        let url = ListingTableUrl::parse("/table/")?;
+        let mut stream = url
+            .list_prefixed_files_from_collection(
+                &session, &store, None, ".parquet", false,
+            )
+            .await?;
+        let first = stream
+            .try_next()
+            .await?
+            .expect("the listing has a first file");
+        assert!(
+            store.yielded.load(Ordering::Relaxed) < 20,
+            "the first file must arrive before the entire oversized listing is read"
+        );
+        let mut files = vec![first];
+        files.extend(stream.try_collect::<Vec<_>>().await?);
+        assert_eq!(files.len(), 20);
+        assert_eq!(store.yielded.load(Ordering::Relaxed), 20);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_public_cached_listing_releases_its_list_permit_before_yielding()
+    -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        use object_store::limit::LimitStore;
+        use std::time::Duration;
+
+        let store = LimitStore::new(object_store::memory::InMemory::new(), 1);
+        for index in 0..20 {
+            store
+                .put(
+                    &Path::from(format!("table/{index:02}.parquet")),
+                    vec![1; 100].into(),
+                )
+                .await?;
+        }
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(256)
+            .build_arc()?;
+        let session = MockSession::with_runtime_env(runtime);
+        let url = ListingTableUrl::parse("memory:///table/")?;
+        let mut listing = url.list_all_files(&session, &store, ".parquet").await?;
+        let first = listing.try_next().await?.expect("a listed file");
+        tokio::time::timeout(Duration::from_secs(2), store.get(&first.location))
+            .await
+            .expect("the public listing must not hold the only store permit")?;
+        let rest = listing.try_collect::<Vec<_>>().await?;
+        assert_eq!(rest.len(), 19);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_slashless_prefix_still_finds_an_exact_object() -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let store = MockObjectStore {
+            in_mem: object_store::memory::InMemory::new(),
+            forbidden_paths: vec![],
+            yielded: Arc::new(AtomicUsize::new(0)),
+        };
+        create_file(&store, "/table/data.parquet").await;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(1024 * 1024)
+            .build_arc()?;
+        let session = MockSession::with_runtime_env(runtime);
+        let url = ListingTableUrl::parse("memory:///table")?;
+        let selected = || {
+            url.list_prefixed_files(
+                &session,
+                &store,
+                Some(Path::from("data.parquet")),
+                ".parquet",
+            )
+        };
+        let cold = selected().await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].location.as_ref(), "table/data.parquet");
+        let all = url
+            .list_all_files(&session, &store, ".parquet")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(all.len(), 1);
+        let warm = selected().await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(warm, cold);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cached_collection_prefix_excludes_its_exact_object_key() -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let store = MockObjectStore {
+            in_mem: object_store::memory::InMemory::new(),
+            forbidden_paths: vec![],
+            yielded: Arc::new(AtomicUsize::new(0)),
+        };
+        for name in ["/table/x=1", "/table/x=1/data.parquet"] {
+            create_file(&store, name).await;
+        }
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(1024 * 1024)
+            .build_arc()?;
+        let session = MockSession::with_runtime_env(runtime);
+        let url = ListingTableUrl::parse("memory:///table/")?;
+        let selected = || {
+            url.list_prefixed_files_from_collection(
+                &session,
+                &store,
+                Some(Path::from("x=1")),
+                "",
+                false,
+            )
+        };
+        let cold = selected().await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].location.as_ref(), "table/x=1/data.parquet");
+        let all = url
+            .list_all_files(&session, &store, "")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(all.len(), 2);
+        let warm = selected().await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(warm, cold);
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct MockObjectStore {
         in_mem: object_store::memory::InMemory,
         forbidden_paths: Vec<Path>,
+        yielded: Arc<AtomicUsize>,
     }
 
     impl std::fmt::Display for MockObjectStore {
@@ -1151,7 +1485,13 @@ mod tests {
             &self,
             prefix: Option<&Path>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.in_mem.list(prefix)
+            let yielded = Arc::clone(&self.yielded);
+            self.in_mem
+                .list(prefix)
+                .inspect(move |_| {
+                    yielded.fetch_add(1, Ordering::Relaxed);
+                })
+                .boxed()
         }
 
         async fn list_with_delimiter(

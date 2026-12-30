@@ -148,6 +148,9 @@ pub struct ListingOptions {
     ///
     /// See [`ListingFileFilter`].
     pub file_filter: Option<Arc<dyn ListingFileFilter>>,
+    /// Read partitioned file listings directly from the store on every scan.
+    /// Use for tables whose source is expected to change between scans.
+    pub fresh_file_listing: bool,
 }
 
 impl ListingOptions {
@@ -165,6 +168,7 @@ impl ListingOptions {
             metadata_cols: vec![],
             object_versioning_type: None,
             file_filter: None,
+            fresh_file_listing: false,
         }
     }
 
@@ -225,6 +229,14 @@ impl ListingOptions {
         file_filter: Option<Arc<dyn ListingFileFilter>>,
     ) -> Self {
         self.file_filter = file_filter;
+        self
+    }
+
+    /// Require each partitioned scan to list the store anew, including when
+    /// another scan has populated the shared list-files cache.
+    #[must_use]
+    pub fn with_fresh_file_listing(mut self, fresh_file_listing: bool) -> Self {
+        self.fresh_file_listing = fresh_file_listing;
         self
     }
 
@@ -445,14 +457,22 @@ impl ListingOptions {
     ) -> datafusion_common::Result<SchemaRef> {
         let store = state.runtime_env().object_store(table_path)?;
 
-        let all_files: Vec<_> = self
-            .data_files(
-                table_path
-                    .list_all_files(state, store.as_ref(), &self.file_extension)
-                    .await?,
-            )
-            .try_collect()
-            .await?;
+        let listing = if self.fresh_file_listing {
+            table_path
+                .list_prefixed_files_uncached(
+                    state,
+                    store.as_ref(),
+                    None,
+                    &self.file_extension,
+                )
+                .await?
+        } else {
+            table_path
+                .list_all_files(state, store.as_ref(), &self.file_extension)
+                .await?
+        };
+
+        let all_files: Vec<_> = self.data_files(listing).try_collect().await?;
 
         if all_files.is_empty() {
             return plan_err!(
@@ -540,17 +560,32 @@ impl ListingOptions {
     ) -> datafusion_common::Result<Vec<String>> {
         let store = state.runtime_env().object_store(table_path)?;
 
-        // only use 10 files for inference
-        // This can fail to detect inconsistent partition keys
-        // A DFS traversal approach of the store can help here
-        let files: Vec<_> = self
-            .data_files(
-                table_path
-                    .list_all_files(state, store.as_ref(), &self.file_extension)
-                    .await?,
-            )
-            .take(10)
-            .try_collect()
+        let listing = if self.fresh_file_listing {
+            table_path
+                .list_prefixed_files_uncached(
+                    state,
+                    store.as_ref(),
+                    None,
+                    &self.file_extension,
+                )
+                .await?
+        } else {
+            table_path
+                .list_all_files(state, store.as_ref(), &self.file_extension)
+                .await?
+        };
+
+        // Inspect only ten files for partition keys, but drain the listing so
+        // a later store error cannot validate an incomplete set of paths.
+        // Sampling can still miss inconsistent keys in other files.
+        let mut files = Vec::with_capacity(10);
+        self.data_files(listing)
+            .try_for_each(|meta| {
+                if files.len() < 10 {
+                    files.push(meta);
+                }
+                future::ready(Ok(()))
+            })
             .await?;
 
         let stripped_path_parts = files.iter().map(|file| {
