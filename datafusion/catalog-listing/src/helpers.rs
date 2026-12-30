@@ -332,16 +332,16 @@ fn is_equality_conjunction(filter: &Expr) -> bool {
 /// Only typed column/literal comparisons are safe to evaluate ahead of a
 /// limited scan. Casts, functions and coercions can fail or depend on call
 /// order, so those predicates stay on the lazy file stream.
-fn can_prune_metadata_before_buffering(
+fn can_prune_before_buffering(
     filter: &Expr,
-    columns: &[MetadataColumn],
+    has_type: &impl Fn(&str, &DataType) -> bool,
 ) -> bool {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = filter else {
         return false;
     };
     if *op == Operator::And {
-        return can_prune_metadata_before_buffering(left, columns)
-            && can_prune_metadata_before_buffering(right, columns);
+        return can_prune_before_buffering(left, has_type)
+            && can_prune_before_buffering(right, has_type);
     }
     if !matches!(
         op,
@@ -358,9 +358,7 @@ fn can_prune_metadata_before_buffering(
     else {
         return false;
     };
-    columns.iter().any(|metadata| {
-        metadata.name() == column.name && metadata.arrow_type() == value.data_type()
-    })
+    has_type(&column.name, &value.data_type())
 }
 
 /// Returns a directory prefix only when its spelling is known without
@@ -406,7 +404,8 @@ async fn partition_prefixes(
     partition_cols: &[(String, DataType)],
     filters: &[Expr],
     file_extension: &str,
-    keep_direct_objects: bool,
+    cached_files: Option<&[ObjectMeta]>,
+    rejected_partition: &(dyn Fn(&ObjectMeta) -> bool + Sync),
     early_prune: bool,
     metadata_predicate: Option<&MetadataPredicate<'_>>,
 ) -> Result<PartitionDiscovery> {
@@ -417,7 +416,7 @@ async fn partition_prefixes(
 
     let mut prefixes = vec![Path::default()];
     let mut direct_objects = vec![];
-    let direct_reservation = keep_direct_objects.then(|| {
+    let direct_reservation = cached_files.is_none().then(|| {
         MemoryConsumer::new("partition directory objects")
             .register(&ctx.runtime_env().memory_pool)
     });
@@ -446,7 +445,11 @@ async fn partition_prefixes(
                 // A backend may reject directory listing or return an error for
                 // a missing directory. The ordinary streaming list below still
                 // reports real I/O errors and evaluates every partition value.
-                Err(_error) => {
+                Err(
+                    object_store::Error::NotFound { .. }
+                    | object_store::Error::NotImplemented { .. }
+                    | object_store::Error::NotSupported { .. },
+                ) => {
                     if let Some(reservation) = &direct_reservation {
                         reservation.try_resize(
                             direct_objects.capacity() * size_of::<ObjectMeta>()
@@ -461,7 +464,13 @@ async fn partition_prefixes(
                         completed_levels,
                     });
                 }
+                Err(error) => return Err(error.into()),
             };
+            if cached_files.is_some() {
+                // The store tells us if this parent supports delimiter listings.
+                // Its live children need not be those of the cached snapshot.
+                continue;
+            }
             if let Some(reservation) = &direct_reservation {
                 let ignore_subdirectory = ctx
                     .config_options()
@@ -473,7 +482,7 @@ async fn partition_prefixes(
                         && table_path.contains(&meta.location, ignore_subdirectory)
                 }) {
                     if early_prune {
-                        if meta.size == 0 {
+                        if meta.size == 0 || rejected_partition(&meta) {
                             continue;
                         }
                         if metadata_predicate.is_some_and(|predicate| {
@@ -518,6 +527,37 @@ async fn partition_prefixes(
             reservation.try_resize(
                 direct_objects.capacity() * size_of::<ObjectMeta>() + direct_heap_bytes,
             )?;
+        }
+        if let Some(files) = cached_files {
+            // Probe the cached parents of the next constrained column, even
+            // when a concurrent delete has removed them from the live tree.
+            if rest.first().is_some_and(|(name, _)| {
+                matches!(
+                    partition_values.get(name.as_str()),
+                    Some(PartitionValue::Single(_))
+                )
+            }) {
+                let mut matcher =
+                    PartitionDirectoryMatcher::new(col, data_type, &filter)?;
+                let mut children = std::collections::BTreeSet::new();
+                for meta in files {
+                    let Some(mut parts) = meta.location.prefix_match(table_path.prefix())
+                    else {
+                        continue;
+                    };
+                    let parent = Path::from_iter(parts.by_ref().take(completed_levels));
+                    let Some(child) = parts.next() else { continue };
+                    if parts.next().is_some()
+                        && prefixes
+                            .binary_search_by(|path| path.parts().cmp(parent.parts()))
+                            .is_ok()
+                        && matcher.matches(child.as_ref())?
+                    {
+                        children.insert(parent.join(child));
+                    }
+                }
+                matching.extend(children);
+            }
         }
         matching.sort_by(|left, right| left.parts().cmp(right.parts()));
         prefixes = matching;
@@ -694,8 +734,25 @@ fn try_into_partitioned_file(
     partition_cols: &[(String, DataType)],
     table_path: &ListingTableUrl,
 ) -> Result<Option<PartitionedFile>> {
+    let Some(partition_values) =
+        values_for_path(table_path, &object_meta.location, partition_cols)?
+    else {
+        return Ok(None);
+    };
+    let mut pf: PartitionedFile = object_meta.into();
+    pf.partition_values = partition_values;
+    pf.table_reference.clone_from(table_path.get_table_ref());
+
+    Ok(Some(pf))
+}
+
+fn values_for_path(
+    table_path: &ListingTableUrl,
+    location: &Path,
+    partition_cols: &[(String, DataType)],
+) -> Result<Option<Vec<ScalarValue>>> {
     let cols = partition_cols.iter().map(|(name, _)| name.as_str());
-    let parsed = parse_partitions_for_path(table_path, &object_meta.location, cols);
+    let parsed = parse_partitions_for_path(table_path, location, cols);
 
     let Some(parsed) = parsed else {
         // parse_partitions_for_path already logs a debug message
@@ -712,11 +769,7 @@ fn try_into_partitioned_file(
         .map(|(parsed, (_, datatype))| parse_partition_value(parsed, datatype))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut pf: PartitionedFile = object_meta.into();
-    pf.partition_values = partition_values;
-    pf.table_reference.clone_from(table_path.get_table_ref());
-
-    Ok(Some(pf))
+    Ok(Some(partition_values))
 }
 
 /// Reads a decoded partition value as `data_type`.
@@ -799,7 +852,12 @@ pub async fn pruned_partition_list_with_metadata<'a>(
         metadata_cols,
         file_filter,
         false,
-        false,
+        // Public callers can issue GETs between polls of the file stream.
+        // A cached miss must release the LIST permit before yielding.
+        ctx.runtime_env()
+            .cache_manager
+            .get_list_files_cache()
+            .is_some(),
     )
     .await
 }
@@ -955,10 +1013,84 @@ pub async fn pruned_partition_list_with_metadata_fresh<'a>(
         ctx.execution_props(),
     )?;
     let should_prefetch = prefetch_listing && !has_cached_listing;
-    let safe_metadata_pruning = metadata_filters
-        .iter()
-        .all(|filter| can_prune_metadata_before_buffering(filter, metadata_cols));
+    let safe_metadata_pruning = metadata_filters.iter().all(|filter| {
+        can_prune_before_buffering(filter, &|name, ty| {
+            metadata_cols
+                .iter()
+                .any(|column| column.name() == name && &column.arrow_type() == ty)
+        })
+    });
     let early_prune = should_prefetch && file_filter.is_none() && safe_metadata_pruning;
+    // A non-leading predicate can still discard nearly the entire listing.
+    // Keep parse and expression errors for the lazy stream so LIMIT observes
+    // them only if the scan reaches the file.
+    let can_prune_partitions = file_filter.is_none()
+        && safe_metadata_pruning
+        && !filters.is_empty()
+        && !partition_cols.is_empty()
+        && filters.iter().all(|filter| {
+            can_prune_before_buffering(filter, &|name, ty| {
+                partition_cols
+                    .iter()
+                    .any(|(col, data_type)| col == name && data_type == ty)
+            })
+        });
+    let early_partition_filter = if can_prune_partitions {
+        let schema = DFSchema::from_unqualified_fields(
+            partition_cols
+                .iter()
+                .map(|(name, ty)| Field::new(name, ty.clone(), true))
+                .collect(),
+            Default::default(),
+        )?;
+        utils::conjunction(filters.iter().cloned()).and_then(|filter| {
+            // Planning can fail even for a comparison. In that case the lazy
+            // stream reports it when the scan reaches a partition.
+            create_physical_expr(
+                &filter,
+                &schema,
+                &ExecutionProps::new(),
+                &PhysicalPlanningContext::default(),
+            )
+            .ok()
+            .map(|expr| (schema, expr))
+        })
+    } else {
+        None
+    };
+    let rejected_partition = |meta: &ObjectMeta| {
+        if !can_prune_partitions {
+            return false;
+        }
+        let Some((schema, expr)) = &early_partition_filter else {
+            return false;
+        };
+        // Directory matching covers the leading equalities unless the last
+        // partition component is the file itself. In that case it has not
+        // been compared, even if its name has the form "key=value".
+        if simple_filters
+            && leading_levels == partition_cols.len()
+            && meta.location.parts_count()
+                > table_path.prefix().parts_count() + leading_levels
+        {
+            return false;
+        }
+        match values_for_path(table_path, &meta.location, partition_cols) {
+            Ok(Some(values)) => {
+                let selected = values
+                    .iter()
+                    .map(ScalarValue::to_array)
+                    .collect::<Result<Vec<_>>>()
+                    .and_then(|arrays| {
+                        Ok(RecordBatch::try_new(Arc::clone(schema.inner()), arrays)?)
+                    })
+                    .and_then(|batch| is_true(expr.as_ref(), &batch));
+                matches!(selected, Ok(false))
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    };
     // A file filter may depend on call order, and direct objects may report an
     // error before a matching partition's files. Learn whether directory
     // discovery is supported for those cached snapshots; ordinary cached
@@ -977,7 +1109,10 @@ pub async fn pruned_partition_list_with_metadata_fresh<'a>(
             partition_cols,
             filters,
             file_extension,
-            !has_cached_listing,
+            cached_listing
+                .as_ref()
+                .map(|snapshot| snapshot.files.as_slice()),
+            &rejected_partition,
             early_prune,
             metadata_predicate.as_ref(),
         )
@@ -1056,6 +1191,9 @@ pub async fn pruned_partition_list_with_metadata_fresh<'a>(
                 {
                     continue;
                 }
+            }
+            if rejected_partition(meta) {
+                continue;
             }
             let depth = table_path
                 .strip_prefix(&meta.location)
@@ -1187,35 +1325,15 @@ pub async fn pruned_partition_list_with_metadata_fresh<'a>(
             futures::stream::iter(discovery.prefixes)
                 .then(move |prefix| async move {
                     let selected_prefix = (!full_listing).then_some(prefix);
-                    if is_collection {
-                        table_path
-                            .list_prefixed_files_from_collection(
-                                ctx,
-                                store,
-                                selected_prefix,
-                                file_extension,
-                                fresh_file_listing || !full_listing,
-                            )
-                            .await
-                    } else if fresh_file_listing {
-                        table_path
-                            .list_prefixed_files_uncached(
-                                ctx,
-                                store,
-                                selected_prefix,
-                                file_extension,
-                            )
-                            .await
-                    } else {
-                        table_path
-                            .list_prefixed_files(
-                                ctx,
-                                store,
-                                selected_prefix,
-                                file_extension,
-                            )
-                            .await
-                    }
+                    table_path
+                        .list_prefixed_files_from_collection(
+                            ctx,
+                            store,
+                            selected_prefix,
+                            file_extension,
+                            fresh_file_listing || !full_listing,
+                        )
+                        .await
                 })
                 .try_flatten()
                 .boxed(),
@@ -1247,7 +1365,19 @@ pub async fn pruned_partition_list_with_metadata_fresh<'a>(
             let mut metas = prefetched_metas;
             let mut listed = listed;
             let mut heap_bytes = prefetched_heap_bytes;
-            while let Some(meta) = listed.try_next().await? {
+            // Draining a prefix must release its permit before a caller
+            // reads a file, but a later LIST error follows earlier files and
+            // their filter errors. A failed full cache fill remains atomic.
+            let mut terminal_error = None;
+            while let Some(item) = listed.next().await {
+                let meta = match item {
+                    Ok(meta) => meta,
+                    Err(error) if full_listing => return Err(error),
+                    Err(error) => {
+                        terminal_error = Some(Err(error));
+                        break;
+                    }
+                };
                 if early_prune {
                     if meta.size == 0 {
                         continue;
@@ -1257,6 +1387,9 @@ pub async fn pruned_partition_list_with_metadata_fresh<'a>(
                     }) {
                         continue;
                     }
+                }
+                if rejected_partition(&meta) {
+                    continue;
                 }
                 heap_bytes = heap_bytes.saturating_add(meta_heap_bytes(&meta));
                 reserve_listing_slot(&mut metas, heap_bytes, &reservation)?;
@@ -1268,6 +1401,7 @@ pub async fn pruned_partition_list_with_metadata_fresh<'a>(
                     metas.next().map(|meta| (Ok(meta), (metas, reservation)))
                 },
             )
+            .chain(futures::stream::iter(terminal_error))
             .boxed()
         } else {
             listed.boxed()

@@ -534,23 +534,45 @@ fn list_with_cache<'b>(
             let pending = async move {
                 let mut list = store.list(Some(&table_base_path));
                 let mut vec = Vec::new();
-                let mut bytes = 0usize;
+                let mut heap_bytes = 0usize;
                 while let Some(meta) = list.try_next().await? {
-                    bytes = bytes.saturating_add(
-                        size_of::<ObjectMeta>().saturating_add(meta_heap_bytes(&meta)),
-                    );
-                    vec.push(meta);
-                    if bounded_cache_miss && bytes > budget {
-                        return Ok::<BoxStream<'b, Result<ObjectMeta>>, DataFusionError>(
-                            futures::stream::iter(vec.into_iter().map(Ok))
+                    if bounded_cache_miss {
+                        heap_bytes = heap_bytes.saturating_add(meta_heap_bytes(&meta));
+                        let slots =
+                            budget.saturating_sub(heap_bytes) / size_of::<ObjectMeta>();
+                        // Include spare capacity in the cache budget. Keep the
+                        // first overflow object on the stream, outside the Vec.
+                        if slots < vec.capacity() && slots > vec.len() {
+                            // Halve the remaining slack so that the next heap
+                            // allocation need not shrink the vector again.
+                            vec.shrink_to(vec.len() + (slots - vec.len()).div_ceil(2));
+                        }
+                        if slots <= vec.len() {
+                            return Ok::<
+                                BoxStream<'b, Result<ObjectMeta>>,
+                                DataFusionError,
+                            >(
+                                futures::stream::iter(
+                                    vec.into_iter().chain([meta]).map(Ok),
+                                )
                                 .chain(list.map(|result| {
                                     result.map_err(|e| {
                                         DataFusionError::ObjectStore(Box::new(e))
                                     })
                                 }))
                                 .boxed(),
-                        );
+                            );
+                        }
+                        if vec.len() == vec.capacity() {
+                            let additional = vec.capacity().max(1).min(slots - vec.len());
+                            vec.try_reserve_exact(additional).map_err(|error| {
+                                DataFusionError::ResourcesExhausted(format!(
+                                    "Failed to reserve cached file listing: {error}"
+                                ))
+                            })?;
+                        }
                     }
+                    vec.push(meta);
                 }
                 vec.shrink_to_fit(); // Right-size before caching
                 let cached: CachedFileList = vec.into();
@@ -1213,6 +1235,43 @@ mod tests {
             .map(|meta| meta.location.as_ref().to_string())
             .collect();
         Ok(files)
+    }
+
+    #[tokio::test]
+    async fn spare_capacity_does_not_prevent_caching_a_fitting_listing() -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        let store = MockObjectStore {
+            in_mem: object_store::memory::InMemory::new(),
+            forbidden_paths: vec![],
+            yielded: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut expected = vec![];
+        let mut budget = 0;
+        for index in 0..80 {
+            let key = Path::from(format!("table/part={index:02}/file.parquet"));
+            create_file(&store, key.as_ref()).await;
+            let meta = store.in_mem.head(&key).await?;
+            budget += size_of::<ObjectMeta>() + meta_heap_bytes(&meta);
+            expected.push(key);
+        }
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(budget + size_of::<ObjectMeta>())
+            .build_arc()?;
+        let session = MockSession::with_runtime_env(runtime);
+        let url = ListingTableUrl::parse("/table/")?;
+        for _ in 0..2 {
+            let paths = url
+                .list_prefixed_files_from_collection(
+                    &session, &store, None, ".parquet", false,
+                )
+                .await?
+                .map_ok(|meta| meta.location)
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(paths, expected);
+            assert_eq!(store.yielded.load(Ordering::Relaxed), expected.len());
+        }
+        Ok(())
     }
 
     #[tokio::test]

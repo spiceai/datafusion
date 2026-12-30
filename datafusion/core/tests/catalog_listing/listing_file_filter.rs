@@ -55,6 +55,183 @@ use object_store::{
 use super::pruned_partition_list::{NoDirectoryListing, make_test_store_and_state};
 
 #[tokio::test]
+async fn prefix_prefetch_reports_store_errors_after_the_files_that_preceded_them()
+-> Result<()> {
+    let inner = InMemory::new();
+    let key = Path::from("table/p=one/data.parquet");
+    inner.put(&key, vec![7; 3].into()).await?;
+    let store =
+        InjectedListingStore(inner.clone(), inner.head(&key).await?, Some(1), None);
+    let state = datafusion::execution::SessionStateBuilder::new().build();
+    let url = ListingTableUrl::parse("memory:///table/")?;
+    let columns = [("p".to_string(), DataType::Utf8)];
+    let filters = [col("p").eq(lit("one"))];
+    let mut files = pruned_partition_list_with_metadata(
+        &state,
+        &store,
+        &url,
+        &filters,
+        ".parquet",
+        &columns,
+        &[],
+        &[],
+        None,
+    )
+    .await?;
+    assert_eq!(
+        files
+            .try_next()
+            .await?
+            .expect("first file")
+            .object_meta
+            .location,
+        key
+    );
+    let error = files
+        .try_next()
+        .await
+        .expect_err("report the following LIST error");
+    assert!(
+        error.to_string().contains("injected late LIST error"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn partition_prefetch_discards_unmatched_direct_files() -> Result<()> {
+    let store = NoDirectoryListing(
+        InMemory::new(),
+        AtomicUsize::new(0),
+        None,
+        None,
+        AtomicUsize::new(0),
+    );
+    let selected = Path::from("table/p=one/data.parquet");
+    store.0.put(&selected, vec![7; 3].into()).await?;
+    for index in 0..100 {
+        for key in [
+            format!("table/stray-{index}.parquet"),
+            format!("table/p=other-{index}.parquet"),
+        ] {
+            store.0.put(&Path::from(key), vec![3; 4].into()).await?;
+        }
+    }
+    let url = ListingTableUrl::parse("memory:///table/")?;
+    let columns = [("p".to_string(), DataType::Utf8)];
+    let filters = [col("p").eq(lit("one"))];
+    for backend in [&store.0 as &dyn ObjectStore, &store] {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(1)
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(4096)))
+            .build_arc()?;
+        let state = datafusion::execution::SessionStateBuilder::new()
+            .with_runtime_env(runtime)
+            .build();
+        let paths = pruned_partition_list_with_metadata(
+            &state,
+            backend,
+            &url,
+            &filters,
+            ".parquet",
+            &columns,
+            &[],
+            &[],
+            None,
+        )
+        .await?
+        .map_ok(|file| file.object_meta.location)
+        .try_collect::<Vec<_>>()
+        .await?;
+        assert_eq!(paths.as_slice(), std::slice::from_ref(&selected));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn partition_helper_releases_the_list_permit_before_file_reads() -> Result<()> {
+    let store = LimitStore::new(InMemory::new(), 1);
+    for key in ["table/p=1/a.parquet", "table/p=2/b.parquet"] {
+        store.put(&Path::from(key), vec![7; 3].into()).await?;
+    }
+    let state = datafusion::execution::SessionStateBuilder::new()
+        .with_runtime_env(
+            RuntimeEnvBuilder::new()
+                .with_object_list_cache_limit(1)
+                .build_arc()?,
+        )
+        .build();
+    let url = ListingTableUrl::parse("memory:///table/")?;
+    let columns = [("p".to_string(), DataType::Int32)];
+    let mut files = pruned_partition_list_with_metadata(
+        &state,
+        &store,
+        &url,
+        &[],
+        ".parquet",
+        &columns,
+        &[],
+        &[],
+        None,
+    )
+    .await?;
+    let mut paths = vec![];
+    while let Some(file) = files.try_next().await? {
+        let key = file.object_meta.location;
+        let object = tokio::time::timeout(Duration::from_secs(2), store.get(&key))
+            .await
+            .expect("a file read must not wait for the rest of the listing")?;
+        assert_eq!(object.bytes().await?.as_ref(), &[7; 3]);
+        paths.push(key);
+    }
+    assert_eq!(
+        paths,
+        [
+            Path::from("table/p=1/a.parquet"),
+            Path::from("table/p=2/b.parquet")
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn partition_helper_reports_directory_access_denied() -> Result<()> {
+    let inner = InMemory::new();
+    let key = Path::from("table/p=1/a.parquet");
+    inner.put(&key, vec![7; 3].into()).await?;
+    let store = InjectedListingStore(
+        inner.clone(),
+        inner.head(&key).await?,
+        None,
+        Some(Arc::new(AtomicUsize::new(3))),
+    );
+    let state = datafusion::execution::SessionStateBuilder::new().build();
+    let url = ListingTableUrl::parse("memory:///table/")?;
+    let columns = [("p".to_string(), DataType::Int32)];
+    let filters = [col("p").eq(lit(1))];
+    let result = pruned_partition_list_with_metadata(
+        &state,
+        &store,
+        &url,
+        &filters,
+        ".parquet",
+        &columns,
+        &[],
+        &[],
+        None,
+    )
+    .await;
+    match result {
+        Err(DataFusionError::ObjectStore(error)) => assert!(matches!(
+            error.as_ref(), object_store::Error::PermissionDenied { path, .. } if path == "table"
+        )),
+        Err(err) => panic!("unexpected discovery error: {err}"),
+        Ok(_) => panic!("directory access denied must not trigger a recursive listing"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn oversized_multi_path_listing_releases_the_first_stream_before_listing_the_second()
 -> Result<()> {
     let store = InMemory::new();
@@ -295,6 +472,15 @@ async fn statistics_prefetch_prunes_unrelated_fallback_files_before_reserving()
             )
             .await?;
     }
+    for index in 0..100 {
+        store
+            .0
+            .put(
+                &Path::from(format!("table/stray-{index}.parquet")),
+                bytes.clone().into(),
+            )
+            .await?;
+    }
     let selected = Path::from("table/p=one/data.parquet");
     store.0.put(&selected, bytes.into()).await?;
     let runtime = RuntimeEnvBuilder::new()
@@ -332,6 +518,12 @@ async fn statistics_prefetch_prunes_unrelated_fallback_files_before_reserving()
         .sum::<usize>();
     assert_eq!(files, 1);
     assert_eq!(listed.file_groups[0][0].object_meta.location, selected);
+    let range = table
+        .list_files_for_scan(&state, &[col("p").lt(lit("other"))], None)
+        .await?;
+    assert_eq!(range.file_groups.len(), 1);
+    assert_eq!(range.file_groups[0].len(), 1);
+    assert_eq!(range.file_groups[0][0].object_meta.location, selected);
     Ok(())
 }
 
@@ -960,6 +1152,12 @@ impl ObjectStore for InjectedListingStore {
                     source: Box::new(std::io::Error::other(
                         "injected unsupported delimiter",
                     )),
+                });
+            }
+            Some(3) => {
+                return Err(object_store::Error::PermissionDenied {
+                    path: prefix.map_or_else(String::new, ToString::to_string),
+                    source: Box::new(std::io::Error::other("injected access denial")),
                 });
             }
             _ => {}
@@ -2079,6 +2277,12 @@ async fn a_partial_fallback_keeps_file_filter_order_after_caching() -> Result<()
         .expect("the cached partial fallback selects the same first file");
     assert_eq!(warm.len(), 1);
     assert_eq!(warm[0].object_meta.location.as_ref(), data);
+    for key in [data, "tablepath/a=1/stray"] {
+        store.0.delete(&Path::from(key)).await?;
+    }
+    let cached = first().await?.take(1).try_collect::<Vec<_>>().await?;
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].object_meta.location.as_ref(), data);
     Ok(())
 }
 
