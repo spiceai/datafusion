@@ -12379,6 +12379,9 @@ impl serde::Serialize for ListingTableScanNode {
         if !self.file_sort_order.is_empty() {
             len += 1;
         }
+        if self.fresh_file_listing {
+            len += 1;
+        }
         if self.file_format_type.is_some() {
             len += 1;
         }
@@ -12406,6 +12409,9 @@ impl serde::Serialize for ListingTableScanNode {
         }
         if !self.file_sort_order.is_empty() {
             struct_ser.serialize_field("fileSortOrder", &self.file_sort_order)?;
+        }
+        if self.fresh_file_listing {
+            struct_ser.serialize_field("freshFileListing", &self.fresh_file_listing)?;
         }
         if let Some(v) = self.file_format_type.as_ref() {
             match v {
@@ -12451,6 +12457,8 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             "tablePartitionCols",
             "file_sort_order",
             "fileSortOrder",
+            "fresh_file_listing",
+            "freshFileListing",
             "csv",
             "parquet",
             "avro",
@@ -12469,6 +12477,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             Filters,
             TablePartitionCols,
             FileSortOrder,
+            FreshFileListing,
             Csv,
             Parquet,
             Avro,
@@ -12504,6 +12513,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                             "filters" => Ok(GeneratedField::Filters),
                             "tablePartitionCols" | "table_partition_cols" => Ok(GeneratedField::TablePartitionCols),
                             "fileSortOrder" | "file_sort_order" => Ok(GeneratedField::FileSortOrder),
+                            "freshFileListing" | "fresh_file_listing" => Ok(GeneratedField::FreshFileListing),
                             "csv" => Ok(GeneratedField::Csv),
                             "parquet" => Ok(GeneratedField::Parquet),
                             "avro" => Ok(GeneratedField::Avro),
@@ -12537,6 +12547,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                 let mut filters__ = None;
                 let mut table_partition_cols__ = None;
                 let mut file_sort_order__ = None;
+                let mut fresh_file_listing__ = None;
                 let mut file_format_type__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -12587,6 +12598,12 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                                 return Err(serde::de::Error::duplicate_field("fileSortOrder"));
                             }
                             file_sort_order__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::FreshFileListing => {
+                            if fresh_file_listing__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("freshFileListing"));
+                            }
+                            fresh_file_listing__ = Some(map_.next_value()?);
                         }
                         GeneratedField::Csv => {
                             if file_format_type__.is_some() {
@@ -12641,6 +12658,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                     filters: filters__.unwrap_or_default(),
                     table_partition_cols: table_partition_cols__.unwrap_or_default(),
                     file_sort_order: file_sort_order__.unwrap_or_default(),
+                    fresh_file_listing: fresh_file_listing__.unwrap_or_default(),
                     file_format_type: file_format_type__,
                 })
             }

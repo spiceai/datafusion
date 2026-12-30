@@ -121,6 +121,8 @@ pub struct ListingTableScanNode {
     pub table_partition_cols: ::prost::alloc::vec::Vec<PartitionColumn>,
     #[prost(message, repeated, tag = "13")]
     pub file_sort_order: ::prost::alloc::vec::Vec<SortExprNodeCollection>,
+    #[prost(bool, tag = "18")]
+    pub fresh_file_listing: bool,
     #[prost(
         oneof = "listing_table_scan_node::FileFormatType",
         tags = "10, 11, 12, 15, 16, 17"

@@ -630,10 +630,10 @@ impl AsLogicalPlan for LogicalPlanNode {
                                     // vortex 0.74 renamed VortexOptions -> VortexTableOptions and
                                     // dropped the per-format footer/segment cache sizes; map the
                                     // remaining field and default the rest.
-                                    vortex_datafusion::VortexTableOptions {
-                                        footer_initial_read_size_bytes: options.footer_initial_read_size_bytes as usize,
-                                        ..Default::default()
-                                    }
+                                    let mut opts = vortex_datafusion::VortexTableOptions::default();
+                                    opts.footer_initial_read_size_bytes =
+                                        options.footer_initial_read_size_bytes as usize;
+                                    opts
                                 } else {
                                     vortex_datafusion::VortexTableOptions::default()
                                 };
@@ -694,7 +694,8 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let options = ListingOptions::new(file_format)
                     .with_file_extension(&scan.file_extension)
                     .with_table_partition_cols(partition_columns)
-                    .with_file_sort_order(all_sort_orders);
+                    .with_file_sort_order(all_sort_orders)
+                    .with_fresh_file_listing(scan.fresh_file_listing);
 
                 let config =
                     ListingTableConfig::new_with_multi_paths(table_paths.clone())
@@ -1520,6 +1521,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 projection,
                                 filters,
                                 file_sort_order: exprs_vec,
+                                fresh_file_listing: options.fresh_file_listing,
                             },
                         )),
                     })

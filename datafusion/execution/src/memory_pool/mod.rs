@@ -530,11 +530,7 @@ impl MemoryReservation {
     ///
     /// Returns an error if the pools differ or `capacity` exceeds
     /// [`Self::size`], and then moves nothing.
-    pub(crate) fn transfer_to(
-        &self,
-        other: &MemoryReservation,
-        capacity: usize,
-    ) -> Result<()> {
+    pub fn transfer_to(&self, other: &MemoryReservation, capacity: usize) -> Result<()> {
         assert_or_internal_err!(
             Arc::ptr_eq(&self.registration.pool, &other.registration.pool),
             "Cannot transfer memory from {} to {}, which is in another pool",

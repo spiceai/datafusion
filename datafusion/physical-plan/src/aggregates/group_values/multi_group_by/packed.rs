@@ -974,7 +974,6 @@ mod tests {
             assert_eq!(got.len(), keys.len(), "{what}: one id per row");
             let old = self.groups.len();
             let mut new_keys: HashMap<usize, Vec<ScalarValue>> = HashMap::new();
-            let mut new_ids: HashMap<Vec<ScalarValue>, usize> = HashMap::new();
             for (key, &id) in keys.into_iter().zip(got) {
                 if let Some(&want) = self.index.get(&key) {
                     assert_eq!(id, want, "{what}: id of the existing group {key:?}");
@@ -984,11 +983,8 @@ mod tests {
                     id >= old,
                     "{what}: new key {key:?} got the existing id {id}"
                 );
-                assert_eq!(
-                    *new_ids.entry(key.clone()).or_insert(id),
-                    id,
-                    "{what}: new key {key:?} got two ids"
-                );
+                // Record the key now so another row in this batch must use its id.
+                self.index.insert(key.clone(), id);
                 assert_eq!(
                     *new_keys.entry(id).or_insert_with(|| key.clone()),
                     key,
@@ -999,7 +995,6 @@ mod tests {
                 let key = new_keys
                     .remove(&id)
                     .unwrap_or_else(|| panic!("{what}: new ids skip {id}"));
-                self.index.insert(key.clone(), id);
                 self.groups.push(key);
             }
         }

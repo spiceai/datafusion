@@ -18,7 +18,7 @@
 use crate::config::SchemaSource;
 use crate::helpers::{
     expr_applicable_for_cols, filter_partitioned_file,
-    pruned_partition_list_with_metadata,
+    pruned_partition_list_with_metadata_fresh,
 };
 use crate::{ListingOptions, ListingTableConfig};
 use arrow::datatypes::{Field, Schema, SchemaBuilder, SchemaRef};
@@ -800,7 +800,7 @@ impl TableProvider for ListingTable {
         // Get the object store for the table path.
         let store = state.runtime_env().object_store(table_path)?;
 
-        let file_list_stream = pruned_partition_list_with_metadata(
+        let file_list_stream = pruned_partition_list_with_metadata_fresh(
             state,
             store.as_ref(),
             table_path,
@@ -810,6 +810,8 @@ impl TableProvider for ListingTable {
             &[],
             &[],
             self.options.file_filter.as_deref(),
+            self.options.fresh_file_listing,
+            false,
         )
         .await?;
 
@@ -932,9 +934,10 @@ impl ListingTable {
         metadata_filters: &'a [Expr],
         file_limit: Option<usize>,
     ) -> datafusion_common::Result<(FileGroup, bool)> {
+        let collect_statistics = ctx.config().collect_statistics();
         // list files (with partitions), pruning by metadata columns before opening files
         let file_list = future::try_join_all(self.table_paths.iter().map(|table_path| {
-            pruned_partition_list_with_metadata(
+            pruned_partition_list_with_metadata_fresh(
                 ctx,
                 store.as_ref(),
                 table_path,
@@ -944,6 +947,8 @@ impl ListingTable {
                 metadata_filters,
                 &self.options.metadata_cols,
                 self.options.file_filter.as_deref(),
+                self.options.fresh_file_listing,
+                collect_statistics,
             )
         }))
         .await?;
@@ -962,7 +967,7 @@ impl ListingTable {
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
-                let (statistics, ordering) = if ctx.config().collect_statistics() {
+                let (statistics, ordering) = if collect_statistics {
                     self.do_collect_statistics_and_ordering(ctx, store, &part_file)
                         .await?
                 } else {
@@ -977,7 +982,7 @@ impl ListingTable {
                 ctx.config_options().execution.meta_fetch_concurrency.get(),
             );
 
-        get_files_with_limit(files, file_limit, ctx.config().collect_statistics()).await
+        get_files_with_limit(files, file_limit, collect_statistics).await
     }
 
     async fn list_files_for_regular_scan<'a>(
